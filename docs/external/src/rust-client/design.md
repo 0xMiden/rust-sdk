@@ -74,8 +74,6 @@ Usage examples for the note reader can be found in the [Reading consumed notes s
 
 The state sync component encapsulates the logic for dealing with synchronization of the client state with the network. It repeatedly queries the node with sync state requests until the chain tip is reached. On every requests it updates the provided tracked elements (accounts, notes, transactions, etc.) and returns an updated state at the end which can be used to update the store (this component does not modify the store directly).
 
-The component authenticates the chain data that the node returns. It verifies the validator signatures of each block header against the validator set that the client trusts, which is the set that the block header at the sync height commits to. When the validator set of the network changes before the chain tip, the node first returns the block that commits to the new set. The component verifies that block against the trusted set, trusts the new set from that block on, and continues the sync to the chain tip.
-
 The component also exposes a specific customizable callback which can be used to react to new note arrivals.
 
 ## Note transport

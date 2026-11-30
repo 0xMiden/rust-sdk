@@ -41,7 +41,7 @@ use crate::rpc::domain::account_vault::AccountVaultInfo;
 use crate::rpc::domain::note::{CommittedNote, FetchedNote, SyncNotesBlock};
 use crate::rpc::domain::nullifier::NullifierUpdate;
 use crate::rpc::domain::storage_map::StorageMapInfo;
-use crate::rpc::domain::sync::{ChainMmrCheckpoint, ChainMmrInfo, SyncTarget};
+use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::TransactionRecord;
 use crate::rpc::encryption::{AttestedTransactionEncryptionKey, SealedTransactionInputs};
 use crate::rpc::{
@@ -280,16 +280,8 @@ impl NodeRpcClient for CannedTransport {
         &self,
         _current_block_height: BlockNumber,
         _upper_bound: SyncTarget,
-    ) -> Result<ChainMmrInfo, RpcError> {
-        unimplemented!("not used in these tests")
-    }
-
-    async fn sync_chain_mmr_v2(
-        &self,
-        _current_block_height: BlockNumber,
-        _upper_bound: SyncTarget,
         _target_height: Option<BlockNumber>,
-    ) -> Result<ChainMmrCheckpoint, RpcError> {
+    ) -> Result<ChainMmrInfo, RpcError> {
         unimplemented!("not used in these tests")
     }
 

@@ -4,14 +4,9 @@
 
 ### Breaking Changes
 
-* [BREAKING][behavior][rust,cli] State sync follows the changes of the validator configuration of the network. `Client::sync_state`, `Client::sync_chain` and `StateSync` sync the chain MMR with the `SyncChainMmrV2` endpoint of the node. The node stops at each block that changes the validator configuration. The client verifies that block against the validator configuration that it trusts, trusts the new configuration, and continues to the chain tip. The client requires a node that serves `SyncChainMmrV2`. A client before this version cannot sync after the validator configuration of the network changes, so every client must upgrade before the first change.
-* [BREAKING][behavior][rust] A sync that makes no progress does not verify the validator signatures of the block that the client is at. It checks that the header of that block commits to the validator configuration that the client trusts. The `validator_config` argument of `StateSync::new` is the configuration that the block header at the starting block of the sync commits to.
-* [BREAKING][type][rust] Added `NodeRpcClient::sync_chain_mmr_v2`, which implementations of `NodeRpcClient` must implement. It returns a `ChainMmrCheckpoint`, which is the chain MMR data up to the next block that changes the validator configuration, with the sync target that the node pinned. Added the `RpcEndpoint::SyncChainMmrV2` variant.
-* [BREAKING][arch][all] Updated the protocol dependencies to `0.19`, and `miden-node-proto-build` to the node revision that adds `SyncChainMmrV2`, which raises the MSRV to 1.99.1. A block is valid when a quorum of its validator set signed it, so `SignatureVerificationError` and `ValidatorConfigError` have different variants.
-
-### Features
-
-* [FEATURE][rust] Added `MockRpcApi::prove_block_with_validator_rotation` to the `testing` feature. It proves a block that changes the validator set of the mock chain.
+* [BREAKING][behavior][rust,cli] State sync follows the validator configuration changes of the network. The client syncs the chain MMR with the `SyncChainMmrV2` endpoint, which stops at each block that changes the validator configuration. The client verifies that block against the configuration that it trusts, and continues to the chain tip with the new configuration. A sync that makes no progress does not verify block signatures. The client requires a node that serves `SyncChainMmrV2`. A client before this version cannot sync after the first change of the validator configuration.
+* [BREAKING][param][rust] `NodeRpcClient::sync_chain_mmr` calls the `SyncChainMmrV2` endpoint and takes a `target_height: Option<BlockNumber>` argument. `ChainMmrInfo` has a `target_height` field. Its range ends below that height when the node stops at a block that changes the validator configuration.
+* [BREAKING][arch][all] Updated the protocol dependencies to `0.19`, and `miden-node-proto-build` to the node revision that adds `SyncChainMmrV2`, which raises the MSRV to 1.99.1.
 
 ## 0.18.2 (2026-11-13)
 

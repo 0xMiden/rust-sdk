@@ -36,7 +36,7 @@ use crate::rpc::domain::account::{
     VaultFetch,
 };
 use crate::rpc::domain::note::{CommittedNote, FetchedNote, ResolvedSyncNotesBlock, SyncedNote};
-use crate::rpc::domain::sync::{ChainMmrCheckpoint, SyncTarget};
+use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::TransactionRecord as RpcTransactionRecord;
 use crate::rpc::{AccountStateAt, NodeRpcClient, NoteContentFetch, RpcError};
 use crate::store::input_note_states::UnverifiedNoteState;
@@ -61,48 +61,25 @@ enum PublicAccountSync {
 
 /// Data fetched from the node needed to sync the client to the chain tip.
 ///
-/// Aggregates the responses of `sync_chain_mmr_v2`, `sync_notes`, `get_notes_by_id`, and
+/// Aggregates the responses of `sync_chain_mmr`, `sync_notes`, `get_notes_by_id`, and
 /// `sync_transactions`. This may contain more data than a particular client needs to store — it is
 /// filtered and transformed into a [`StateSyncUpdate`] before being applied.
 struct FetchedSyncData {
-    /// Chain MMR data covering the full range from `current_block` to `chain_tip`.
-    chain_mmr: ChainMmrData,
+    /// MMR delta from `current_block`, or from the last validator checkpoint, to `chain_tip`.
+    mmr_delta: MmrDelta,
+    /// Chain tip block header.
+    chain_tip_header: BlockHeader,
+    /// MMR delta and block header of each block before the chain tip that changes the validator
+    /// configuration, in chain order.
+    validator_checkpoints: Vec<(MmrDelta, BlockHeader)>,
     /// Blocks with matching notes that the client is interested in, each note carrying its
     /// attachments and, for a fetched public note, its body.
     note_blocks: Vec<ResolvedSyncNotesBlock>,
     /// Transaction records for the synced range, as returned by `sync_transactions`.
     transactions: Vec<RpcTransactionRecord>,
-}
-
-/// Chain MMR data that advances the client from its current block to the chain tip.
-///
-/// The node returns the data in one or more `sync_chain_mmr_v2` responses. Each response ends at a
-/// checkpoint block: the first block that changes the validator configuration, or the chain tip.
-/// The validator signatures of every checkpoint block are verified before the data is stored here.
-struct ChainMmrData {
-    /// Checkpoints below the chain tip, in chain order. It is empty when no block in the synced
-    /// range before the chain tip changes the validator configuration.
-    validator_checkpoints: Vec<ValidatorCheckpoint>,
-    /// MMR delta from the last validator checkpoint to the chain tip, excluding the chain-tip leaf.
-    /// It starts at the current block of the client when there is no validator checkpoint.
-    mmr_delta: MmrDelta,
-    /// Chain tip block header.
-    chain_tip_header: BlockHeader,
     /// The protocol configuration active at the chain tip. The node sends it when the sync starts
-    /// at genesis, or when the configuration commitment changes over the synced range.
+    /// at genesis, or when the starting block and the chain tip commit to different configurations.
     protocol_config: Option<ProtocolConfig>,
-}
-
-/// A checkpoint block below the chain tip, with the MMR delta that leads to it.
-///
-/// The validator configuration before this block signs it. The header of this block commits to the
-/// validator configuration that signs the blocks after it.
-struct ValidatorCheckpoint {
-    /// MMR delta from the previous checkpoint to this block, excluding the leaf of this block. It
-    /// starts at the current block of the client for the first checkpoint.
-    mmr_delta: MmrDelta,
-    /// Header of the checkpoint block.
-    block_header: BlockHeader,
 }
 
 /// A note a watched account consumed, carrying what recovery needs to validate and attribute it.
@@ -225,9 +202,9 @@ pub struct StateSync {
     /// If true, queries the node for consumption of tracked unspent-note nullifiers each sync and
     /// discards local transactions whose inputs were nullified.
     sync_nullifiers: bool,
-    /// The validator configuration that the block header at the starting block of a sync commits
-    /// to. A sync verifies the first `sync_chain_mmr_v2` checkpoint against it. Each subsequent
-    /// checkpoint is verified against the configuration that the previous checkpoint commits to.
+    /// The validator set and quorum that the block header at the start of a sync commits to. A sync
+    /// validates the first `sync_chain_mmr` response against it, and each subsequent response
+    /// against the configuration of the block that the previous response stopped at.
     validator_config: ValidatorConfig,
 }
 
@@ -242,10 +219,8 @@ impl StateSync {
     /// * `rpc_api` - The RPC client used to communicate with the node.
     /// * `note_screener` - The note screener used to check the relevance of notes.
     /// * `tx_discard_delta` - Number of blocks after which pending transactions are discarded.
-    /// * `validator_config` - The validator set and quorum that the block header at the starting
-    ///   block of the sync commits to. The sync follows the changes of the validator configuration
-    ///   from this one up to the chain tip. After a sync that changes the validator configuration,
-    ///   create a new instance with the configuration of the new chain tip block header.
+    /// * `validator_config` - The validator set and quorum that the block header at the start of
+    ///   the sync commits to.
     pub fn new(
         rpc_api: Arc<dyn NodeRpcClient>,
         note_screener: Arc<dyn OnNoteReceived>,
@@ -311,9 +286,7 @@ impl StateSync {
     /// every check has passed.
     ///
     /// During the sync process, the following steps are performed:
-    /// 1. Fetch sync data from the node (MMR deltas, note inclusions, transactions). The chain MMR
-    ///    is fetched one checkpoint at a time, so that every change of the validator configuration
-    ///    up to the chain tip is verified.
+    /// 1. Fetch sync data from the node (MMR delta, note inclusions, transactions).
     /// 2. Update account states (fetch updated public accounts, flag mismatched private ones).
     /// 3. Screen note inclusions via the configured [`OnNoteReceived`] callback.
     /// 4. Process transaction inclusions (commit local txs, record external consumers, discard
@@ -345,11 +318,8 @@ impl StateSync {
         Ok(update)
     }
 
-    /// Fetches the node's view of everything that changed since `block_from`: the MMR deltas, the
+    /// Fetches the node's view of everything that changed since `block_from`: the MMR delta, the
     /// note inclusions, the transactions, and the account states.
-    ///
-    /// The validator configuration of this component must be the configuration that the block
-    /// header at `block_from` commits to.
     ///
     /// Every node call that does not depend on note screening happens here, so a caller can run
     /// this concurrently with another sync's fetch. Interpreting the response is
@@ -390,15 +360,12 @@ impl StateSync {
         };
 
         let FetchedSyncData {
-            chain_mmr:
-                ChainMmrData {
-                    validator_checkpoints,
-                    mmr_delta,
-                    chain_tip_header,
-                    protocol_config,
-                },
+            mmr_delta,
+            chain_tip_header,
+            validator_checkpoints,
             note_blocks,
             transactions,
+            protocol_config,
         } = sync_data;
 
         let new_commitments = derive_account_commitments(&transactions);
@@ -478,9 +445,8 @@ impl StateSync {
     /// Verifies the fetched chain data against `partial_mmr` and turns it into the update to apply
     /// to the store.
     ///
-    /// It applies the node's deltas, checks the resulting peaks against the chain commitment of
-    /// each checkpoint block header and of the chain tip header, and tracks the screened note
-    /// blocks that still hold an unspent note.
+    /// It applies the node's delta, checks the resulting peaks against the chain tip header's chain
+    /// commitment, and tracks the screened note blocks that still hold an unspent note.
     pub fn build_update(
         chain_sync_data: ChainSyncData,
         partial_mmr: &mut PartialMmr,
@@ -529,8 +495,18 @@ impl StateSync {
 
         let chain_tip = chain_tip_header.block_num();
 
+        // The MMR advances through each validator checkpoint in the same way as to the chain tip.
+        // The store does not keep the header of a checkpoint, because it is not the sync height.
+        for (mmr_delta, block_header) in validator_checkpoints {
+            Self::advance_mmr(
+                mmr_delta,
+                &block_header,
+                partial_mmr,
+                &mut partial_blockchain_updates,
+            )?;
+        }
+
         Self::advance_mmr(
-            validator_checkpoints,
             mmr_delta,
             &chain_tip_header,
             partial_mmr,
@@ -656,9 +632,7 @@ impl StateSync {
     }
 
     /// Fetches the sync data from the node by calling the following endpoints:
-    /// 1. `sync_chain_mmr_v2` — discovers the chain tip, gets the MMR deltas and chain tip header.
-    ///    The call repeats for each change of the validator configuration before the chain tip
-    ///    (see [`Self::fetch_chain_mmr_data`]).
+    /// 1. `sync_chain_mmr` — discovers the chain tip, gets the MMR delta and chain tip header.
     /// 2. `sync_notes` — loops until the full range to the chain tip is covered (handles paginated
     ///    responses).
     /// 3. `get_notes_by_id` — fetches public note bodies, plus attachment content the sync response
@@ -672,14 +646,58 @@ impl StateSync {
         account_ids: &[AccountId],
         note_tags: &Arc<BTreeSet<NoteTag>>,
     ) -> Result<Option<FetchedSyncData>, ClientError> {
-        // Step 1: Fetch the MMR deltas and chain tip header. Each response is validated against the
-        // range we requested and against the validator set that signs it.
-        let Some(chain_mmr) = self.fetch_chain_mmr_data(current_block_num).await? else {
-            // No progress — already at the tip.
+        // Step 1: Fetch the MMR delta and chain tip header.
+        let mut chain_mmr_info = self
+            .rpc_api
+            .sync_chain_mmr(current_block_num, SyncTarget::CommittedChainTip, None)
+            .await?;
+
+        // Validate the response covers the range we requested and is signed by the validator set.
+        Self::validate_chain_mmr_response(
+            &chain_mmr_info,
+            current_block_num,
+            &self.validator_config,
+        )?;
+
+        // The node stops at each block that changes the validator configuration. The previous
+        // configuration signs that block, so it is validated like the chain tip. The sync then
+        // continues from that block with the configuration that its header commits to.
+        let mut validator_checkpoints = Vec::new();
+        while chain_mmr_info.block_to < chain_mmr_info.target_height {
+            let checkpoint = chain_mmr_info.block_to;
+            let mut next = self
+                .rpc_api
+                .sync_chain_mmr(
+                    checkpoint,
+                    SyncTarget::CommittedChainTip,
+                    Some(chain_mmr_info.target_height),
+                )
+                .await?;
+
+            Self::validate_chain_mmr_response(
+                &next,
+                checkpoint,
+                chain_mmr_info.block_header.validator_config(),
+            )?;
+            if next.block_to == checkpoint {
+                return Err(ClientError::ChainValidationError(format!(
+                    "sync_chain_mmr returned no blocks after block {checkpoint}, which is below the sync target {}",
+                    next.target_height
+                )));
+            }
+
+            // The node only sends the protocol configuration with the response where it changes.
+            next.protocol_config = next.protocol_config.or(chain_mmr_info.protocol_config);
+            validator_checkpoints.push((chain_mmr_info.mmr_delta, chain_mmr_info.block_header));
+            chain_mmr_info = next;
+        }
+        let chain_tip = chain_mmr_info.block_to;
+
+        // No progress — already at the tip.
+        if chain_tip == current_block_num {
             info!(block_num = %current_block_num, "Already at chain tip, nothing to sync.");
             return Ok(None);
-        };
-        let chain_tip = chain_mmr.chain_tip_header.block_num();
+        }
 
         info!(
             block_from = %current_block_num,
@@ -711,94 +729,13 @@ impl StateSync {
         )?;
 
         Ok(Some(FetchedSyncData {
-            chain_mmr,
+            mmr_delta: chain_mmr_info.mmr_delta,
+            chain_tip_header: chain_mmr_info.block_header,
+            validator_checkpoints,
             note_blocks,
             transactions: transaction_records,
+            protocol_config: chain_mmr_info.protocol_config,
         }))
-    }
-
-    /// Fetches the chain MMR data from `current_block_num` to the chain tip.
-    ///
-    /// The first `sync_chain_mmr_v2` call pins the chain tip as the sync target. Each response ends
-    /// at a checkpoint block: the first block that changes the validator configuration, or the sync
-    /// target. The validator configuration before a checkpoint block signs it, so the signatures of
-    /// each checkpoint block are verified against the configuration that the client trusts at that
-    /// point. The client then trusts the configuration that the checkpoint block header commits to,
-    /// and continues from the checkpoint block until it reaches the sync target.
-    ///
-    /// Returns `None` when the client is already at the chain tip.
-    async fn fetch_chain_mmr_data(
-        &self,
-        current_block_num: BlockNumber,
-    ) -> Result<Option<ChainMmrData>, ClientError> {
-        let mut block_from = current_block_num;
-        let mut pinned_target = None;
-        let mut validator_config = self.validator_config.clone();
-        let mut validator_checkpoints = Vec::new();
-        let mut protocol_config = None;
-
-        loop {
-            let checkpoint = self
-                .rpc_api
-                .sync_chain_mmr_v2(block_from, SyncTarget::CommittedChainTip, pinned_target)
-                .await?;
-
-            Self::validate_chain_mmr_checkpoint(
-                &checkpoint,
-                block_from,
-                pinned_target,
-                &validator_config,
-            )?;
-
-            // The client is already at the chain tip. Only the first response can have an empty
-            // range, because every subsequent call starts below the pinned sync target.
-            if checkpoint.block_to == block_from {
-                return Ok(None);
-            }
-
-            let is_sync_target = checkpoint.is_sync_target();
-            let ChainMmrCheckpoint {
-                block_to,
-                mmr_delta,
-                block_header,
-                protocol_config: checkpoint_protocol_config,
-                target_height,
-                ..
-            } = checkpoint;
-
-            // The node sends a configuration only when its commitment changes over the range of a
-            // response, so a configuration from an earlier response stays active until a later
-            // response replaces it.
-            if checkpoint_protocol_config.is_some() {
-                protocol_config = checkpoint_protocol_config;
-            }
-
-            if is_sync_target {
-                // The client only reads the configuration of the block that it is synced to, so a
-                // configuration that the chain tip header does not commit to is dropped.
-                let protocol_config = protocol_config.filter(|config| {
-                    config.to_commitment() == block_header.protocol_config_commitment()
-                });
-
-                return Ok(Some(ChainMmrData {
-                    validator_checkpoints,
-                    mmr_delta,
-                    chain_tip_header: block_header,
-                    protocol_config,
-                }));
-            }
-
-            info!(
-                block_num = %block_to,
-                sync_target = %target_height,
-                "Verified a validator checkpoint below the chain tip, continuing the sync.",
-            );
-
-            block_from = block_to;
-            pinned_target = Some(target_height);
-            validator_config = block_header.validator_config().clone();
-            validator_checkpoints.push(ValidatorCheckpoint { mmr_delta, block_header });
-        }
     }
 
     // HELPERS
@@ -844,85 +781,47 @@ impl StateSync {
             .map_err(ClientError::RpcError)
     }
 
-    /// Validates a `sync_chain_mmr_v2` response against the request that produced it, and verifies
-    /// the validator signatures of the checkpoint block header.
-    ///
-    /// - `block_from` is the block that the request started from.
-    /// - `pinned_target` is the sync target that the request pinned. It is `None` for the first
-    ///   request of a sync, which lets the node select the sync target.
-    /// - `validator_config` is the validator configuration that the block header at `block_from`
-    ///   commits to. It signs every block after `block_from` up to the checkpoint block.
-    fn validate_chain_mmr_checkpoint(
-        checkpoint: &ChainMmrCheckpoint,
-        block_from: BlockNumber,
-        pinned_target: Option<BlockNumber>,
+    /// Validates that a `sync_chain_mmr` response covers the requested range and that the chain tip
+    /// block header carries the signatures of `validator_config`.
+    fn validate_chain_mmr_response(
+        chain_mmr_info: &ChainMmrInfo,
+        current_block_num: BlockNumber,
         validator_config: &ValidatorConfig,
     ) -> Result<(), ClientError> {
-        if checkpoint.block_header.block_num() != checkpoint.block_to {
+        if chain_mmr_info.block_header.block_num() != chain_mmr_info.block_to {
             return Err(ClientError::ChainValidationError(format!(
-                "sync_chain_mmr_v2 block_header.block_num ({}) does not match block_to ({})",
-                checkpoint.block_header.block_num(),
-                checkpoint.block_to
+                "sync_chain_mmr block_header.block_num ({}) does not match block_to ({})",
+                chain_mmr_info.block_header.block_num(),
+                chain_mmr_info.block_to
             )));
         }
-        if checkpoint.block_from != block_from {
+        if chain_mmr_info.block_from != current_block_num {
             return Err(ClientError::ChainValidationError(format!(
-                "sync_chain_mmr_v2 block_from mismatch: expected {block_from}, got {}",
-                checkpoint.block_from
+                "sync_chain_mmr block_from mismatch: expected {current_block_num}, got {}",
+                chain_mmr_info.block_from
             )));
         }
-        if checkpoint.block_to < block_from {
+        if chain_mmr_info.block_to < current_block_num {
             return Err(ClientError::ChainValidationError(format!(
-                "sync_chain_mmr_v2 block_to ({}) is behind current block {block_from}",
-                checkpoint.block_to
-            )));
-        }
-        if checkpoint.block_to > checkpoint.target_height {
-            return Err(ClientError::ChainValidationError(format!(
-                "sync_chain_mmr_v2 block_to ({}) is past the sync target ({})",
-                checkpoint.block_to, checkpoint.target_height
-            )));
-        }
-        if let Some(pinned_target) = pinned_target
-            && checkpoint.target_height != pinned_target
-        {
-            return Err(ClientError::ChainValidationError(format!(
-                "sync_chain_mmr_v2 target_height mismatch: expected the pinned target {pinned_target}, got {}",
-                checkpoint.target_height
+                "sync_chain_mmr block_to ({}) is behind current block {current_block_num}",
+                chain_mmr_info.block_to
             )));
         }
 
-        if checkpoint.block_to == block_from {
-            // An empty range is only valid when the client is at the sync target. Without this
-            // check, a node that does not advance keeps the sync in a loop.
-            if checkpoint.target_height != block_from {
-                return Err(ClientError::ChainValidationError(format!(
-                    "sync_chain_mmr_v2 returned no blocks after block {block_from}, but the sync target is {}",
-                    checkpoint.target_height
-                )));
-            }
-
-            // The node returns the header at `block_from`, which the client already trusts. The
-            // validator configuration before `block_from` signed that header, and the client does
-            // not hold that configuration, so the signatures are not verified. The header must
-            // commit to the validator configuration that the client trusts at `block_from`.
-            if checkpoint.block_header.validator_config() != validator_config {
-                return Err(ClientError::ChainValidationError(format!(
-                    "block header {block_from} from the node does not commit to the validator configuration that the client trusts"
-                )));
-            }
-
+        // An empty range returns the header of the block that the client is at. The validator
+        // configuration before that block signed it, so `validator_config` cannot verify it.
+        if chain_mmr_info.block_to == current_block_num {
             return Ok(());
         }
 
-        // Check that the trusted validator set signed the checkpoint block header.
-        checkpoint
+        // Check that the validator set signed the chain tip block header.
+        chain_mmr_info
             .block_signatures
-            .verify_against(checkpoint.block_header.commitment(), validator_config)
+            .verify_against(chain_mmr_info.block_header.commitment(), validator_config)
             .map_err(|err| {
                 ClientError::ChainValidationError(format!(
-                    "block header {} does not carry valid validator signatures: {err}",
-                    checkpoint.block_header.block_num()
+                    "chain tip block header {} does not carry valid validator signatures: {err}",
+                    chain_mmr_info.block_header.block_num()
                 ))
             })?;
 
@@ -965,46 +864,35 @@ impl StateSync {
         Ok(())
     }
 
-    /// Advances the partial MMR to the chain tip and inserts the chain-tip leaf into the partial
-    /// blockchain updates.
+    /// Applies the MMR delta and inserts the chain-tip leaf into the partial blockchain updates.
+    /// The delta excludes the chain-tip leaf because of the one-block lag in block header MMR
+    /// commitments, so the tip leaf has to be added separately.
     ///
-    /// The MMR advances through each validator checkpoint in chain order, and then to the chain
-    /// tip. Each delta excludes the leaf of the block that it leads to because of the one-block lag
-    /// in block header MMR commitments, so that leaf has to be added separately.
-    ///
-    /// Before each leaf is added, the post-delta peaks are checked against the chain commitment of
-    /// its block header to ensure the delta advanced the MMR to the expected state.
+    /// Before adding the chain-tip leaf, the post-delta peaks are checked against the chain tip
+    /// header's chain commitment to ensure the delta advanced the MMR to the expected state.
     fn advance_mmr(
-        validator_checkpoints: Vec<ValidatorCheckpoint>,
         mmr_delta: MmrDelta,
         chain_tip_header: &BlockHeader,
         current_partial_mmr: &mut PartialMmr,
         partial_blockchain_updates: &mut PartialBlockchainUpdates,
     ) -> Result<(), ClientError> {
-        let mut new_authentication_nodes = Vec::new();
+        let mut new_authentication_nodes =
+            current_partial_mmr.apply(mmr_delta).map_err(StoreError::MmrError)?;
+        let new_peaks = current_partial_mmr.peaks();
 
-        // A validator checkpoint only adds its leaf, so that the next delta applies on top of it.
-        // Its header is not stored, because the client only keeps the header of the chain tip.
-        for ValidatorCheckpoint { mmr_delta, block_header } in validator_checkpoints {
-            new_authentication_nodes.append(&mut Self::apply_mmr_delta(
-                mmr_delta,
-                &block_header,
-                current_partial_mmr,
-            )?);
-            new_authentication_nodes.append(
-                &mut current_partial_mmr
-                    .add(block_header.commitment(), false)
-                    .map_err(StoreError::MmrError)?,
-            );
+        // Verify that post-delta peaks match the block header's chain commitment. chain_commitment
+        // is the hash of MMR peaks for blocks 0..block_num-1, which is exactly the state after
+        // applying the delta.
+        let peaks_commitment = new_peaks.hash_peaks();
+        if peaks_commitment != chain_tip_header.chain_commitment() {
+            return Err(ClientError::ChainValidationError(format!(
+                "MMR peaks commitment is {} and does not match block header chain commitment {}",
+                peaks_commitment.to_hex(),
+                chain_tip_header.chain_commitment().to_hex()
+            )));
         }
 
-        new_authentication_nodes.append(&mut Self::apply_mmr_delta(
-            mmr_delta,
-            chain_tip_header,
-            current_partial_mmr,
-        )?);
-
-        partial_blockchain_updates.new_peaks = current_partial_mmr.peaks();
+        partial_blockchain_updates.new_peaks = new_peaks;
 
         // Note: we add the chain tip leaf to our MMR, but we cannot prove that it is effectively
         // the chain tip. In the current context of centralized trusted node, we assume it is valid.
@@ -1019,34 +907,6 @@ impl StateSync {
         partial_blockchain_updates.extend_authentication_nodes(new_authentication_nodes);
 
         Ok(())
-    }
-
-    /// Applies an MMR delta that leads to `block_header`, and returns the new authentication nodes.
-    ///
-    /// The delta excludes the leaf of `block_header`. The post-delta peaks are checked against the
-    /// chain commitment of `block_header`.
-    fn apply_mmr_delta(
-        mmr_delta: MmrDelta,
-        block_header: &BlockHeader,
-        partial_mmr: &mut PartialMmr,
-    ) -> Result<Vec<(InOrderIndex, Word)>, ClientError> {
-        let new_authentication_nodes =
-            partial_mmr.apply(mmr_delta).map_err(StoreError::MmrError)?;
-
-        // Verify that post-delta peaks match the block header's chain commitment. chain_commitment
-        // is the hash of MMR peaks for blocks 0..block_num-1, which is exactly the state after
-        // applying the delta.
-        let peaks_commitment = partial_mmr.peaks().hash_peaks();
-        if peaks_commitment != block_header.chain_commitment() {
-            return Err(ClientError::ChainValidationError(format!(
-                "MMR peaks commitment is {} and does not match the chain commitment {} of block header {}",
-                peaks_commitment.to_hex(),
-                block_header.chain_commitment().to_hex(),
-                block_header.block_num()
-            )));
-        }
-
-        Ok(new_authentication_nodes)
     }
 
     /// Screens each note block for relevance, returning those with client-relevant notes and their
@@ -1711,11 +1571,11 @@ impl ChainSyncData {
 struct ChainAdvance {
     /// Header of the chain tip the sync advanced to.
     chain_tip_header: BlockHeader,
-    /// Checkpoints between `block_from` and the chain tip, in chain order. Each one is a block that
-    /// the validator configuration before it signed.
-    validator_checkpoints: Vec<ValidatorCheckpoint>,
-    /// MMR delta from the last validator checkpoint to the chain tip, excluding the chain-tip leaf.
-    /// It starts at `block_from` when there is no validator checkpoint.
+    /// MMR delta and block header of each block before the chain tip that changes the validator
+    /// configuration, in chain order.
+    validator_checkpoints: Vec<(MmrDelta, BlockHeader)>,
+    /// MMR delta from `block_from`, or from the last validator checkpoint, to the chain tip,
+    /// excluding the chain-tip leaf.
     mmr_delta: MmrDelta,
     /// Note blocks as the node returned them. [`StateSync::derive_state_updates`] drains these into
     /// `relevant_note_blocks`, so this is empty by the time the update is built.
@@ -1895,7 +1755,6 @@ mod tests {
     use miden_protocol::assembly::DefaultSourceManager;
     use miden_protocol::asset::{Asset, FungibleAsset};
     use miden_protocol::block::{BlockNumber, BlockSignatures};
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
     use miden_protocol::crypto::merkle::MerklePath;
     use miden_protocol::crypto::merkle::mmr::{Forest, InOrderIndex, PartialMmr};
     use miden_protocol::note::{
@@ -1927,7 +1786,6 @@ mod tests {
     use miden_testing::{MockChainBuilder, MockTransactionInput};
 
     use super::*;
-    use crate::rpc::domain::sync::ChainMmrInfo;
     use crate::store::{OutputNoteRecord, OutputNoteState};
     use crate::test_utils::mock::MockRpcApi;
 
@@ -1975,18 +1833,6 @@ mod tests {
             .expect("the mock chain contains the block")
             .signatures()
             .clone()
-    }
-
-    /// Returns `count` random validator signing keys, to rotate the validator set of a mock chain.
-    fn random_signing_keys(count: usize) -> Vec<SigningKey> {
-        ValidatorConfig::random_with_signers(count).0
-    }
-
-    /// Returns the partial MMR of a client that is synced to the genesis block.
-    fn genesis_partial_mmr(mock_rpc: &MockRpcApi) -> PartialMmr {
-        let genesis_peaks =
-            mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
-        PartialMmr::from_peaks(genesis_peaks)
     }
 
     fn empty() -> StateSyncInput {
@@ -2750,19 +2596,69 @@ mod tests {
         assert_eq!(partial_mmr.forest(), forest_2);
     }
 
+    /// Verifies that a sync follows the changes of the validator set up to the chain tip. The node
+    /// stops at each block that changes the set, and the previous set signs that block.
+    #[tokio::test]
+    async fn sync_state_follows_validator_set_changes() {
+        let rotate_validators = |mock_rpc: &MockRpcApi| {
+            mock_rpc.prove_block_with_validator_rotation(ValidatorConfig::random_with_signers(2).0);
+        };
+        // Builds the component with the validator set that the chain tip header commits to.
+        let state_sync_at_chain_tip = |mock_rpc: &MockRpcApi| {
+            let validator_config =
+                mock_rpc.mock_chain.read().latest_block_header().validator_config().clone();
+            StateSync::new(
+                Arc::new(mock_rpc.clone()),
+                Arc::new(MockScreener),
+                None,
+                validator_config,
+            )
+        };
+
+        // The client is at genesis. The validator set changes at blocks 2, 3 and 5.
+        let mock_rpc = MockRpcApi::default();
+        let state_sync = state_sync_at_chain_tip(&mock_rpc);
+        mock_rpc.advance_blocks(1);
+        rotate_validators(&mock_rpc);
+        rotate_validators(&mock_rpc);
+        mock_rpc.advance_blocks(1);
+        rotate_validators(&mock_rpc);
+        mock_rpc.advance_blocks(1);
+
+        let genesis_peaks =
+            mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
+        let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
+        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+
+        assert_eq!(update.block_num(), mock_rpc.get_chain_tip_block_num());
+        assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
+        // Only the first response carries the protocol configuration, because it starts at genesis.
+        assert!(update.protocol_config().is_some());
+
+        // The next block changes the validator set again, and it is the chain tip.
+        let state_sync = state_sync_at_chain_tip(&mock_rpc);
+        rotate_validators(&mock_rpc);
+        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        assert_eq!(update.block_num(), mock_rpc.get_chain_tip_block_num());
+
+        // The client is at the chain tip and trusts the new set, which did not sign the chain tip.
+        // A sync without new blocks makes no progress and does not fail.
+        let state_sync = state_sync_at_chain_tip(&mock_rpc);
+        let forest = partial_mmr.forest();
+        state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        assert_eq!(partial_mmr.forest(), forest);
+
+        // The new set signs the next block.
+        mock_rpc.advance_blocks(1);
+        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        assert_eq!(update.block_num(), mock_rpc.get_chain_tip_block_num());
+        assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
+    }
+
     /// Builds a mock chain with a faucet that mints `num_blocks` notes, one per block. Returns the
     /// chain and the set of note tags for filtering.
     async fn build_chain_with_mint_notes(
         num_blocks: u64,
-    ) -> (miden_testing::MockChain, BTreeSet<NoteTag>) {
-        build_chain_with_mint_notes_and_rotations(num_blocks, &[]).await
-    }
-
-    /// Builds a mock chain like [`build_chain_with_mint_notes`], where each block in
-    /// `rotation_blocks` changes the validator set to a new random set.
-    async fn build_chain_with_mint_notes_and_rotations(
-        num_blocks: u64,
-        rotation_blocks: &[u64],
     ) -> (miden_testing::MockChain, BTreeSet<NoteTag>) {
         let mut builder = MockChainBuilder::new();
         let faucet = builder
@@ -2854,14 +2750,7 @@ mod tests {
 
             faucet_account.apply_patch(tx.account_patch()).unwrap();
             chain.add_pending_executed_transaction(&tx).unwrap();
-            // The first iteration proves block 1.
-            if rotation_blocks.contains(&(i + 1)) {
-                chain
-                    .prove_next_block_with_validator_config_rotation(random_signing_keys(2))
-                    .unwrap();
-            } else {
-                chain.prove_next_block().unwrap();
-            }
+            chain.prove_next_block().unwrap();
         }
 
         (chain, note_tags)
@@ -2952,18 +2841,15 @@ mod tests {
             .unwrap()
             .expect("should have progressed past genesis");
 
-        // Should have advanced to the chain tip. The validator set does not change, so the node
-        // returns the chain tip in a single checkpoint.
-        let chain_mmr = sync_data.chain_mmr;
-        assert_eq!(chain_mmr.chain_tip_header.block_num(), chain_tip);
-        assert!(chain_mmr.validator_checkpoints.is_empty());
+        // Should have advanced to the chain tip.
+        assert_eq!(sync_data.chain_tip_header.block_num(), chain_tip);
         assert!(!sync_data.note_blocks.is_empty(), "should have note blocks");
 
         // Apply the MMR delta and add the chain tip block.
         let _auth_nodes: Vec<(InOrderIndex, Word)> =
-            partial_mmr.apply(chain_mmr.mmr_delta).map_err(StoreError::MmrError).unwrap();
+            partial_mmr.apply(sync_data.mmr_delta).map_err(StoreError::MmrError).unwrap();
         partial_mmr
-            .add(chain_mmr.chain_tip_header.commitment(), false)
+            .add(sync_data.chain_tip_header.commitment(), false)
             .expect("chain tip should append to the partial MMR");
 
         assert_eq!(partial_mmr.forest().num_leaves(), chain_tip.as_u32() as usize + 1);
@@ -3208,10 +3094,10 @@ mod tests {
         );
     }
 
-    /// Verifies the validations performed on `sync_chain_mmr_v2` responses: a genuine mock-chain
+    /// Verifies the validations performed on `sync_chain_mmr` responses: a genuine mock-chain
     /// response passes, while each tampered variant is rejected with a `ChainValidationError`.
     #[tokio::test]
-    async fn validate_chain_mmr_checkpoint_rejects_tampered_responses() {
+    async fn validate_chain_mmr_response_rejects_tampered_responses() {
         let mock_rpc = MockRpcApi::default();
         mock_rpc.advance_blocks(3);
         let chain_tip = mock_rpc.get_chain_tip_block_num();
@@ -3220,117 +3106,36 @@ mod tests {
 
         let header_of =
             |block_num: u32| mock_rpc.mock_chain.read().block_header(block_num as usize);
-        let checkpoint_from = |block_from: BlockNumber| {
-            let mock_rpc = mock_rpc.clone();
-            async move {
-                mock_rpc
-                    .sync_chain_mmr_v2(block_from, SyncTarget::CommittedChainTip, None)
-                    .await
-                    .unwrap()
-            }
-        };
-        let validate = |checkpoint: &ChainMmrCheckpoint,
-                        block_from: BlockNumber,
-                        pinned_target: Option<BlockNumber>| {
-            StateSync::validate_chain_mmr_checkpoint(
-                checkpoint,
-                block_from,
-                pinned_target,
-                &validator_config,
-            )
-        };
-
-        // Sanity check: the untampered response passes validation, with and without a pinned
-        // target.
-        let checkpoint = checkpoint_from(current).await;
-        assert_eq!(checkpoint.block_to, chain_tip);
-        assert_eq!(checkpoint.target_height, chain_tip);
-        validate(&checkpoint, current, None).unwrap();
-        validate(&checkpoint, current, Some(chain_tip)).unwrap();
-
-        // The returned block header doesn't correspond to `block_to`.
-        let mut checkpoint = checkpoint_from(current).await;
-        checkpoint.block_header = header_of(chain_tip.as_u32() - 1);
-        let result = validate(&checkpoint, current, None);
-        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-
-        // `block_from` doesn't match the block the sync was requested from.
-        let mut checkpoint = checkpoint_from(current).await;
-        checkpoint.block_from = current + 1;
-        let result = validate(&checkpoint, current, None);
-        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-
-        // `block_to` (and its header) regress behind the client's current block.
-        let mut checkpoint = checkpoint_from(current).await;
-        checkpoint.block_from = chain_tip;
-        checkpoint.block_to = BlockNumber::GENESIS;
-        checkpoint.block_header = header_of(0);
-        let result = validate(&checkpoint, chain_tip, None);
-        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-
-        // The checkpoint block is past the sync target.
-        let mut checkpoint = checkpoint_from(current).await;
-        checkpoint.target_height = BlockNumber::from(chain_tip.as_u32() - 1);
-        let result = validate(&checkpoint, current, None);
-        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-
-        // The node doesn't return the sync target that the request pinned.
-        let checkpoint = checkpoint_from(current).await;
-        let result = validate(&checkpoint, current, Some(chain_tip + 1));
-        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-    }
-
-    /// Verifies the validations of a `sync_chain_mmr_v2` response with an empty block range: it is
-    /// only accepted when the client is at the sync target and the returned header commits to the
-    /// validator configuration that the client trusts.
-    #[tokio::test]
-    async fn validate_chain_mmr_checkpoint_checks_empty_ranges() {
-        let mock_rpc = MockRpcApi::default();
-        mock_rpc.advance_blocks(3);
-        let chain_tip = mock_rpc.get_chain_tip_block_num();
-        let validator_config = genesis_validator_config(&mock_rpc);
-
-        let empty_checkpoint = || async {
+        let chain_mmr_response = || async {
             mock_rpc
-                .sync_chain_mmr_v2(chain_tip, SyncTarget::CommittedChainTip, None)
+                .sync_chain_mmr(current, SyncTarget::CommittedChainTip, None)
                 .await
                 .unwrap()
         };
 
-        // Sanity check: a client at the chain tip gets an empty range, which passes validation.
-        let checkpoint = empty_checkpoint().await;
-        assert_eq!(checkpoint.block_from, chain_tip);
-        assert_eq!(checkpoint.block_to, chain_tip);
-        StateSync::validate_chain_mmr_checkpoint(&checkpoint, chain_tip, None, &validator_config)
-            .unwrap();
+        // Sanity check: the untampered response passes validation.
+        let response = chain_mmr_response().await;
+        StateSync::validate_chain_mmr_response(&response, current, &validator_config).unwrap();
 
-        // The signatures of an empty range are not verified: the validator configuration before the
-        // block signed them, and the client only holds the configuration of the block itself.
-        let mut checkpoint = empty_checkpoint().await;
-        checkpoint.block_signatures = BlockSignatures::new(Vec::new()).unwrap();
-        StateSync::validate_chain_mmr_checkpoint(&checkpoint, chain_tip, None, &validator_config)
-            .unwrap();
-
-        // An empty range below the sync target makes no progress, so it is rejected.
-        let mut checkpoint = empty_checkpoint().await;
-        checkpoint.target_height = chain_tip + 1;
-        let result = StateSync::validate_chain_mmr_checkpoint(
-            &checkpoint,
-            chain_tip,
-            None,
-            &validator_config,
-        );
+        // The returned block header doesn't correspond to `block_to`.
+        let mut response = chain_mmr_response().await;
+        response.block_header = header_of(chain_tip.as_u32() - 1);
+        let result = StateSync::validate_chain_mmr_response(&response, current, &validator_config);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
 
-        // The returned header commits to a validator configuration that the client doesn't trust.
-        let checkpoint = empty_checkpoint().await;
-        let (_, other_validator_config) = ValidatorConfig::random_with_signers(1);
-        let result = StateSync::validate_chain_mmr_checkpoint(
-            &checkpoint,
-            chain_tip,
-            None,
-            &other_validator_config,
-        );
+        // `block_from` doesn't match the block the sync was requested from.
+        let mut response = chain_mmr_response().await;
+        response.block_from = current + 1;
+        let result = StateSync::validate_chain_mmr_response(&response, current, &validator_config);
+        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
+
+        // `block_to` (and its header) regress behind the client's current block.
+        let mut response = chain_mmr_response().await;
+        response.block_from = chain_tip;
+        response.block_to = BlockNumber::GENESIS;
+        response.block_header = header_of(0);
+        let result =
+            StateSync::validate_chain_mmr_response(&response, chain_tip, &validator_config);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
     }
 
@@ -3357,11 +3162,10 @@ mod tests {
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
     }
 
-    /// Verifies that `validate_chain_mmr_checkpoint` authenticates the checkpoint block header
-    /// against the validator set, so a header served without the signatures of that set is
-    /// rejected.
+    /// Verifies that `validate_chain_mmr_response` authenticates the chain tip header against the
+    /// validator set, so a header served without the signatures of that set is rejected.
     #[tokio::test]
-    async fn validate_chain_mmr_checkpoint_rejects_header_without_valid_signatures() {
+    async fn validate_chain_mmr_response_rejects_chain_tip_without_valid_signatures() {
         let mock_rpc = MockRpcApi::default();
         mock_rpc.advance_blocks(3);
         let chain_tip = mock_rpc.get_chain_tip_block_num();
@@ -3371,252 +3175,23 @@ mod tests {
         assert!(!validator_config.is_empty(), "the mock chain must commit a validator set");
 
         // The signatures the validator set produced for the chain tip are accepted.
-        let mut checkpoint = mock_rpc
-            .sync_chain_mmr_v2(current, SyncTarget::CommittedChainTip, None)
+        let mut chain_mmr_info = mock_rpc
+            .sync_chain_mmr(current, SyncTarget::CommittedChainTip, None)
             .await
             .unwrap();
-        StateSync::validate_chain_mmr_checkpoint(&checkpoint, current, None, &validator_config)
+        StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config)
             .unwrap();
 
         let parent = BlockNumber::from(chain_tip.as_u32() - 1);
-        // Override the checkpoint with the signatures of a different block
-        checkpoint.block_signatures = block_signatures(&mock_rpc, parent);
-        // `validate_chain_mmr_checkpoint` returns an error when the signature verification fails
+        // Override the chain_mmr_info with the signatures of a different block
+        chain_mmr_info.block_signatures = block_signatures(&mock_rpc, parent);
+        // `validate_chain_mmr_response` returns an error when the signature verification fails
         let result =
-            StateSync::validate_chain_mmr_checkpoint(&checkpoint, current, None, &validator_config);
+            StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config);
         assert!(
             matches!(result, Err(ClientError::ChainValidationError(_))),
             "signatures of another block must be rejected, got {result:?}"
         );
-    }
-
-    /// Verifies that a response which skips a block that changes the validator set is rejected. The
-    /// new validator set signs the returned header, and the client does not trust that set before
-    /// it verifies the block that commits to it.
-    #[tokio::test]
-    async fn validate_chain_mmr_checkpoint_rejects_response_that_skips_a_validator_rotation() {
-        let mock_rpc = MockRpcApi::default();
-        mock_rpc.advance_blocks(1);
-        mock_rpc.prove_block_with_validator_rotation(random_signing_keys(2));
-        mock_rpc.advance_blocks(2);
-        let chain_tip = mock_rpc.get_chain_tip_block_num();
-        let current = BlockNumber::GENESIS;
-        let validator_config = genesis_validator_config(&mock_rpc);
-
-        // `sync_chain_mmr` returns the delta directly to the chain tip.
-        let ChainMmrInfo {
-            block_from,
-            block_to,
-            mmr_delta,
-            block_header,
-            protocol_config,
-            block_signatures,
-        } = mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap();
-        assert_eq!(block_to, chain_tip);
-        let checkpoint = ChainMmrCheckpoint {
-            block_from,
-            block_to,
-            mmr_delta,
-            block_header,
-            protocol_config,
-            block_signatures,
-            target_height: chain_tip,
-        };
-
-        let result =
-            StateSync::validate_chain_mmr_checkpoint(&checkpoint, current, None, &validator_config);
-        assert!(
-            matches!(result, Err(ClientError::ChainValidationError(_))),
-            "a header that an untrusted validator set signed must be rejected, got {result:?}"
-        );
-    }
-
-    /// Verifies that a sync follows every change of the validator set between the block of the
-    /// client and the chain tip.
-    ///
-    /// The validator set changes at blocks 3, 6 and 7. A client at genesis only trusts the genesis
-    /// validator set, so the sync must verify each of those blocks against the set before it, and
-    /// reach the chain tip in one pass.
-    #[tokio::test]
-    async fn sync_state_follows_validator_rotations() {
-        let mock_rpc = MockRpcApi::default();
-        mock_rpc.advance_blocks(2);
-        mock_rpc.prove_block_with_validator_rotation(random_signing_keys(2));
-        mock_rpc.advance_blocks(2);
-        mock_rpc.prove_block_with_validator_rotation(random_signing_keys(1));
-        mock_rpc.prove_block_with_validator_rotation(random_signing_keys(3));
-        mock_rpc.advance_blocks(1);
-        let chain_tip = mock_rpc.get_chain_tip_block_num();
-        assert_eq!(chain_tip, BlockNumber::from(8u32));
-        let chain_tip_header = mock_rpc.mock_chain.read().latest_block_header();
-
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
-
-        // The node stops at each block that changes the validator set, and then at the chain tip.
-        let chain_mmr = state_sync
-            .fetch_chain_mmr_data(BlockNumber::GENESIS)
-            .await
-            .unwrap()
-            .expect("should have progressed past genesis");
-        let checkpoint_blocks: Vec<u32> = chain_mmr
-            .validator_checkpoints
-            .iter()
-            .map(|checkpoint| checkpoint.block_header.block_num().as_u32())
-            .collect();
-        assert_eq!(checkpoint_blocks, [3, 6, 7]);
-        assert_eq!(chain_mmr.chain_tip_header.block_num(), chain_tip);
-
-        let mut partial_mmr = genesis_partial_mmr(&mock_rpc);
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
-
-        // The partial MMR is at the chain tip, with the same peaks as the MMR of the chain.
-        assert_eq!(update.block_num(), chain_tip);
-        assert_eq!(partial_mmr.forest().num_leaves(), chain_tip.as_usize() + 1);
-        assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
-
-        // The stored peaks are the peaks before the chain tip leaf.
-        let peaks_before_chain_tip =
-            mock_rpc.get_mmr().peaks_at(Forest::new(chain_tip.as_usize()).unwrap()).unwrap();
-        assert_eq!(update.partial_blockchain_updates().new_peaks, peaks_before_chain_tip);
-
-        // Only the chain tip header is staged. It commits to the validator set that the client
-        // trusts after the sync, which is the set of the last rotation.
-        let staged_headers: Vec<&BlockHeader> = update
-            .partial_blockchain_updates()
-            .block_headers()
-            .map(|(header, _)| header)
-            .collect();
-        assert_eq!(staged_headers, [&chain_tip_header]);
-        assert_ne!(chain_tip_header.validator_config(), &genesis_validator_config(&mock_rpc));
-
-        // The protocol configuration arrives with the first checkpoint, because the sync starts at
-        // genesis. The update keeps it, because the chain tip commits to it.
-        assert_eq!(
-            update.protocol_config().map(ProtocolConfig::to_commitment),
-            Some(chain_tip_header.protocol_config_commitment())
-        );
-    }
-
-    /// Verifies that a client can sync while the chain tip is a block that changes the validator
-    /// set, and that the new validator set signs the blocks after it.
-    ///
-    /// The validator set before the chain tip signs the chain tip. A client at the chain tip only
-    /// holds the set that the chain tip header commits to, so it cannot verify those signatures
-    /// again. The sync must report no progress, and must not fail.
-    #[tokio::test]
-    async fn sync_state_makes_no_progress_at_a_validator_rotation_block() {
-        let mock_rpc = MockRpcApi::default();
-        mock_rpc.advance_blocks(2);
-        mock_rpc.prove_block_with_validator_rotation(random_signing_keys(2));
-        let chain_tip = mock_rpc.get_chain_tip_block_num();
-
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
-        let mut partial_mmr = genesis_partial_mmr(&mock_rpc);
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
-        assert_eq!(update.block_num(), chain_tip);
-
-        // The client now trusts the validator set that the chain tip header commits to.
-        let rotated_validator_config =
-            mock_rpc.mock_chain.read().latest_block_header().validator_config().clone();
-        assert_ne!(rotated_validator_config, genesis_validator_config(&mock_rpc));
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            rotated_validator_config,
-        );
-
-        // Without new blocks, the sync makes no progress.
-        let forest = partial_mmr.forest();
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
-        assert_eq!(update.block_num(), chain_tip);
-        assert_eq!(partial_mmr.forest(), forest);
-
-        // The new validator set signs the next blocks.
-        mock_rpc.advance_blocks(2);
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
-        assert_eq!(update.block_num(), chain_tip + 2);
-        assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
-    }
-
-    /// Verifies that a sync rejects the blocks of a validator set that the client does not trust,
-    /// and leaves the partial MMR unchanged.
-    #[tokio::test]
-    async fn sync_state_rejects_blocks_signed_by_an_untrusted_validator_set() {
-        let mock_rpc = MockRpcApi::default();
-        mock_rpc.advance_blocks(1);
-        mock_rpc.prove_block_with_validator_rotation(random_signing_keys(2));
-        mock_rpc.advance_blocks(2);
-
-        // The client is at block 2, which changes the validator set. The genesis validator set does
-        // not sign the blocks after it.
-        let peaks_at_block_2 = mock_rpc.get_mmr().peaks_at(Forest::new(3).unwrap()).unwrap();
-        let mut partial_mmr = PartialMmr::from_peaks(peaks_at_block_2);
-        let forest = partial_mmr.forest();
-
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
-        let result = state_sync.sync_state(&mut partial_mmr, empty()).await;
-
-        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-        assert_eq!(partial_mmr.forest(), forest);
-    }
-
-    /// Verifies that note blocks before, at and after the blocks that change the validator set are
-    /// authenticated against the chain tip and tracked in the partial MMR.
-    #[tokio::test]
-    async fn sync_state_tracks_note_blocks_across_validator_rotations() {
-        // Blocks 1 to 4 each hold a note. Blocks 2 and 3 change the validator set.
-        let (chain, note_tags) = build_chain_with_mint_notes_and_rotations(4, &[2, 3]).await;
-        let mock_rpc = MockRpcApi::new(chain);
-        mock_rpc.advance_blocks(1);
-        let chain_tip = mock_rpc.get_chain_tip_block_num();
-        assert_eq!(chain_tip, BlockNumber::from(5u32));
-
-        let mut partial_mmr = genesis_partial_mmr(&mock_rpc);
-        let validator_config = genesis_validator_config(&mock_rpc);
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            validator_config,
-        )
-        .with_note_observer(Arc::new(AlwaysRelevantObserver));
-        let mut input = empty();
-        input.note_tags = note_tags;
-
-        let update = state_sync.sync_state(&mut partial_mmr, input).await.unwrap();
-
-        assert_eq!(update.block_num(), chain_tip);
-        assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
-        for note_block in 1..=4u32 {
-            assert!(
-                partial_mmr.is_tracked(note_block as usize),
-                "note block {note_block} must be tracked in the partial MMR"
-            );
-            assert!(
-                update.partial_blockchain_updates().block_headers_to_store(chain_tip).any(
-                    |(header, is_relevant)| {
-                        header.block_num() == BlockNumber::from(note_block) && *is_relevant
-                    }
-                ),
-                "note block {note_block} must be staged as relevant"
-            );
-        }
     }
 
     /// Verifies that `advance_mmr` rejects an MMR delta whose post-apply peaks don't match the
@@ -3639,7 +3214,6 @@ mod tests {
             .get_delta(Forest::new(1).unwrap(), Forest::new(chain_tip.as_usize()).unwrap())
             .unwrap();
         StateSync::advance_mmr(
-            Vec::new(),
             full_delta,
             &chain_tip_header,
             &mut genesis_partial_mmr(),
@@ -3653,7 +3227,6 @@ mod tests {
             .get_delta(Forest::new(1).unwrap(), Forest::new(chain_tip.as_usize() - 1).unwrap())
             .unwrap();
         let result = StateSync::advance_mmr(
-            Vec::new(),
             truncated_delta,
             &chain_tip_header,
             &mut genesis_partial_mmr(),

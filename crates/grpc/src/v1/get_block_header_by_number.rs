@@ -49,6 +49,35 @@ impl RpcMethod for GetBlockHeaderByNumber {
             .await?
             .into_inner();
 
+        self.decode(response)
+    }
+
+    fn validate(&self, output: &Self::Output) -> Result<(), RpcError> {
+        verify_block_num(self.block_num, output.block_header.block_num())?;
+
+        // The store keys a configuration by its own commitment, so a configuration that does not
+        // match the header is unusable.
+        if let Some(protocol_config) = &output.protocol_config {
+            let returned = protocol_config.to_commitment();
+            let expected = output.block_header.protocol_config_commitment();
+            if returned != expected {
+                return Err(RpcError::InvalidResponse(format!(
+                    "node returned a protocol configuration with commitment {returned} for a block header that commits to {expected}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl GetBlockHeaderByNumber {
+    /// Decodes the response of `GetBlockHeaderByNumber`. The data that the request includes must be
+    /// present.
+    pub(crate) fn decode(
+        &self,
+        response: proto::node::v1::GetBlockHeaderByNumberResponse,
+    ) -> Result<BlockHeaderResponse, RpcError> {
         let block_header: BlockHeader = response
             .block_header
             .ok_or(RpcError::ExpectedDataMissing("BlockHeader".into()))?
@@ -86,23 +115,5 @@ impl RpcMethod for GetBlockHeaderByNumber {
         };
 
         Ok(BlockHeaderResponse { block_header, mmr_proof, protocol_config })
-    }
-
-    fn validate(&self, output: &Self::Output) -> Result<(), RpcError> {
-        verify_block_num(self.block_num, output.block_header.block_num())?;
-
-        // The store keys a configuration by its own commitment, so a configuration that does not
-        // match the header is unusable.
-        if let Some(protocol_config) = &output.protocol_config {
-            let returned = protocol_config.to_commitment();
-            let expected = output.block_header.protocol_config_commitment();
-            if returned != expected {
-                return Err(RpcError::InvalidResponse(format!(
-                    "node returned a protocol configuration with commitment {returned} for a block header that commits to {expected}"
-                )));
-            }
-        }
-
-        Ok(())
     }
 }

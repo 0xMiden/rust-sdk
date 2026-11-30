@@ -25,10 +25,26 @@ impl RpcMethod for GetTransactionEncryptionKey {
                     )
                     .await
             })
-            .await?
-            .into_inner()
-            .key
-            .ok_or(RpcError::ExpectedDataMissing("TransactionEncryptionKey".to_owned()))?;
+            .await?;
+
+        Self::decode(response.into_inner().key)
+    }
+
+    fn validate(&self, _output: &Self::Output) -> Result<(), RpcError> {
+        // The request carries no payload to check the response against. Trust in the served key
+        // comes from the validator attestation, which the caller verifies via
+        // `AttestedTransactionEncryptionKey::verify`.
+        Ok(())
+    }
+}
+
+impl GetTransactionEncryptionKey {
+    /// Decodes the key of a `GetTransactionEncryptionKey` response.
+    pub(crate) fn decode(
+        key: Option<proto::submission::TransactionEncryptionKey>,
+    ) -> Result<AttestedTransactionEncryptionKey, RpcError> {
+        let response =
+            key.ok_or(RpcError::ExpectedDataMissing("TransactionEncryptionKey".to_owned()))?;
 
         // An undecodable attestation is skipped rather than failing the whole response, so that one
         // junk entry served by the relaying operator cannot hide a valid attestation behind it.
@@ -79,12 +95,5 @@ impl RpcMethod for GetTransactionEncryptionKey {
             attestations,
             next_key,
         })
-    }
-
-    fn validate(&self, _output: &Self::Output) -> Result<(), RpcError> {
-        // The request carries no payload to check the response against. Trust in the served key
-        // comes from the validator attestation, which the caller verifies via
-        // `AttestedTransactionEncryptionKey::verify`.
-        Ok(())
     }
 }

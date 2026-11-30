@@ -7,6 +7,7 @@ use miden_node_proto_build::{
     note_transport_api_descriptor,
     remote_prover_api_descriptor,
     rpc_api_descriptor,
+    rpc_v2_api_descriptor,
 };
 use miette::IntoDiagnostic;
 use tonic_prost_build::FileDescriptorSet;
@@ -23,7 +24,7 @@ fn main() -> miette::Result<()> {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").into_diagnostic()?);
 
-    compile_client_proto(&out_dir, "rpc", rpc_api_descriptor(), RPC_SKIP_DEBUG)?;
+    compile_client_proto(&out_dir, "rpc", rpc_api_descriptors(), RPC_SKIP_DEBUG)?;
     compile_client_proto(&out_dir, "note_transport", note_transport_api_descriptor(), &[])?;
     compile_client_proto(&out_dir, "remote_prover", remote_prover_api_descriptor(), &[])?;
 
@@ -95,6 +96,20 @@ fn compile_client_proto(
     generate_wrapper(out_dir, &nostd_dir, &format!("{api}_nostd.rs"))?;
 
     Ok(())
+}
+
+/// Returns the descriptors of every node RPC API version that the client supports.
+///
+/// The descriptor set of each version embeds the schemas that it imports. The versions share most
+/// of these schemas, and prost must generate each file only once.
+fn rpc_api_descriptors() -> FileDescriptorSet {
+    let mut descriptors = rpc_api_descriptor();
+    for file in rpc_v2_api_descriptor().file {
+        if !descriptors.file.iter().any(|known| known.name == file.name) {
+            descriptors.file.push(file);
+        }
+    }
+    descriptors
 }
 
 // WRAPPER GENERATION

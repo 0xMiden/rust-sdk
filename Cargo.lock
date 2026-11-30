@@ -2946,6 +2946,7 @@ dependencies = [
  "hex",
  "miden-agglayer",
  "miden-client",
+ "miden-client-grpc",
  "miden-client-sqlite-store",
  "miden-protocol 1.0.0-rc.1 (git+https://github.com/0xMiden/protocol?rev=f852ae6e195218a3e6ff49133feee81b93b34aa1)",
  "rand 0.10.3",

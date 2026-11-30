@@ -13,6 +13,7 @@ mod status;
 mod storage_map;
 mod sync;
 mod transaction;
+mod versions;
 
 // UTILITIES
 // ================================================================================================

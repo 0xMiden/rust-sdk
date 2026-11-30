@@ -18,6 +18,7 @@ path = "tests/integration.rs"
 # Workspace dependencies
 miden-agglayer            = { features = ["std", "testing"], workspace = true }
 miden-client              = { features = ["std", "testing", "tonic"], workspace = true }
+miden-client-grpc         = { features = ["std"], workspace = true }
 miden-client-sqlite-store = { workspace = true }
 miden-protocol            = { default-features = false, features = ["testing"], workspace = true }
 

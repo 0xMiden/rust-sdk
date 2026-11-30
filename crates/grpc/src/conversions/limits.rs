@@ -49,9 +49,49 @@ impl TryFrom<proto::node::v1::GetLimitsResponse> for RpcLimits {
     }
 }
 
+impl TryFrom<proto::node::v2::GetLimitsResponse> for crate::v2::LimitsResponse {
+    type Error = RpcConversionError;
+
+    fn try_from(proto: proto::node::v2::GetLimitsResponse) -> Result<Self, Self::Error> {
+        let proto = proto::node::v1::GetLimitsResponse::from(proto);
+        Ok(Self {
+            note_ids_limit: get_param(&proto, RpcEndpoint::GetNotesById, "note_id")?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `miden.node.v2` API reports only the limits of its own endpoints.
+    #[test]
+    fn decodes_v2_limits_without_the_v1_endpoints() {
+        let mut proto = proto::node::v2::GetLimitsResponse::default();
+        let limits = crate::v2::LimitsResponse::try_from(proto.clone());
+        assert!(matches!(
+            limits,
+            Err(RpcConversionError::MissingFieldInProtobufRepresentation { .. })
+        ));
+
+        proto.endpoints.insert(
+            RpcEndpoint::GetNotesById.proto_name().into(),
+            proto::node::v2::EndpointLimits {
+                parameters: [(String::from("note_id"), 100)].into(),
+            },
+        );
+        let limits = crate::v2::LimitsResponse::try_from(proto.clone()).unwrap();
+        assert_eq!(limits.note_ids_limit, 100);
+
+        proto
+            .endpoints
+            .get_mut(RpcEndpoint::GetNotesById.proto_name())
+            .unwrap()
+            .parameters
+            .insert("note_id".into(), 0);
+        let limits = crate::v2::LimitsResponse::try_from(proto);
+        assert!(matches!(limits, Err(RpcConversionError::InvalidField(_))), "got {limits:?}");
+    }
 
     #[test]
     fn rejects_zero_limits_from_rpc_response() {

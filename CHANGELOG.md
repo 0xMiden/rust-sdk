@@ -123,6 +123,7 @@
 * [BREAKING][removal][rust] Removed `ClientError::DataDeserializationError`. The client no longer decodes setting values, so nothing produced it ([#2749](https://github.com/0xMiden/rust-sdk/pull/2749)).
 * [BREAKING][arch][rust] Moved the `NoteTransportClient` trait, `NoteTransportPage`, `NoteInfo`, `TransportNote` and `NoteTransportError` to `miden-client-core`. `miden_client::note_transport` re-exports them, so their paths keep working. Removed the `miden_client::note_transport::errors` module ([#2749](https://github.com/0xMiden/rust-sdk/pull/2749)).
 * [BREAKING][removal][rust] Removed the public `miden_client::note_transport::generated` module with the protobuf bindings of the note transport API. `miden-client-grpc` keeps the bindings private (#TBD).
+* [BREAKING][type][rust] `RemoteTransactionProver::prove` reports `RemoteProverClientError` instead of `TransactionProverError`. The `TransactionProver` implementation still reports `TransactionProverError`, with the remote prover error as its source (#TBD).
 
 ### Features
 

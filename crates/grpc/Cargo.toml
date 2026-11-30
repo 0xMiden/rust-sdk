@@ -23,7 +23,6 @@ std = [
   "miden-client-core/std",
   "miden-objects/std",
   "miden-protocol/std",
-  "miden-tx/std",
   "tonic/tls-native-roots",
   "tonic/tls-ring",
   "tonic/transport",
@@ -34,7 +33,6 @@ std = [
 miden-client-core = { workspace = true }
 miden-objects     = { workspace = true }
 miden-protocol    = { workspace = true }
-miden-tx          = { workspace = true }
 
 # External dependencies
 async-trait  = { workspace = true }

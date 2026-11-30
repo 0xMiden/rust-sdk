@@ -2909,7 +2909,6 @@ dependencies = [
  "miden-protocol",
  "miden-standards",
  "miden-testing",
- "miden-tx",
  "miette",
  "prost",
  "thiserror",

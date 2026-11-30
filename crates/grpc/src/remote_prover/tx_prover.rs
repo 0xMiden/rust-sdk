@@ -1,11 +1,9 @@
-use alloc::string::String;
-use alloc::sync::Arc;
 use core::time::Duration;
+use std::sync::Arc;
 
 use miden_objects::{BuildUnchecked, DecodeMessage};
 use miden_protocol::transaction::{ProvenTransaction, TransactionWitness};
 use miden_protocol::vm::FutureMaybeSend;
-use miden_tx::TransactionProverError;
 use tokio::sync::Mutex;
 
 use super::api_client::ApiClient;
@@ -70,27 +68,22 @@ impl RemoteTransactionProver {
     pub fn prove(
         &self,
         witness: &TransactionWitness,
-    ) -> impl FutureMaybeSend<Result<ProvenTransaction, TransactionProverError>> {
+    ) -> impl FutureMaybeSend<Result<ProvenTransaction, RemoteProverClientError>> {
         async move {
-            self.connect().await.map_err(|err| {
-                TransactionProverError::other_with_source(
-                    "failed to connect to the remote prover",
-                    err,
-                )
-            })?;
+            self.connect().await?;
 
             let mut client = self
                 .client
                 .lock()
                 .await
                 .as_ref()
-                .ok_or_else(|| TransactionProverError::other("client should be connected"))?
+                .ok_or_else(|| RemoteProverClientError::other("client should be connected"))?
                 .clone();
 
             let request = tonic::Request::new(witness.into());
 
             let response = client.prove(request).await.map_err(|err| {
-                TransactionProverError::other_with_source("failed to prove transaction", err)
+                RemoteProverClientError::other_with_source("failed to prove transaction", err)
             })?;
 
             ProvenTransaction::try_from(response.into_inner())
@@ -102,32 +95,32 @@ impl RemoteTransactionProver {
 // ================================================================================================
 
 impl TryFrom<proto::ProveResponse> for ProvenTransaction {
-    type Error = TransactionProverError;
+    type Error = RemoteProverClientError;
 
     fn try_from(response: proto::ProveResponse) -> Result<Self, Self::Error> {
         match response.proof {
             Some(proto::prove_response::Proof::Transaction(transaction)) => transaction
                 .decode_fields()
                 .map_err(|err| {
-                    TransactionProverError::other_with_source(
+                    RemoteProverClientError::other_with_source(
                         "failed to decode the transaction proof",
                         err,
                     )
                 })?
                 .build_unchecked()
                 .map_err(|err| {
-                    TransactionProverError::other_with_source(
+                    RemoteProverClientError::other_with_source(
                         "failed to build the transaction proof",
                         err,
                     )
                 }),
-            Some(proto::prove_response::Proof::Batch(_)) => Err(TransactionProverError::other(
+            Some(proto::prove_response::Proof::Batch(_)) => Err(RemoteProverClientError::other(
                 "expected a transaction proof, got a batch proof",
             )),
-            Some(proto::prove_response::Proof::Block(_)) => Err(TransactionProverError::other(
+            Some(proto::prove_response::Proof::Block(_)) => Err(RemoteProverClientError::other(
                 "expected a transaction proof, got a block proof",
             )),
-            None => Err(TransactionProverError::other("prover returned no proof")),
+            None => Err(RemoteProverClientError::other("prover returned no proof")),
         }
     }
 }

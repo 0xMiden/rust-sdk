@@ -34,6 +34,8 @@ impl TransactionProver for RemoteTransactionProver {
         &self,
         witness: TransactionWitness,
     ) -> Result<ProvenTransaction, TransactionProverError> {
-        self.prove(&witness).await
+        RemoteTransactionProver::prove(self, &witness).await.map_err(|err| {
+            TransactionProverError::other_with_source("the remote prover failed", err)
+        })
     }
 }

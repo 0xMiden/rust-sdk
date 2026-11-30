@@ -264,32 +264,6 @@ fn register_account_hints_are_distinct_and_link_the_docs() {
     assert_ne!(hints[0], hints[2]);
 }
 
-// CHAIN MMR SYNC HINTS
-// ================================================================================================
-
-/// A node from before the `SyncChainMmrV2` endpoint answers with `Unimplemented`. The hint must
-/// name the endpoint, so that the caller knows that the node is too old for this client.
-#[test]
-fn sync_chain_mmr_v2_hint_explains_an_unsupported_node() {
-    let unsupported = |endpoint| {
-        ClientError::RpcError(RpcError::RequestError {
-            endpoint,
-            error_kind: GrpcError::Unimplemented,
-            endpoint_error: None,
-            source: None,
-        })
-    };
-
-    let hint = Option::<ErrorHint>::from(&unsupported(RpcEndpoint::SyncChainMmrV2))
-        .expect("an unsupported chain MMR sync carries a hint")
-        .into_help_message();
-    assert!(hint.contains("SyncChainMmrV2"), "{hint}");
-    assert!(hint.contains("cli-troubleshooting"), "{hint}");
-
-    // An unsupported endpoint that the sync does not depend on carries no hint.
-    assert!(Option::<ErrorHint>::from(&unsupported(RpcEndpoint::SyncChainMmr)).is_none());
-}
-
 // ALLOWLIST INSPECTION
 // ================================================================================================
 

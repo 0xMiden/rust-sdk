@@ -12,7 +12,6 @@
 ### Features
 
 * [FEATURE][rust] Added `MockRpcApi::prove_block_with_validator_rotation` to the `testing` feature. It proves a block that changes the validator set of the mock chain.
-* [FEATURE][cli] A sync against a node that does not serve `SyncChainMmrV2` reports a hint that names the endpoint.
 
 ## 0.18.2 (2026-11-13)
 

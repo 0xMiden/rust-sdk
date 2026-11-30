@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use miden_node_proto_build::rpc_api_descriptor;
+use miden_node_proto_build::{rpc_api_descriptor, rpc_v2_api_descriptor};
 use miette::IntoDiagnostic;
 
 const RPC_STD_DIR: &str = "rpc/std";
@@ -49,7 +49,7 @@ fn canonical_object_config() -> tonic_prost_build::Config {
 
 /// Generates the Rust protobuf bindings for the RPC client.
 fn compile_tonic_client_proto(out_dir: &Path) -> miette::Result<()> {
-    let file_descriptors = rpc_api_descriptor();
+    let file_descriptors = rpc_api_descriptors();
 
     let std_out = out_dir.join(RPC_STD_DIR);
     let nostd_out = out_dir.join(RPC_NOSTD_DIR);
@@ -82,6 +82,20 @@ fn compile_tonic_client_proto(out_dir: &Path) -> miette::Result<()> {
         .into_diagnostic()?;
 
     Ok(())
+}
+
+/// Returns the descriptors of every node RPC API version that the client supports.
+///
+/// The descriptor set of each version embeds the schemas that it imports. The versions share most
+/// of these schemas, and prost must generate each file only once.
+fn rpc_api_descriptors() -> tonic_prost_build::FileDescriptorSet {
+    let mut descriptors = rpc_api_descriptor();
+    for file in rpc_v2_api_descriptor().file {
+        if !descriptors.file.iter().any(|known| known.name == file.name) {
+            descriptors.file.push(file);
+        }
+    }
+    descriptors
 }
 
 // WRAPPER GENERATION

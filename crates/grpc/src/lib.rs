@@ -1,7 +1,7 @@
 //! Default gRPC implementation of the `miden-client-core` `NodeRpcClient` trait.
 //!
 //! [`GrpcClient::call`] calls one endpoint of a specific node RPC API version, such as the types in
-//! [`v1`]. [`GrpcClient::subscribe`] opens one server-streaming endpoint.
+//! [`v1`] and [`v2`]. [`GrpcClient::subscribe`] opens one server-streaming endpoint.
 
 mod conversions;
 mod endpoint;
@@ -25,3 +25,4 @@ mod pagination;
 mod validation;
 
 pub mod v1;
+pub mod v2;

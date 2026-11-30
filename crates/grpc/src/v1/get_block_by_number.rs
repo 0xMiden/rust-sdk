@@ -31,7 +31,7 @@ impl RpcMethod for GetBlockByNumber {
             })
             .await?;
 
-        decode_block_response(response.into_inner())
+        Self::decode(response.into_inner())
     }
 
     fn validate(&self, (block, _proof): &Self::Output) -> Result<(), RpcError> {
@@ -39,22 +39,25 @@ impl RpcMethod for GetBlockByNumber {
     }
 }
 
-/// Decodes the response of `GetBlockByNumber`.
-///
-/// The response carries the signed block and its proof in separate fields, so the block bytes
-/// decode as a [`SignedBlock`] and never as a `ProvenBlock`. The node omits the proof when it is
-/// not requested, and also when the block is not proven yet, so an absent proof is not an error.
-fn decode_block_response(
-    response: proto::node::v1::GetBlockByNumberResponse,
-) -> Result<(SignedBlock, Option<ExecutionProof>), RpcError> {
-    let block: SignedBlock = response
-        .block
-        .ok_or(RpcError::ExpectedDataMissing("GetBlockByNumberResponse.block".to_string()))?
-        .decode_and_build_unchecked()?;
+impl GetBlockByNumber {
+    /// Decodes the response of `GetBlockByNumber`.
+    ///
+    /// The response carries the signed block and its proof in separate fields, so the block bytes
+    /// decode as a [`SignedBlock`] and never as a `ProvenBlock`. The node omits the proof when it
+    /// is not requested, and also when the block is not proven yet, so an absent proof is not an
+    /// error.
+    pub(crate) fn decode(
+        response: proto::node::v1::GetBlockByNumberResponse,
+    ) -> Result<(SignedBlock, Option<ExecutionProof>), RpcError> {
+        let block: SignedBlock = response
+            .block
+            .ok_or(RpcError::ExpectedDataMissing("GetBlockByNumberResponse.block".to_string()))?
+            .decode_and_build_unchecked()?;
 
-    let proof = response.proof.map(ExecutionProof::try_from).transpose()?;
+        let proof = response.proof.map(ExecutionProof::try_from).transpose()?;
 
-    Ok((block, proof))
+        Ok((block, proof))
+    }
 }
 
 #[cfg(test)]
@@ -63,7 +66,7 @@ mod tests {
     use miden_protocol::block::SignedBlock;
     use miden_testing::MockChain;
 
-    use super::{decode_block_response, proto};
+    use super::{GetBlockByNumber, proto};
 
     /// Returns the signed block and proof messages of the mock chain's genesis block.
     fn genesis_block_messages()
@@ -76,14 +79,14 @@ mod tests {
     }
 
     #[test]
-    fn decode_block_response_reads_a_requested_proof() {
+    fn decode_reads_a_requested_proof() {
         let (block, proof_message) = genesis_block_messages();
         let response = proto::node::v1::GetBlockByNumberResponse {
             block: Some(block),
             proof: Some(proof_message.clone()),
         };
 
-        let (_block, proof) = decode_block_response(response).unwrap();
+        let (_block, proof) = GetBlockByNumber::decode(response).unwrap();
 
         let decoded: proto::primitives::ExecutionProof =
             proof.expect("the response carries a proof").into();
@@ -91,34 +94,34 @@ mod tests {
     }
 
     #[test]
-    fn decode_block_response_omits_an_absent_proof() {
+    fn decode_omits_an_absent_proof() {
         let (block, _) = genesis_block_messages();
         let response =
             proto::node::v1::GetBlockByNumberResponse { block: Some(block), proof: None };
 
-        let (_block, proof) = decode_block_response(response).unwrap();
+        let (_block, proof) = GetBlockByNumber::decode(response).unwrap();
 
         assert!(proof.is_none());
     }
 
     #[test]
-    fn decode_block_response_rejects_malformed_proof_bytes() {
+    fn decode_rejects_malformed_proof_bytes() {
         let (block, _) = genesis_block_messages();
         let response = proto::node::v1::GetBlockByNumberResponse {
             block: Some(block),
             proof: Some(proto::primitives::ExecutionProof { encoded: vec![0xff; 32] }),
         };
 
-        let res = decode_block_response(response);
+        let res = GetBlockByNumber::decode(response);
 
         assert!(matches!(res, Err(RpcError::DeserializationError(_))));
     }
 
     #[test]
-    fn decode_block_response_rejects_an_absent_block() {
+    fn decode_rejects_an_absent_block() {
         let response = proto::node::v1::GetBlockByNumberResponse { block: None, proof: None };
 
-        let res = decode_block_response(response);
+        let res = GetBlockByNumber::decode(response);
 
         assert!(matches!(res, Err(RpcError::ExpectedDataMissing(_))));
     }

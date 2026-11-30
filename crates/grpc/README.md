@@ -3,7 +3,7 @@
 Default gRPC implementation of the `NodeRpcClient` trait from `miden-client-core`.
 
 - `GrpcClient`, which implements `NodeRpcClient` and talks to a Miden node over gRPC. It rejects node responses that do not match the request
-- `RpcMethod` and the `v1` module, with one type per endpoint of the node RPC API version, for callers that choose the API version of each call
+- `RpcMethod`, with the `v1` and `v2` modules, with one type per endpoint of each node RPC API version, for callers that choose the API version of each call
 - `RpcStreamMethod` and `GrpcClient::subscribe`, which open a server-streaming endpoint and validate each item of the stream
 - `Endpoint`, the address of the node, with presets for the public networks
 - The protobuf code generated from the node RPC API, and the conversions between its messages and the `miden-client-core` types
@@ -36,7 +36,7 @@ let client = GrpcClient::new(&Endpoint::testnet(), 10_000);
 let (block_header, _) = client.get_block_header_by_number(None, false).await?;
 ```
 
-`NodeRpcClient` uses the newest API version that the client supports. To call one endpoint of a specific API version, pass its type to `GrpcClient::call`:
+`NodeRpcClient` uses the `miden.node.v1` API. To call one endpoint of a specific API version, pass its type to `GrpcClient::call`:
 
 ```rust
 use miden_client_grpc::{Endpoint, GrpcClient, v1};
@@ -50,6 +50,25 @@ let response = client
     })
     .await?;
 ```
+
+The `v2` module has the endpoints of the `miden.node.v2` API. Its `SyncChainMmr` accepts an explicit block to sync up to:
+
+```rust
+use miden_client_core::rpc::domain::sync::SyncTarget;
+use miden_client_grpc::{Endpoint, GrpcClient, v2};
+use miden_protocol::block::BlockNumber;
+
+let client = GrpcClient::new(&Endpoint::testnet(), 10_000);
+let chain_mmr_info = client
+    .call(v2::SyncChainMmr {
+        current_block_height: BlockNumber::GENESIS,
+        upper_bound: SyncTarget::CommittedChainTip,
+        target_block_num: Some(BlockNumber::from(100u32)),
+    })
+    .await?;
+```
+
+A node that does not serve the `miden.node.v2` API answers these calls with an `Unimplemented` status.
 
 ## Features
 

@@ -48,7 +48,7 @@ use crate::rpc::domain::account_vault::AccountVaultInfo;
 use crate::rpc::domain::limits::RpcLimits;
 use crate::rpc::domain::status::NetworkNoteStatusInfo;
 use crate::rpc::domain::storage_map::StorageMapInfo;
-use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
+use crate::rpc::domain::sync::{ChainMmrCheckpoint, ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::TransactionRecord;
 use crate::rpc::errors::node::{parse_node_error, parse_status_error};
 use crate::rpc::errors::{AcceptHeaderContext, AcceptHeaderError, GrpcError, RpcConversionError};
@@ -588,6 +588,29 @@ impl NodeRpcClient for GrpcClient {
         let response = self
             .call_with_retry(RpcEndpoint::SyncChainMmr, |mut rpc_api| {
                 Box::pin(async move { rpc_api.sync_chain_mmr(request).await })
+            })
+            .await?;
+
+        response.into_inner().try_into()
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+        target_height: Option<BlockNumber>,
+    ) -> Result<ChainMmrCheckpoint, RpcError> {
+        let finality_level: proto::rpc::FinalityLevel = upper_bound.into();
+
+        let request = proto::rpc::SyncChainMmrV2Request {
+            current_client_block_height: current_block_height.as_u32(),
+            finality_level: finality_level.into(),
+            target_height: target_height.map(|height| height.as_u32()),
+        };
+
+        let response = self
+            .call_with_retry(RpcEndpoint::SyncChainMmrV2, |mut rpc_api| {
+                Box::pin(async move { rpc_api.sync_chain_mmr_v2(request).await })
             })
             .await?;
 

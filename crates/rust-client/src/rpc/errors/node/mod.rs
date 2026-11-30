@@ -50,7 +50,7 @@ pub enum EndpointError {
     /// Error from the `SyncTransactions` endpoint
     #[error(transparent)]
     SyncTransactions(#[from] SyncTransactionsError),
-    /// Error from the `SyncChainMmr` endpoint
+    /// Error from the `SyncChainMmr` or `SyncChainMmrV2` endpoint
     #[error(transparent)]
     SyncChainMmr(#[from] SyncChainMmrError),
     /// Error from the `GetNotesById` endpoint
@@ -111,7 +111,8 @@ pub fn parse_node_error(
         RpcEndpoint::GetAccount => {
             Some(EndpointError::GetAccount(GetAccountError::from_code(code, message)))
         },
-        RpcEndpoint::SyncChainMmr => {
+        // Both versions of the endpoint share the error codes of the node.
+        RpcEndpoint::SyncChainMmr | RpcEndpoint::SyncChainMmrV2 => {
             Some(EndpointError::SyncChainMmr(SyncChainMmrError::from_code(code, message)))
         },
         // These endpoints don't have typed errors from the node
@@ -148,6 +149,7 @@ pub fn parse_status_error(
         | RpcEndpoint::GetNoteScriptByRoot
         | RpcEndpoint::GetAccount
         | RpcEndpoint::SyncChainMmr
+        | RpcEndpoint::SyncChainMmrV2
         | RpcEndpoint::Status
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
@@ -216,6 +218,10 @@ mod tests {
         );
         assert_eq!(
             parse_node_error(&RpcEndpoint::SyncChainMmr, &[2], message),
+            Some(EndpointError::SyncChainMmr(SyncChainMmrError::FutureBlock))
+        );
+        assert_eq!(
+            parse_node_error(&RpcEndpoint::SyncChainMmrV2, &[2], message),
             Some(EndpointError::SyncChainMmr(SyncChainMmrError::FutureBlock))
         );
         assert_eq!(

@@ -82,6 +82,7 @@ use miden_protocol::account::{
     StorageSlotName,
 };
 use miden_protocol::asset::{Asset, AssetAmount, AssetId, FungibleAsset, TokenSymbol};
+use miden_protocol::block::ValidatorConfig;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::rand::FeltRng;
@@ -822,6 +823,78 @@ async fn get_latest_block_header_tracks_sync_height() {
         .expect("a header should be stored at the sync height");
 
     assert_eq!(header.block_num(), client.get_sync_height().await.unwrap());
+}
+
+/// Verifies that the client follows the changes of the validator set between its sync height and
+/// the chain tip, and that it trusts the validator set of the chain tip after the sync.
+#[tokio::test]
+async fn sync_state_follows_validator_rotations() {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let random_signing_keys = |count| ValidatorConfig::random_with_signers(count).0;
+    let chain_tip_validator_config =
+        || rpc_api.mock_chain.read().latest_block_header().validator_config().clone();
+
+    // Import the notes of the mock chain as expected, so that the sync tracks a note block that is
+    // before the blocks that change the validator set.
+    let expected_notes = rpc_api
+        .get_available_notes()
+        .into_iter()
+        .filter(|n| n.inclusion_proof().location().block_num() != BlockNumber::GENESIS)
+        .map(|n| n.note().unwrap().clone())
+        .collect::<Vec<Note>>();
+    for note in &expected_notes {
+        client
+            .import_notes(&[NoteFile::ExpectedNote {
+                details: note.clone().into(),
+                sync_hint: NoteSyncHint::new(0.into(), note.metadata().tag()),
+            }])
+            .await
+            .unwrap();
+    }
+
+    // The client is at genesis and trusts the genesis validator set.
+    client.ensure_genesis_in_place().await.unwrap();
+    let genesis_validator_config = client.get_validator_config().await.unwrap();
+    assert_eq!(genesis_validator_config, chain_tip_validator_config());
+
+    // The validator set changes two times before the first sync of the client.
+    rpc_api.advance_blocks(1);
+    rpc_api.prove_block_with_validator_rotation(random_signing_keys(2));
+    rpc_api.advance_blocks(2);
+    rpc_api.prove_block_with_validator_rotation(random_signing_keys(1));
+    rpc_api.advance_blocks(1);
+
+    let summary = client.sync_state().await.unwrap();
+    assert_eq!(summary.block_num, rpc_api.get_chain_tip_block_num());
+    assert_eq!(client.get_sync_height().await.unwrap(), rpc_api.get_chain_tip_block_num());
+
+    // The sync authenticated the note blocks against the chain tip, across both changes.
+    assert_eq!(client.get_input_notes(NoteFilter::Committed).await.unwrap().len(), 1);
+    assert_eq!(client.get_input_notes(NoteFilter::Consumed).await.unwrap().len(), 1);
+    assert!(!client.test_store().get_tracked_block_headers().await.unwrap().is_empty());
+
+    let rotated_validator_config = client.get_validator_config().await.unwrap();
+    assert_ne!(rotated_validator_config, genesis_validator_config);
+    assert_eq!(rotated_validator_config, chain_tip_validator_config());
+
+    // The chain tip changes the validator set again. The previous validator set signs it, so the
+    // client can only verify it on the sync that reaches it.
+    rpc_api.prove_block_with_validator_rotation(random_signing_keys(3));
+    client.sync_state().await.unwrap();
+    assert_eq!(client.get_validator_config().await.unwrap(), chain_tip_validator_config());
+
+    // A sync without new blocks makes no progress and does not fail.
+    let summary = client.sync_state().await.unwrap();
+    assert_eq!(summary.block_num, rpc_api.get_chain_tip_block_num());
+
+    // The new validator set signs the next blocks.
+    rpc_api.advance_blocks(2);
+    let summary = client.sync_state().await.unwrap();
+    assert_eq!(summary.block_num, rpc_api.get_chain_tip_block_num());
+
+    // The stored partial MMR is at the chain tip, with the same peaks as the MMR of the chain.
+    let partial_mmr = client.test_store().get_current_partial_mmr().await.unwrap();
+    assert_eq!(partial_mmr.peaks(), rpc_api.get_mmr().peaks());
 }
 
 #[tokio::test]

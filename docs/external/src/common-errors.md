@@ -32,6 +32,14 @@ This guide helps you troubleshoot common issues and understand the end-to-end li
 - Cause: A sync request asked for a block that is ahead of the chain tip of the node that served it. This usually happens when a follower node is behind the network.
 - Fix: Retry the request after a short delay. The node serves the block when it catches up.
 
+#### `RpcError::RequestError` with the `Unimplemented` error kind for `sync_chain_mmr_v2`
+- Cause: The node does not serve the `SyncChainMmrV2` endpoint. The client syncs the chain with this endpoint, so that it can verify each change of the validator set of the network.
+- Fix: Connect to a node version that serves `SyncChainMmrV2`.
+
+#### `ClientError::ChainValidationError` for a block header without valid validator signatures
+- Cause: The validator set that the client trusts did not sign a block header that the node returned. A client version that syncs with `SyncChainMmr` reports this error for the chain tip after the network changes its validator set, because it cannot verify the change.
+- Fix: Upgrade the client to a version that syncs with `SyncChainMmrV2`. If the client is up to date, the node returned a block that the trusted validator set did not sign. Connect to a node that you trust.
+
 #### `ClientError::AccountNotAllowlisted(AccountId)`
 - Cause: The network enforces an account allowlist, and the submitted transaction or batch would create an account that is not registered on it. Only account creation is gated; network accounts are exempt.
 - Fix: Register the account with `Client::register_account` and the invitation code from the network operator before its first transaction. `Client::is_account_allowed` answers whether the network accepts the account.

@@ -18,7 +18,7 @@ use super::domain::account_vault::AccountVaultInfo;
 use super::domain::note::{CommittedNote, FetchedNote, SyncNotesBlock};
 use super::domain::nullifier::NullifierUpdate;
 use super::domain::storage_map::StorageMapInfo;
-use super::domain::sync::{ChainMmrInfo, SyncTarget};
+use super::domain::sync::{ChainMmrCheckpoint, ChainMmrInfo, SyncTarget};
 use super::domain::transaction::TransactionRecord;
 use super::encryption::{AttestedTransactionEncryptionKey, SealedTransactionInputs};
 use super::{
@@ -244,6 +244,15 @@ impl<T: NodeRpcClient> NodeRpcClient for VerifyingRpcClient<T> {
         upper_bound: SyncTarget,
     ) -> Result<ChainMmrInfo, RpcError> {
         self.0.sync_chain_mmr(current_block_height, upper_bound).await
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+        target_height: Option<BlockNumber>,
+    ) -> Result<ChainMmrCheckpoint, RpcError> {
+        self.0.sync_chain_mmr_v2(current_block_height, upper_bound, target_height).await
     }
 
     async fn sync_notes(

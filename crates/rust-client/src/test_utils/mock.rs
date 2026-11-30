@@ -20,7 +20,8 @@ use miden_protocol::account::{
 use miden_protocol::address::NetworkId;
 use miden_protocol::asset::{AssetVault, PartialVault};
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::block::{BlockHeader, BlockNumber, ProvenBlock, SignedBlock};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{Forest, Mmr, MmrProof};
 use miden_protocol::crypto::merkle::smt::PartialSmt;
@@ -49,10 +50,19 @@ use crate::rpc::domain::note::{CommittedNote, FetchedNote, SyncNotesBlock};
 use crate::rpc::domain::nullifier::NullifierUpdate;
 use crate::rpc::domain::status::NetworkNoteStatusInfo;
 use crate::rpc::domain::storage_map::StorageMapInfo;
-use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
+use crate::rpc::domain::sync::{ChainMmrCheckpoint, ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::TransactionRecord;
 use crate::rpc::encryption::{AttestedTransactionEncryptionKey, SealedTransactionInputs};
-use crate::rpc::{AccountStateAt, NodeRpcClient, RpcEndpoint, RpcError, RpcStatusInfo};
+use crate::rpc::node::SyncChainMmrError;
+use crate::rpc::{
+    AccountStateAt,
+    EndpointError,
+    GrpcError,
+    NodeRpcClient,
+    RpcEndpoint,
+    RpcError,
+    RpcStatusInfo,
+};
 
 pub type MockClient<AUTH> = Client<AUTH>;
 
@@ -320,11 +330,30 @@ impl MockRpcApi {
     /// Advances the mock chain by proving the next block, committing all pending objects to the
     /// chain in the process.
     pub fn prove_block(&self) {
+        self.prove_block_with(|mock_chain| mock_chain.prove_next_block().unwrap());
+    }
+
+    /// Advances the mock chain by proving the next block, which changes the validator set to the
+    /// public keys of `new_signing_keys`. All pending objects are committed to the chain in the
+    /// process.
+    ///
+    /// The current validator set signs this block. The new validator set signs the blocks after it.
+    pub fn prove_block_with_validator_rotation(&self, new_signing_keys: Vec<SigningKey>) {
+        self.prove_block_with(|mock_chain| {
+            mock_chain
+                .prove_next_block_with_validator_config_rotation(new_signing_keys)
+                .unwrap()
+        });
+    }
+
+    /// Proves the next block with `prove`, and records the chain snapshot and the account
+    /// commitment updates that the other endpoints serve.
+    fn prove_block_with(&self, prove: impl FnOnce(&mut MockChain) -> ProvenBlock) {
         let proven_block = {
             let mut mock_chain = self.mock_chain.write();
             let historical_block_num = mock_chain.latest_block_header().block_num();
             let snapshot = Arc::new(mock_chain.clone());
-            let proven_block = mock_chain.prove_next_block().unwrap();
+            let proven_block = prove(&mut mock_chain);
             self.historical_chains.write().insert(historical_block_num, snapshot);
             proven_block
         };
@@ -352,6 +381,78 @@ impl MockRpcApi {
     /// Retrieves a block by its block number.
     fn get_block_by_num(&self, block_num: BlockNumber) -> BlockHeader {
         self.mock_chain.read().block_header(block_num.as_usize())
+    }
+
+    /// Returns the chain MMR data that the node serves for the range from `current_block_height` to
+    /// `target_block`.
+    fn chain_mmr_info(
+        &self,
+        current_block_height: BlockNumber,
+        target_block: BlockNumber,
+    ) -> ChainMmrInfo {
+        let from_forest = if current_block_height == target_block {
+            target_block.as_usize()
+        } else {
+            current_block_height.as_u32() as usize + 1
+        };
+
+        let mmr_delta = self
+            .get_mmr()
+            .get_delta(
+                Forest::new(from_forest).unwrap(),
+                Forest::new(target_block.as_usize()).unwrap(),
+            )
+            .unwrap();
+
+        let block_header = self.get_block_by_num(target_block);
+        let block_signatures = self
+            .mock_chain
+            .read()
+            .proven_blocks()
+            .iter()
+            .find(|block| block.header().block_num() == target_block)
+            .expect("the mock chain contains the target block")
+            .signatures()
+            .clone();
+
+        // Mirrors the node: send the configuration when the caller starts at genesis, or when the
+        // commitment changed over the range. A caller already at the target gets nothing.
+        let protocol_config = if current_block_height == BlockNumber::GENESIS {
+            Some(self.protocol_config())
+        } else if current_block_height == target_block {
+            None
+        } else {
+            let commitment_at_start =
+                self.get_block_by_num(current_block_height).protocol_config_commitment();
+            (commitment_at_start != block_header.protocol_config_commitment())
+                .then(|| self.protocol_config())
+        };
+
+        ChainMmrInfo {
+            block_from: current_block_height,
+            block_to: target_block,
+            mmr_delta,
+            block_header,
+            protocol_config,
+            block_signatures,
+        }
+    }
+
+    /// Returns the first block in `(block_from, block_to]` whose header changes the validator
+    /// configuration. Returns `block_to` if no block in the range changes it.
+    fn next_validator_checkpoint(
+        &self,
+        block_from: BlockNumber,
+        block_to: BlockNumber,
+    ) -> BlockNumber {
+        let mock_chain = self.mock_chain.read();
+        (block_from.as_u32() + 1..=block_to.as_u32())
+            .find(|block_num| {
+                let header = mock_chain.block_header(*block_num as usize);
+                let parent = mock_chain.block_header(*block_num as usize - 1);
+                header.validator_config() != parent.validator_config()
+            })
+            .map_or(block_to, BlockNumber::from)
     }
 
     /// Retrieves account vault updates in a given block range. This method tries to simulate
@@ -572,51 +673,52 @@ impl NodeRpcClient for MockRpcApi {
             SyncTarget::CommittedChainTip | SyncTarget::ProvenChainTip => chain_tip,
         };
 
-        let from_forest = if current_block_height == target_block {
-            target_block.as_usize()
-        } else {
-            current_block_height.as_u32() as usize + 1
+        Ok(self.chain_mmr_info(current_block_height, target_block))
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+        target_height: Option<BlockNumber>,
+    ) -> Result<ChainMmrCheckpoint, RpcError> {
+        // The mock chain doesn't distinguish committed vs proven tips.
+        let chain_tip = match upper_bound {
+            SyncTarget::CommittedChainTip | SyncTarget::ProvenChainTip => {
+                self.get_chain_tip_block_num()
+            },
         };
+        let target_height = target_height.unwrap_or(chain_tip);
 
-        let mmr_delta = self
-            .get_mmr()
-            .get_delta(
-                Forest::new(from_forest).unwrap(),
-                Forest::new(target_block.as_usize()).unwrap(),
-            )
-            .unwrap();
+        // Mirrors the node: the start must not be past the target, and the target must not be past
+        // the chain tip.
+        if current_block_height > target_height || target_height > chain_tip {
+            return Err(RpcError::RequestError {
+                endpoint: RpcEndpoint::SyncChainMmrV2,
+                error_kind: GrpcError::InvalidArgument,
+                endpoint_error: Some(EndpointError::SyncChainMmr(SyncChainMmrError::FutureBlock)),
+                source: None,
+            });
+        }
 
-        let block_header = self.get_block_by_num(target_block);
-        let block_signatures = self
-            .mock_chain
-            .read()
-            .proven_blocks()
-            .iter()
-            .find(|block| block.header().block_num() == target_block)
-            .expect("the mock chain contains the target block")
-            .signatures()
-            .clone();
-
-        // Mirrors the node: send the configuration when the caller starts at genesis, or when the
-        // commitment changed over the range. A caller already at the target gets nothing.
-        let protocol_config = if current_block_height == BlockNumber::GENESIS {
-            Some(self.protocol_config())
-        } else if current_block_height == target_block {
-            None
-        } else {
-            let commitment_at_start =
-                self.get_block_by_num(current_block_height).protocol_config_commitment();
-            (commitment_at_start != block_header.protocol_config_commitment())
-                .then(|| self.protocol_config())
-        };
-
-        Ok(ChainMmrInfo {
-            block_from: current_block_height,
-            block_to: target_block,
+        let checkpoint_block = self.next_validator_checkpoint(current_block_height, target_height);
+        let ChainMmrInfo {
+            block_from,
+            block_to,
             mmr_delta,
             block_header,
             protocol_config,
             block_signatures,
+        } = self.chain_mmr_info(current_block_height, checkpoint_block);
+
+        Ok(ChainMmrCheckpoint {
+            block_from,
+            block_to,
+            mmr_delta,
+            block_header,
+            protocol_config,
+            block_signatures,
+            target_height,
         })
     }
 

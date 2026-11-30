@@ -30,7 +30,7 @@ use thiserror::Error;
 
 use crate::note::NoteScreenerError;
 use crate::note_transport::NoteTransportError;
-use crate::rpc::{EndpointError, RegisterAccountError, RpcError};
+use crate::rpc::{EndpointError, GrpcError, RegisterAccountError, RpcEndpoint, RpcError};
 use crate::store::{NoteRecordError, StoreError};
 use crate::transaction::{
     BatchBuilderError,
@@ -480,6 +480,18 @@ fn rpc_hint(err: &RpcError) -> Option<ErrorHint> {
             endpoint_error: Some(EndpointError::RegisterAccount(inner)),
             ..
         } => Some(register_account_hint(inner)),
+        // The client cannot sync without this endpoint. A node that does not have it is too old for
+        // this client.
+        RpcError::RequestError {
+            endpoint: RpcEndpoint::SyncChainMmrV2,
+            error_kind: GrpcError::Unimplemented,
+            ..
+        } => Some(ErrorHint {
+            message: "The node does not support the `SyncChainMmrV2` endpoint, which this client \
+                      needs to sync. Connect to a node version that supports the endpoint."
+                .to_string(),
+            docs_url: Some(TROUBLESHOOTING_DOC),
+        }),
         _ => None,
     }
 }

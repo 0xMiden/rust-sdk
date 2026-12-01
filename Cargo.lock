@@ -3265,6 +3265,7 @@ dependencies = [
  "miden-client",
  "miden-client-proto",
  "miden-protocol",
+ "miden-standards",
  "miden-tx",
  "miette",
  "prost",

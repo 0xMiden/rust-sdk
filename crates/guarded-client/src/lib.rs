@@ -54,6 +54,11 @@ mod generated {
 /// The maximum number of blocks that a request for Guardian can declare.
 const MAX_DECLARED_BLOCKS: usize = 16;
 
+/// The index of the approval expiration block in the user params of a multisig summary.
+const APPROVAL_EXPIRATION_USER_PARAM: usize = 0;
+/// The index of the max fee in the multisig auth args preimage.
+const MAX_FEE_AUTH_ARG: usize = 2;
+
 const INITIAL_POLL_DELAY: Duration = Duration::from_secs(1);
 const MAX_POLL_DELAY: Duration = Duration::from_secs(10);
 
@@ -161,28 +166,16 @@ where
     /// - Returns [`GuardedClientError::UnsupportedKeyScheme`] if the cosigner key is not a Falcon
     ///   key.
     /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the proposal.
-    pub async fn propose(
+    pub async fn propose_transaction(
         &self,
         request: TransactionRequest,
     ) -> Result<TransactionSummary, GuardedClientError> {
         request.check_reproducible().map_err(ClientError::from)?;
         let summary = self.client.execute_for_summary(self.account_id, request.clone()).await?;
-
-        // The multisig auth procedure puts the approval expiration block in the first user param.
-        // The value 0 means that the approval does not expire.
-        if summary.user_params().as_elements()[0].as_canonical_u64() == 0 {
-            return Err(GuardedClientError::ApprovalExpirationMissing);
-        }
-        if max_fee(&request).unwrap_or(0) == 0 {
-            return Err(GuardedClientError::MaxFeeMissing);
-        }
-        if !request.block_numbers().contains(&summary.block_number()) {
-            return Err(GuardedClientError::BoundBlockNotDeclared(summary.block_number()));
-        }
-        let declared_blocks = request.block_numbers().len();
-        if declared_blocks > MAX_DECLARED_BLOCKS {
-            return Err(GuardedClientError::TooManyDeclaredBlocks(declared_blocks));
-        }
+        check_approval_expiration(&summary)?;
+        check_max_fee(&request)?;
+        check_bound_block(&request, &summary)?;
+        check_declared_blocks(&request)?;
 
         // A proposal names the nonce that the account has after the transaction.
         let nonce = self.account().await?.nonce().as_canonical_u64() + 1;
@@ -234,11 +227,12 @@ where
         }
 
         let execution = self.guardian.execute_delta_proposal(summary.to_commitment()).await?;
-        if !matches!(execution.state, GuardianExecutionState::Failed(_)) {
-            self.client
-                .track_expected_output_notes(summary.output_notes().iter().cloned())
-                .await?;
-        }
+        // Guardian executes the proposal in the background, so a failure shows only later. If the
+        // execution fails, the notes stay expected, like the output notes of a discarded
+        // transaction.
+        self.client
+            .track_expected_output_notes(summary.output_notes().iter().cloned())
+            .await?;
 
         Ok(execution)
     }
@@ -404,6 +398,63 @@ fn check_account(
     Ok(())
 }
 
+/// Checks that `summary` sets an approval expiration block. The value 0 means that the approval
+/// does not expire.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::ApprovalExpirationMissing`] if `summary` sets no approval
+///   expiration.
+fn check_approval_expiration(summary: &TransactionSummary) -> Result<(), GuardedClientError> {
+    let user_params = summary.user_params();
+    if user_params.as_elements()[APPROVAL_EXPIRATION_USER_PARAM].as_canonical_u64() == 0 {
+        return Err(GuardedClientError::ApprovalExpirationMissing);
+    }
+    Ok(())
+}
+
+/// Checks that the multisig auth args of `request` set a max fee. The check reads the auth args and
+/// not the summary, because the summary binds a fee estimate when the max fee is 0.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::MaxFeeMissing`] if the auth args set no max fee.
+fn check_max_fee(request: &TransactionRequest) -> Result<(), GuardedClientError> {
+    if max_fee(request).unwrap_or(0) == 0 {
+        return Err(GuardedClientError::MaxFeeMissing);
+    }
+    Ok(())
+}
+
+/// Checks that `request` declares the block that `summary` binds.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::BoundBlockNotDeclared`] if `request` does not declare the
+///   block.
+fn check_bound_block(
+    request: &TransactionRequest,
+    summary: &TransactionSummary,
+) -> Result<(), GuardedClientError> {
+    if !request.block_numbers().contains(&summary.block_number()) {
+        return Err(GuardedClientError::BoundBlockNotDeclared(summary.block_number()));
+    }
+    Ok(())
+}
+
+/// Checks that `request` declares at most [`MAX_DECLARED_BLOCKS`] blocks.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::TooManyDeclaredBlocks`] if `request` declares more blocks.
+fn check_declared_blocks(request: &TransactionRequest) -> Result<(), GuardedClientError> {
+    let declared_blocks = request.block_numbers().len();
+    if declared_blocks > MAX_DECLARED_BLOCKS {
+        return Err(GuardedClientError::TooManyDeclaredBlocks(declared_blocks));
+    }
+    Ok(())
+}
+
 /// Returns `true` if the auth component of the account is `AuthGuardedMultisig`.
 fn is_guarded(account: &Account) -> bool {
     let code_interface = PartialAccount::from(account).code_interface();
@@ -435,7 +486,7 @@ fn max_fee(request: &TransactionRequest) -> Option<u64> {
         return None;
     };
     let preimage = request.advice_map().get(commitment)?;
-    preimage.get(2).map(Felt::as_canonical_u64)
+    preimage.get(MAX_FEE_AUTH_ARG).map(Felt::as_canonical_u64)
 }
 
 /// Returns `true` if the transaction changes the Guardian key of the account.

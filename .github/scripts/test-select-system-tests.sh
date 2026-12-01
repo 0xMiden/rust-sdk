@@ -19,34 +19,57 @@ assert_selection() {
 
 all_systems=$(printf '%s\n' \
   "agglayer=true" \
+  "guardian=true" \
+  "integration=true" \
+  "miden-bench=true" \
+  "test-node=true")
+all_but_guardian=$(printf '%s\n' \
+  "agglayer=true" \
+  "guardian=false" \
   "integration=true" \
   "miden-bench=true" \
   "test-node=true")
 integration_only=$(printf '%s\n' \
   "agglayer=false" \
+  "guardian=false" \
   "integration=true" \
   "miden-bench=false" \
   "test-node=true")
 benchmark_only=$(printf '%s\n' \
   "agglayer=false" \
+  "guardian=false" \
   "integration=false" \
   "miden-bench=true" \
   "test-node=true")
 benchmark_and_integration=$(printf '%s\n' \
   "agglayer=false" \
+  "guardian=false" \
   "integration=true" \
   "miden-bench=true" \
   "test-node=true")
+guardian_only=$(printf '%s\n' \
+  "agglayer=false" \
+  "guardian=true" \
+  "integration=false" \
+  "miden-bench=false" \
+  "test-node=true")
+guardian_and_integration=$(printf '%s\n' \
+  "agglayer=false" \
+  "guardian=true" \
+  "integration=true" \
+  "miden-bench=false" \
+  "test-node=true")
 no_systems=$(printf '%s\n' \
   "agglayer=false" \
+  "guardian=false" \
   "integration=false" \
   "miden-bench=false" \
   "test-node=false")
 
-assert_selection "AggLayer build script" "$all_systems" "bin/integration-tests/build.rs"
-assert_selection "AggLayer Foundry source" "$all_systems" \
+assert_selection "AggLayer build script" "$all_but_guardian" "bin/integration-tests/build.rs"
+assert_selection "AggLayer Foundry source" "$all_but_guardian" \
   "bin/integration-tests/foundry-vectors/src/DepositContractTestHelpers.sol"
-assert_selection "AggLayer Foundry configuration" "$all_systems" \
+assert_selection "AggLayer Foundry configuration" "$all_but_guardian" \
   "bin/integration-tests/foundry-vectors/foundry.toml"
 assert_selection "Nextest configuration" "$all_systems" ".config/nextest.toml"
 assert_selection "validator fixture" "$all_systems" \
@@ -54,6 +77,8 @@ assert_selection "validator fixture" "$all_systems" \
 assert_selection "selector" "$all_systems" ".github/scripts/select-system-tests.sh"
 assert_selection "other integration code" "$integration_only" "bin/miden-cli/src/main.rs"
 assert_selection "benchmark script" "$benchmark_only" "scripts/test-miden-bench-smoke.sh"
+assert_selection "Guardian script" "$guardian_only" "scripts/start-guardian.sh"
+assert_selection "guarded client" "$guardian_and_integration" "crates/guarded-client/src/lib.rs"
 assert_selection \
   "benchmark then integration" \
   "$benchmark_and_integration" \
@@ -178,7 +203,7 @@ assert_quoted_filename_selects_systems() (
     cd "$test_repo"
     GITHUB_OUTPUT="$output_file" "$ENTRYPOINT" pull_request "$base_sha" "$head_sha"
   )
-  if ! diff -u <(printf '%s\n' "$all_systems") "$output_file"; then
+  if ! diff -u <(printf '%s\n' "$all_but_guardian") "$output_file"; then
     echo "a quoted filename under shared client code did not select all systems" >&2
     exit 1
   fi

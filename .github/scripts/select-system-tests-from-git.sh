@@ -11,6 +11,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ "$EVENT_NAME" != "pull_request" ]]; then
   {
     echo "agglayer=true"
+    echo "guardian=true"
     echo "integration=true"
     echo "miden-bench=true"
     echo "test-node=true"

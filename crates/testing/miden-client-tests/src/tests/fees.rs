@@ -252,20 +252,15 @@ async fn fee_charging_client_with_auth_and_rpc(
 /// Builds a fee-charging chain and a client whose `AuthMultisig` account holds `balance` of the fee
 /// asset.
 async fn multisig_client_with_fee_balance(balance: u64) -> (TestClient, Arc<MockRpcApi>, Account) {
-    let (auth, key) = multisig_auth();
-    Box::pin(fee_charging_client_with_balance(auth, key, balance)).await
-}
-
-/// Returns a one-of-one `AuthMultisig` component and its approver key.
-fn multisig_auth() -> (AuthMultisig, AuthSecretKey) {
     let key = AuthSecretKey::new_falcon512_eidos();
     let approvers = ApproverSet::new(
         vec![Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Eidos)],
         1,
     )
     .unwrap();
+    let auth = AuthMultisig::new(AuthMultisigConfig::new(approvers)).unwrap();
 
-    (AuthMultisig::new(AuthMultisigConfig::new(approvers)).unwrap(), key)
+    Box::pin(fee_charging_client_with_balance(auth, key, balance)).await
 }
 
 async fn fee_charging_client_with_balance(
@@ -273,18 +268,6 @@ async fn fee_charging_client_with_balance(
     key: AuthSecretKey,
     balance: u64,
 ) -> (TestClient, Arc<MockRpcApi>, Account) {
-    let account = fee_charging_account(auth, balance);
-
-    let mut builder = MockChainBuilder::new().verification_base_fee(VERIFICATION_BASE_FEE);
-    builder.add_account(account.clone()).unwrap();
-    let rpc_api = Arc::new(MockRpcApi::new(builder.build().unwrap()));
-    let client = Box::pin(client_with_account(rpc_api.clone(), &account, &key)).await;
-
-    (client, rpc_api, account)
-}
-
-/// Returns a deployed public wallet that holds `balance` of the fee asset.
-fn fee_charging_account(auth: impl Into<AccountComponent>, balance: u64) -> Account {
     let fee_faucet_id: AccountId = ACCOUNT_ID_FEE_FAUCET.try_into().unwrap();
 
     let mut account = AccountBuilder::new([11u8; 32])
@@ -301,21 +284,18 @@ fn fee_charging_account(auth: impl Into<AccountComponent>, balance: u64) -> Acco
     }
     account.set_nonce(Felt::ONE).unwrap();
 
-    account
-}
+    let mut builder = MockChainBuilder::new().verification_base_fee(VERIFICATION_BASE_FEE);
+    builder.add_account(account.clone()).unwrap();
+    let chain = builder.build().unwrap();
 
-/// Returns a synced client that tracks `account` and holds `key`.
-async fn client_with_account(
-    rpc_api: Arc<MockRpcApi>,
-    account: &Account,
-    key: &AuthSecretKey,
-) -> TestClient {
-    let mut client = TestClient::from(mock_client_builder(rpc_api).await.build().await.unwrap());
-    client.keystore().add_key(key, account.id()).await.unwrap();
-    client.add_account(account, false).await.unwrap();
+    let rpc_api = Arc::new(MockRpcApi::new(chain));
+    let mut client =
+        TestClient::from(mock_client_builder(rpc_api.clone()).await.build().await.unwrap());
+    client.keystore().add_key(&key, account.id()).await.unwrap();
+    client.add_account(&account, false).await.unwrap();
     client.sync_state().await.unwrap();
 
-    client
+    (client, rpc_api, account)
 }
 
 /// The kernel's fee note must NOT be tracked as one of the user's own output notes.

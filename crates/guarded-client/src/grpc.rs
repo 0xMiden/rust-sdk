@@ -160,7 +160,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
 
     /// Submits a proposal for the transaction with `summary`, which `request` reproduces, and signs
     /// it as its proposer. `nonce` is the account nonce after the transaction.
-    pub(crate) async fn push_proposal(
+    pub(crate) async fn push_delta_proposal(
         &self,
         nonce: u64,
         summary: &TransactionSummary,
@@ -210,7 +210,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
     }
 
     /// Returns the summary of the proposal with ID `proposal_id`.
-    pub(crate) async fn proposal_summary(
+    pub(crate) async fn get_delta_proposal(
         &self,
         proposal_id: Word,
     ) -> Result<TransactionSummary, GuardedClientError> {
@@ -235,7 +235,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
 
     /// Returns the canonical transactions of the account with a nonce after `from_nonce`, merged
     /// into one summary, or `None` if there are none.
-    pub(crate) async fn transactions_since(
+    pub(crate) async fn get_delta_since(
         &self,
         from_nonce: u64,
     ) -> Result<Option<TransactionSummary>, GuardedClientError> {
@@ -263,7 +263,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
     }
 
     /// Asks Guardian to execute the proposal with ID `proposal_id`.
-    pub(crate) async fn execute(
+    pub(crate) async fn execute_delta_proposal(
         &self,
         proposal_id: Word,
     ) -> Result<GuardianExecution, GuardedClientError> {
@@ -281,7 +281,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
     }
 
     /// Returns the latest execution of the proposal with ID `proposal_id`.
-    pub(crate) async fn execution_status(
+    pub(crate) async fn get_delta_proposal_execution(
         &self,
         proposal_id: Word,
     ) -> Result<GuardianExecution, GuardedClientError> {
@@ -375,7 +375,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
 
 /// Returns the commitment of the Falcon key that the Guardian at `endpoint` signs with. The request
 /// carries no signature.
-pub(crate) async fn guardian_key(
+pub(crate) async fn get_pubkey(
     endpoint: String,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
     let request = GetPubkeyRequest { scheme: Some(FALCON_SCHEME.to_owned()) };

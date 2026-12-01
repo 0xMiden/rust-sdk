@@ -217,7 +217,7 @@ where
         }
 
         let guardian =
-            GrpcGuardianClient::new(guardian_endpoint, account_id, cosigner, authenticator);
+            GrpcGuardianClient::new(guardian_endpoint, account_id, cosigner, authenticator)?;
         Ok((client, guardian))
     }
 }

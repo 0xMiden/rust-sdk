@@ -186,7 +186,7 @@ where
 
         // A proposal names the nonce that the account has after the transaction.
         let nonce = self.account().await?.nonce().as_canonical_u64() + 1;
-        self.guardian.push_proposal(nonce, &summary, &request).await?;
+        self.guardian.push_delta_proposal(nonce, &summary, &request).await?;
 
         Ok(summary)
     }
@@ -196,7 +196,7 @@ where
         &self,
         proposal_id: Word,
     ) -> Result<TransactionSummary, GuardedClientError> {
-        self.guardian.proposal_summary(proposal_id).await
+        self.guardian.get_delta_proposal(proposal_id).await
     }
 
     /// Proves and submits `request` with the client. The request must carry every signature that
@@ -233,7 +233,7 @@ where
             return Err(GuardedClientError::GuardianSwitchExecutesLocally);
         }
 
-        let execution = self.guardian.execute(summary.to_commitment()).await?;
+        let execution = self.guardian.execute_delta_proposal(summary.to_commitment()).await?;
         if !matches!(execution.state, GuardianExecutionState::Failed(_)) {
             self.client
                 .track_expected_output_notes(summary.output_notes().iter().cloned())
@@ -248,7 +248,7 @@ where
         &self,
         proposal_id: Word,
     ) -> Result<GuardianExecution, GuardedClientError> {
-        self.guardian.execution_status(proposal_id).await
+        self.guardian.get_delta_proposal_execution(proposal_id).await
     }
 
     /// Waits until the Guardian execution of the proposal with ID `proposal_id` is committed.
@@ -268,7 +268,7 @@ where
         let mut delay = INITIAL_POLL_DELAY;
 
         loop {
-            let execution = self.guardian.execution_status(proposal_id).await?;
+            let execution = self.guardian.get_delta_proposal_execution(proposal_id).await?;
             if execution.state == GuardianExecutionState::Committed {
                 return Ok(execution);
             }
@@ -329,7 +329,7 @@ where
     /// in the store.
     async fn track_guardian_output_notes(&mut self) -> Result<(), GuardedClientError> {
         let nonce = self.account().await?.nonce().as_canonical_u64();
-        if let Some(summary) = self.guardian.transactions_since(nonce).await? {
+        if let Some(summary) = self.guardian.get_delta_since(nonce).await? {
             self.client
                 .track_expected_output_notes(summary.output_notes().iter().cloned())
                 .await?;

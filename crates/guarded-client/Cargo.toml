@@ -37,6 +37,13 @@ tokio       = { features = ["time"], workspace = true }
 tonic       = { features = ["codegen", "tls-native-roots", "tls-ring", "transport"], workspace = true }
 tonic-prost = { workspace = true }
 
+[dev-dependencies]
+miden-client-sqlite-store = { workspace = true }
+rand                      = { workspace = true }
+reqwest                   = { workspace = true }
+tempfile                  = { workspace = true }
+tokio                     = { features = ["macros", "rt-multi-thread"], workspace = true }
+
 [build-dependencies]
 miette            = { workspace = true }
 protox            = { workspace = true }

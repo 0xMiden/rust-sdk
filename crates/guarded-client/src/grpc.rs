@@ -71,9 +71,10 @@ const PROTOCOL_LINE: &str = "1.0";
 
 /// gRPC client for the Guardian service, bound to one account and one cosigner key.
 ///
-/// Each request opens a new connection, because Guardian requests are infrequent.
+/// All requests share one channel. The channel connects on the first request and connects again if
+/// the connection drops.
 pub(crate) struct GrpcGuardianClient<AUTH> {
-    endpoint: String,
+    api: GuardianClient<Channel>,
     account_id: AccountId,
     cosigner: PublicKeyCommitment,
     authenticator: Arc<AUTH>,
@@ -83,19 +84,25 @@ pub(crate) struct GrpcGuardianClient<AUTH> {
 }
 
 impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
+    /// Creates a client for the Guardian at `endpoint`. It does not connect until the first
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::Connection`] if `endpoint` is not a valid URI.
     pub(crate) fn new(
         endpoint: String,
         account_id: AccountId,
         cosigner: PublicKeyCommitment,
         authenticator: Arc<AUTH>,
-    ) -> Self {
-        Self {
-            endpoint,
+    ) -> Result<Self, GuardedClientError> {
+        Ok(Self {
+            api: GuardianClient::new(channel(endpoint)?),
             account_id,
             cosigner,
             authenticator,
             last_timestamp_ms: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Returns the commitment of the cosigner key that signs the requests.
@@ -308,7 +315,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
         let mut retries = 0;
         loop {
             let request = self.sign(message.clone(), tag).await?;
-            let status = match send(connect(self.endpoint.clone()).await?, request).await {
+            let status = match send(self.api.clone(), request).await {
                 Ok(response) => return Ok(response.into_inner()),
                 Err(status) => status,
             };
@@ -373,8 +380,7 @@ pub(crate) async fn guardian_key(
     endpoint: String,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
     let request = GetPubkeyRequest { scheme: Some(FALCON_SCHEME.to_owned()) };
-    let response = connect(endpoint)
-        .await?
+    let response = GuardianClient::new(channel(endpoint)?)
         .get_pubkey(request)
         .await
         .map_err(|status| refused(&status))?
@@ -383,17 +389,14 @@ pub(crate) async fn guardian_key(
     Ok(PublicKeyCommitment::from(parse_word(&response.pubkey)?))
 }
 
-/// Opens a connection to Guardian.
-async fn connect(endpoint: String) -> Result<GuardianClient<Channel>, GuardedClientError> {
-    let channel = Endpoint::from_shared(endpoint)
+/// Returns a channel to Guardian. The channel connects on its first request.
+fn channel(endpoint: String) -> Result<Channel, GuardedClientError> {
+    Ok(Endpoint::from_shared(endpoint)
         .map_err(GuardedClientError::Connection)?
         .timeout(REQUEST_TIMEOUT)
         .tls_config(ClientTlsConfig::new().with_native_roots())
         .map_err(GuardedClientError::Connection)?
-        .connect()
-        .await
-        .map_err(GuardedClientError::Connection)?;
-    Ok(GuardianClient::new(channel))
+        .connect_lazy())
 }
 
 // REQUEST SIGNING

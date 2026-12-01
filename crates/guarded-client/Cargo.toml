@@ -1,0 +1,16 @@
+[package]
+authors.workspace      = true
+description            = "Wrapper client for guarded multisig accounts that orchestrates the interaction between miden-client and Guardian"
+edition.workspace      = true
+license.workspace      = true
+name                   = "miden-guarded-client"
+publish                = false
+repository.workspace   = true
+rust-version.workspace = true
+version.workspace      = true
+
+[lib]
+crate-type = ["lib"]
+
+[lints]
+workspace = true

@@ -3256,6 +3256,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "miden-guarded-client"
+version = "0.18.2"
+
+[[package]]
 name = "miden-mast-package"
 version = "1.0.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

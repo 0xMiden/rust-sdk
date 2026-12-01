@@ -38,7 +38,7 @@ use crate::rpc::domain::account::{
 use crate::rpc::domain::note::{CommittedNote, FetchedNote, ResolvedSyncNotesBlock, SyncedNote};
 use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::TransactionRecord as RpcTransactionRecord;
-use crate::rpc::{AccountStateAt, NodeRpcClient, NoteContentFetch, RpcError};
+use crate::rpc::{AccountStateAt, GrpcError, NodeRpcClient, NoteContentFetch, RpcError};
 use crate::store::input_note_states::UnverifiedNoteState;
 use crate::store::{InputNoteRecord, OutputNoteRecord, StoreError};
 use crate::transaction::TransactionRecord;
@@ -631,8 +631,21 @@ impl StateSync {
         Ok(())
     }
 
+    /// Calls `sync_chain_mmr_v2`. If the node does not serve that endpoint, this function calls
+    /// `sync_chain_mmr`, which does not stop at a block that changes the validator configuration.
+    async fn sync_chain_mmr(&self, block_num: BlockNumber) -> Result<ChainMmrInfo, RpcError> {
+        let target = SyncTarget::CommittedChainTip;
+        match self.rpc_api.sync_chain_mmr_v2(block_num, target).await {
+            Err(RpcError::RequestError { error_kind: GrpcError::Unimplemented, .. }) => {
+                self.rpc_api.sync_chain_mmr(block_num, target).await
+            },
+            response => response,
+        }
+    }
+
     /// Fetches the sync data from the node by calling the following endpoints:
-    /// 1. `sync_chain_mmr` — discovers the chain tip, gets the MMR delta and chain tip header.
+    /// 1. `sync_chain_mmr_v2`, or `sync_chain_mmr` if the node does not serve it — discovers the
+    ///    chain tip, gets the MMR delta and chain tip header.
     /// 2. `sync_notes` — loops until the full range to the chain tip is covered (handles paginated
     ///    responses).
     /// 3. `get_notes_by_id` — fetches public note bodies, plus attachment content the sync response
@@ -647,10 +660,7 @@ impl StateSync {
         note_tags: &Arc<BTreeSet<NoteTag>>,
     ) -> Result<Option<FetchedSyncData>, ClientError> {
         // Step 1: Fetch the MMR delta and chain tip header.
-        let mut chain_mmr_info = self
-            .rpc_api
-            .sync_chain_mmr(current_block_num, SyncTarget::CommittedChainTip, None)
-            .await?;
+        let mut chain_mmr_info = self.sync_chain_mmr(current_block_num).await?;
 
         // Validate the response covers the range we requested and is signed by the validator set.
         Self::validate_chain_mmr_response(
@@ -663,16 +673,9 @@ impl StateSync {
         // configuration signs that block, so it is validated like the chain tip. The sync then
         // continues from that block with the configuration that its header commits to.
         let mut validator_checkpoints = Vec::new();
-        while chain_mmr_info.block_to < chain_mmr_info.target_height {
+        while chain_mmr_info.block_to < chain_mmr_info.chain_tip {
             let checkpoint = chain_mmr_info.block_to;
-            let mut next = self
-                .rpc_api
-                .sync_chain_mmr(
-                    checkpoint,
-                    SyncTarget::CommittedChainTip,
-                    Some(chain_mmr_info.target_height),
-                )
-                .await?;
+            let mut next = self.sync_chain_mmr(checkpoint).await?;
 
             Self::validate_chain_mmr_response(
                 &next,
@@ -681,8 +684,8 @@ impl StateSync {
             )?;
             if next.block_to == checkpoint {
                 return Err(ClientError::ChainValidationError(format!(
-                    "sync_chain_mmr returned no blocks after block {checkpoint}, which is below the sync target {}",
-                    next.target_height
+                    "sync_chain_mmr returned no blocks after block {checkpoint}, which is below the chain tip {}",
+                    chain_mmr_info.chain_tip
                 )));
             }
 
@@ -1786,6 +1789,7 @@ mod tests {
     use miden_testing::{MockChainBuilder, MockTransactionInput};
 
     use super::*;
+    use crate::rpc::RpcEndpoint;
     use crate::store::{OutputNoteRecord, OutputNoteState};
     use crate::test_utils::mock::MockRpcApi;
 
@@ -2655,6 +2659,36 @@ mod tests {
         assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
     }
 
+    /// Verifies that a sync uses `sync_chain_mmr` when the node does not serve `sync_chain_mmr_v2`.
+    #[tokio::test]
+    async fn sync_state_falls_back_to_sync_chain_mmr() {
+        let mock_rpc = MockRpcApi::default();
+        mock_rpc.advance_blocks(2);
+        mock_rpc.fail_next_call(
+            RpcEndpoint::SyncChainMmrV2,
+            RpcError::RequestError {
+                endpoint: RpcEndpoint::SyncChainMmrV2,
+                error_kind: GrpcError::Unimplemented,
+                endpoint_error: None,
+                source: None,
+            },
+        );
+
+        let state_sync = StateSync::new(
+            Arc::new(mock_rpc.clone()),
+            Arc::new(MockScreener),
+            None,
+            genesis_validator_config(&mock_rpc),
+        );
+        let genesis_peaks =
+            mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
+        let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
+        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+
+        assert_eq!(update.block_num(), mock_rpc.get_chain_tip_block_num());
+        assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
+    }
+
     /// Builds a mock chain with a faucet that mints `num_blocks` notes, one per block. Returns the
     /// chain and the set of note tags for filtering.
     async fn build_chain_with_mint_notes(
@@ -3107,10 +3141,7 @@ mod tests {
         let header_of =
             |block_num: u32| mock_rpc.mock_chain.read().block_header(block_num as usize);
         let chain_mmr_response = || async {
-            mock_rpc
-                .sync_chain_mmr(current, SyncTarget::CommittedChainTip, None)
-                .await
-                .unwrap()
+            mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap()
         };
 
         // Sanity check: the untampered response passes validation.
@@ -3175,10 +3206,8 @@ mod tests {
         assert!(!validator_config.is_empty(), "the mock chain must commit a validator set");
 
         // The signatures the validator set produced for the chain tip are accepted.
-        let mut chain_mmr_info = mock_rpc
-            .sync_chain_mmr(current, SyncTarget::CommittedChainTip, None)
-            .await
-            .unwrap();
+        let mut chain_mmr_info =
+            mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap();
         StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config)
             .unwrap();
 

@@ -580,23 +580,39 @@ impl NodeRpcClient for MockRpcApi {
         &self,
         current_block_height: BlockNumber,
         upper_bound: SyncTarget,
-        target_height: Option<BlockNumber>,
     ) -> Result<ChainMmrInfo, RpcError> {
+        let chain_mmr_info = self.sync_chain_mmr_v2(current_block_height, upper_bound).await?;
+        // The node serves this endpoint up to the chain tip. The mock only does so for a range
+        // without a change of the validator configuration.
+        assert_eq!(
+            chain_mmr_info.block_to, chain_mmr_info.chain_tip,
+            "the mock does not serve `sync_chain_mmr` across a validator configuration change"
+        );
+        Ok(chain_mmr_info)
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        if let Some(error) = self.take_failure(RpcEndpoint::SyncChainMmrV2) {
+            return Err(error);
+        }
+
         let chain_tip = self.get_chain_tip_block_num();
         // The mock chain doesn't distinguish committed vs proven tips.
-        let target_height = match upper_bound {
-            SyncTarget::CommittedChainTip | SyncTarget::ProvenChainTip => {
-                target_height.unwrap_or(chain_tip)
-            },
+        let target_block = match upper_bound {
+            SyncTarget::CommittedChainTip | SyncTarget::ProvenChainTip => chain_tip,
         };
 
         // Mirrors the node: stop at the first block that changes the validator configuration.
-        let target_block = (current_block_height.as_u32() + 1..=target_height.as_u32())
+        let target_block = (current_block_height.as_u32() + 1..=target_block.as_u32())
             .find(|block_num| {
                 self.get_block_by_num((*block_num).into()).validator_config()
                     != self.get_block_by_num((*block_num - 1).into()).validator_config()
             })
-            .map_or(target_height, BlockNumber::from);
+            .map_or(target_block, BlockNumber::from);
 
         let from_forest = if current_block_height == target_block {
             target_block.as_usize()
@@ -643,7 +659,7 @@ impl NodeRpcClient for MockRpcApi {
             block_header,
             protocol_config,
             block_signatures,
-            target_height,
+            chain_tip,
         })
     }
 

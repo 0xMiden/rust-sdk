@@ -34,7 +34,8 @@ impl From<SyncTarget> for proto::rpc::FinalityLevel {
 // CHAIN MMR INFO
 // ================================================================================================
 
-/// Represents the result of a `SyncChainMmrV2` RPC call, with fields converted into domain types.
+/// Represents the result of a `SyncChainMmr` or `SyncChainMmrV2` RPC call, with fields converted
+/// into domain types.
 pub struct ChainMmrInfo {
     /// The block number from which the delta starts (inclusive).
     pub block_from: BlockNumber,
@@ -49,9 +50,28 @@ pub struct ChainMmrInfo {
     pub protocol_config: Option<ProtocolConfig>,
     /// The validator signatures over `block_header`.
     pub block_signatures: BlockSignatures,
-    /// The sync target that the node pinned. It is above `block_to` when the node stops at a block
-    /// that changes the validator configuration.
-    pub target_height: BlockNumber,
+    /// The chain tip of the node when it served the request. It is above `block_to` when the node
+    /// stops at a block that changes the validator configuration.
+    pub chain_tip: BlockNumber,
+}
+
+impl TryFrom<proto::rpc::SyncChainMmrResponse> for ChainMmrInfo {
+    type Error = RpcError;
+
+    fn try_from(value: proto::rpc::SyncChainMmrResponse) -> Result<Self, Self::Error> {
+        // This endpoint always returns the range up to the chain tip.
+        let chain_tip = value.block_range.as_ref().map_or(0, |block_range| block_range.block_to);
+
+        proto::rpc::SyncChainMmrV2Response {
+            block_range: value.block_range,
+            mmr_delta: value.mmr_delta,
+            block_header: value.block_header,
+            block_signatures: value.block_signatures,
+            protocol_config: value.protocol_config,
+            chain_tip,
+        }
+        .try_into()
+    }
 }
 
 impl TryFrom<proto::rpc::SyncChainMmrV2Response> for ChainMmrInfo {
@@ -102,7 +122,7 @@ impl TryFrom<proto::rpc::SyncChainMmrV2Response> for ChainMmrInfo {
             block_header,
             protocol_config,
             block_signatures,
-            target_height: value.target_height.into(),
+            chain_tip: value.chain_tip.into(),
         })
     }
 }
@@ -163,7 +183,7 @@ mod tests {
             block_header: Some((&header).into()),
             block_signatures: Vec::new(),
             protocol_config: returned.map(Into::into),
-            target_height: 0,
+            chain_tip: 0,
         }
     }
 

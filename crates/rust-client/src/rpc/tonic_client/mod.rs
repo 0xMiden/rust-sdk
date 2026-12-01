@@ -577,18 +577,38 @@ impl NodeRpcClient for GrpcClient {
         &self,
         current_block_height: BlockNumber,
         upper_bound: SyncTarget,
-        target_height: Option<BlockNumber>,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        let finality_level: proto::rpc::FinalityLevel = upper_bound.into();
+
+        let request = proto::rpc::SyncChainMmrRequest {
+            current_client_block_height: current_block_height.as_u32(),
+            finality_level: finality_level.into(),
+        };
+
+        let response = self
+            .call_with_retry(RpcEndpoint::SyncChainMmr, |mut rpc_api| {
+                Box::pin(async move { rpc_api.sync_chain_mmr(request).await })
+            })
+            .await?;
+
+        response.into_inner().try_into()
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
     ) -> Result<ChainMmrInfo, RpcError> {
         let finality_level: proto::rpc::FinalityLevel = upper_bound.into();
 
         let request = proto::rpc::SyncChainMmrV2Request {
             current_client_block_height: current_block_height.as_u32(),
             finality_level: finality_level.into(),
-            target_height: target_height.map(|height| height.as_u32()),
+            target_height: None,
         };
 
         let response = self
-            .call_with_retry(RpcEndpoint::SyncChainMmr, |mut rpc_api| {
+            .call_with_retry(RpcEndpoint::SyncChainMmrV2, |mut rpc_api| {
                 Box::pin(async move { rpc_api.sync_chain_mmr_v2(request).await })
             })
             .await?;

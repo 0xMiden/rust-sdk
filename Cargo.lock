@@ -3260,6 +3260,7 @@ name = "miden-guarded-client"
 version = "0.18.2"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "hex",
  "miden-client",
  "miden-client-proto",

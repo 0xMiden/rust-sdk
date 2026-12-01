@@ -56,5 +56,5 @@ pub struct GuardianExecution {
 pub async fn guardian_key(
     guardian_endpoint: String,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
-    grpc::guardian_key(guardian_endpoint).await
+    grpc::get_pubkey(guardian_endpoint).await
 }

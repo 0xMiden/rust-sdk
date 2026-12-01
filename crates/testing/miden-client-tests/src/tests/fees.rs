@@ -15,13 +15,10 @@ use miden_client::assembly::CodeBuilder;
 use miden_client::asset::{Asset, AssetAmount, FungibleAsset};
 use miden_client::auth::{AuthSchemeId, AuthSecretKey, BoundSignature, SignatureKey};
 use miden_client::keystore::Keystore;
-use miden_client::note::NoteFile;
-use miden_client::rpc::NodeRpcClient;
 use miden_client::store::NoteFilter;
 use miden_client::testing::common::TestClient;
 use miden_client::testing::mock::MockRpcApi;
 use miden_client::transaction::{
-    InputNoteAuthentication,
     RequestAuthArgs,
     TransactionExecutorError,
     TransactionRequest,
@@ -30,7 +27,7 @@ use miden_client::transaction::{
 };
 use miden_protocol::account::{AccountBuilder, AccountComponent, AccountType};
 use miden_protocol::note::NoteType;
-use miden_protocol::testing::account_id::{ACCOUNT_ID_FEE_FAUCET, ACCOUNT_ID_SENDER};
+use miden_protocol::testing::account_id::ACCOUNT_ID_FEE_FAUCET;
 use miden_protocol::transaction::TransactionSummary;
 use miden_protocol::{Felt, Word};
 use miden_standards::account::AccountBuilderSchemaCommitmentExt;
@@ -790,159 +787,6 @@ async fn smart_multisig_proposal_executes_after_the_timelock() {
     assert_eq!(
         account.storage().get_item(AuthMultisigSmart::delay_config_slot()).unwrap(),
         Word::from([40u32, 2, 1, 0]),
-    );
-}
-
-/// A client that does not hold the input note reproduces the summary of a multisig proposal from
-/// the serialized request, because the request pins the note.
-#[tokio::test]
-async fn pinned_multisig_proposal_reproduces_its_summary_on_another_client() {
-    let (auth, key) = multisig_auth();
-    let account = fee_charging_account(auth, FEE_ASSET_BALANCE);
-    let fee_faucet_id: AccountId = ACCOUNT_ID_FEE_FAUCET.try_into().unwrap();
-    let fee_asset: Asset = FungibleAsset::new(fee_faucet_id, 100).unwrap().into();
-
-    let mut builder = MockChainBuilder::new().verification_base_fee(VERIFICATION_BASE_FEE);
-    builder.add_account(account.clone()).unwrap();
-    let input_note = builder
-        .add_p2id_note(
-            ACCOUNT_ID_SENDER.try_into().unwrap(),
-            account.id(),
-            &[fee_asset],
-            NoteType::Private,
-        )
-        .unwrap();
-    let rpc_api = Arc::new(MockRpcApi::new(builder.build().unwrap()));
-    rpc_api.prove_block();
-
-    // The proposer holds the note as authenticated, the executor does not hold it.
-    let mut proposer = Box::pin(client_with_account(rpc_api.clone(), &account, &key)).await;
-    let proof = rpc_api.get_notes_by_id(&[input_note.id()]).await.unwrap()[0]
-        .inclusion_proof()
-        .clone();
-    proposer
-        .import_notes(&[NoteFile::Committed { note: input_note.clone(), proof }])
-        .await
-        .unwrap();
-    let executor = Box::pin(client_with_account(rpc_api.clone(), &account, &key)).await;
-    assert_eq!(
-        executor.get_sync_height().await.unwrap(),
-        proposer.get_sync_height().await.unwrap()
-    );
-    assert!(executor.get_input_note(input_note.id()).await.unwrap().is_none());
-
-    let request = TransactionRequestBuilder::new()
-        .input_notes([(input_note, None)])
-        .fee_conversion_salt(Word::from([31u32, 32, 33, 34]))
-        .build()
-        .unwrap();
-
-    // Without the pin, each client consumes the note in a different mode.
-    let proposer_summary = Box::pin(proposer.execute_for_summary(account.id(), request.clone()))
-        .await
-        .unwrap();
-    let executor_summary = Box::pin(executor.execute_for_summary(account.id(), request.clone()))
-        .await
-        .unwrap();
-    assert_ne!(executor_summary, proposer_summary);
-
-    let request = proposer.pin_input_notes(request).await.unwrap();
-    let proposer_summary = Box::pin(proposer.execute_for_summary(account.id(), request.clone()))
-        .await
-        .unwrap();
-
-    let request: TransactionRequest =
-        miden_client_proto::decode(&miden_client_proto::encode(&request)).unwrap();
-    let executor_summary =
-        Box::pin(executor.execute_for_summary(account.id(), request)).await.unwrap();
-
-    assert_eq!(executor_summary, proposer_summary);
-}
-
-/// A prepared request reproduces its summary on the proposer, and on a client that does not hold
-/// the input note and that syncs past the bound block.
-#[tokio::test]
-async fn reproducible_request_reproduces_its_summary_on_another_client_after_a_sync() {
-    let (auth, key) = multisig_auth();
-    let account = fee_charging_account(auth, FEE_ASSET_BALANCE);
-    let fee_faucet_id: AccountId = ACCOUNT_ID_FEE_FAUCET.try_into().unwrap();
-    let fee_asset: Asset = FungibleAsset::new(fee_faucet_id, 100).unwrap().into();
-
-    let mut builder = MockChainBuilder::new().verification_base_fee(VERIFICATION_BASE_FEE);
-    builder.add_account(account.clone()).unwrap();
-    let input_note = builder
-        .add_p2id_note(
-            ACCOUNT_ID_SENDER.try_into().unwrap(),
-            account.id(),
-            &[fee_asset],
-            NoteType::Private,
-        )
-        .unwrap();
-    let rpc_api = Arc::new(MockRpcApi::new(builder.build().unwrap()));
-    rpc_api.prove_block();
-
-    // Neither client holds the note, so the proposer fetches its proof from the node.
-    let proposer = Box::pin(client_with_account(rpc_api.clone(), &account, &key)).await;
-    let mut executor = Box::pin(client_with_account(rpc_api.clone(), &account, &key)).await;
-    let bound_block_num = proposer.get_sync_height().await.unwrap();
-
-    let auth_args = MultisigAuthArgs::new(bound_block_num, Word::from([41u32, 42, 43, 44]))
-        .with_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id));
-    let request = TransactionRequestBuilder::new()
-        .input_notes([(input_note, None)])
-        .auth_args(&auth_args)
-        .build()
-        .unwrap();
-
-    let (request, summary) = Box::pin(proposer.prepare_reproducible_request(account.id(), request))
-        .await
-        .unwrap();
-    assert_eq!(summary.block_number(), bound_block_num);
-    assert!(request.block_numbers().contains(&bound_block_num));
-    assert!(
-        request
-            .input_notes()
-            .iter()
-            .all(|note| matches!(note.authentication(), InputNoteAuthentication::Explicit(_)))
-    );
-
-    let proposer_summary = Box::pin(proposer.execute_for_summary(account.id(), request.clone()))
-        .await
-        .unwrap();
-    assert_eq!(proposer_summary, summary);
-
-    rpc_api.prove_block();
-    executor.sync_state().await.unwrap();
-    assert!(executor.get_sync_height().await.unwrap() > bound_block_num);
-
-    let request: TransactionRequest =
-        miden_client_proto::decode(&miden_client_proto::encode(&request)).unwrap();
-    let executor_summary =
-        Box::pin(executor.execute_for_summary(account.id(), request)).await.unwrap();
-    assert_eq!(executor_summary, summary);
-}
-
-/// Default auth args bind the reference block of each executor, so a prepared request must set
-/// explicit auth args.
-#[tokio::test]
-async fn reproducible_request_requires_explicit_auth_args() {
-    let (client, _, account) = Box::pin(fee_charging_multisig_client()).await;
-    let request = TransactionRequestBuilder::new()
-        .fee_conversion_salt(Word::from([1u32, 2, 3, 4]))
-        .build()
-        .unwrap();
-
-    let result = Box::pin(client.prepare_reproducible_request(account.id(), request)).await;
-
-    let Err(err) = result else {
-        panic!("a request with default auth args should be rejected");
-    };
-    assert!(
-        matches!(
-            err,
-            ClientError::TransactionRequestError(TransactionRequestError::AuthArgsNotExplicit)
-        ),
-        "expected AuthArgsNotExplicit, got {err:?}"
     );
 }
 

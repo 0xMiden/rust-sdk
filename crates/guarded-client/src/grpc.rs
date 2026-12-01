@@ -150,8 +150,9 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
         let account: Account = decode_json(&state.state_json)?;
         if account.id() != self.account_id {
             return Err(invalid(&format!(
-                "Guardian returned the state of account {}",
-                account.id()
+                "Guardian returned the state of account {} instead of {}",
+                account.id(),
+                self.account_id,
             )));
         }
         Ok(account)

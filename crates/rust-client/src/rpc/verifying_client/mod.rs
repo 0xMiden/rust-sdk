@@ -246,6 +246,14 @@ impl<T: NodeRpcClient> NodeRpcClient for VerifyingRpcClient<T> {
         self.0.sync_chain_mmr(current_block_height, upper_bound).await
     }
 
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        self.0.sync_chain_mmr_v2(current_block_height, upper_bound).await
+    }
+
     async fn sync_notes(
         &self,
         block_from: BlockNumber,

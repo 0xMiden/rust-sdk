@@ -594,6 +594,28 @@ impl NodeRpcClient for GrpcClient {
         response.into_inner().try_into()
     }
 
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        let finality_level: proto::rpc::FinalityLevel = upper_bound.into();
+
+        let request = proto::rpc::SyncChainMmrV2Request {
+            current_client_block_height: current_block_height.as_u32(),
+            finality_level: finality_level.into(),
+            target_height: None,
+        };
+
+        let response = self
+            .call_with_retry(RpcEndpoint::SyncChainMmrV2, |mut rpc_api| {
+                Box::pin(async move { rpc_api.sync_chain_mmr_v2(request).await })
+            })
+            .await?;
+
+        response.into_inner().try_into()
+    }
+
     /// Sends a `GetAccount` request to the Miden node, and extracts the [`AccountProof`] from the
     /// response, as well as the block number that it was retrieved for.
     ///

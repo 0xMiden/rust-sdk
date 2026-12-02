@@ -111,7 +111,7 @@ pub fn parse_node_error(
         RpcEndpoint::GetAccount => {
             Some(EndpointError::GetAccount(GetAccountError::from_code(code, message)))
         },
-        RpcEndpoint::SyncChainMmr => {
+        RpcEndpoint::SyncChainMmr | RpcEndpoint::SyncChainMmrV2 => {
             Some(EndpointError::SyncChainMmr(SyncChainMmrError::from_code(code, message)))
         },
         // These endpoints don't have typed errors from the node
@@ -148,6 +148,7 @@ pub fn parse_status_error(
         | RpcEndpoint::GetNoteScriptByRoot
         | RpcEndpoint::GetAccount
         | RpcEndpoint::SyncChainMmr
+        | RpcEndpoint::SyncChainMmrV2
         | RpcEndpoint::Status
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus

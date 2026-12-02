@@ -27,6 +27,7 @@ use miden_client::note::{
 use miden_client::pswap::PswapLineageState;
 use miden_client::rng::draw_word;
 use miden_client::rpc::NodeRpcClient;
+use miden_client::rpc::domain::sync::ChainMmrInfo;
 use miden_client::rpc::encryption::TransactionEncryptionKey;
 use miden_client::store::input_note_states::ConsumedAuthenticatedLocalNoteState;
 use miden_client::store::{
@@ -82,8 +83,10 @@ use miden_protocol::account::{
     StorageSlotName,
 };
 use miden_protocol::asset::{Asset, AssetAmount, AssetId, FungibleAsset, TokenSymbol};
+use miden_protocol::block::{BlockHeader, BlockSignatures, ValidatorConfig};
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
 use miden_protocol::crypto::merkle::MerklePath;
+use miden_protocol::crypto::merkle::mmr::MmrDelta;
 use miden_protocol::crypto::rand::FeltRng;
 use miden_protocol::note::{
     Note,
@@ -822,6 +825,106 @@ async fn get_latest_block_header_tracks_sync_height() {
         .expect("a header should be stored at the sync height");
 
     assert_eq!(header.block_num(), client.get_sync_height().await.unwrap());
+}
+
+/// Verifies that the client syncs across changes of the validator set, and that it then trusts the
+/// validator set that the header of the chain tip commits to.
+#[tokio::test]
+async fn sync_state_follows_validator_set_changes() {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let genesis_validator_config = client.get_validator_config().await.unwrap();
+
+    // The validator set changes two times before the client syncs.
+    rpc_api.prove_block_with_validator_rotation(ValidatorConfig::random_with_signers(2).0);
+    rpc_api.advance_blocks(1);
+    rpc_api.prove_block_with_validator_rotation(ValidatorConfig::random_with_signers(2).0);
+
+    let summary = client.sync_state().await.unwrap();
+    assert_eq!(summary.block_num, rpc_api.get_chain_tip_block_num());
+
+    let validator_config = client.get_validator_config().await.unwrap();
+    assert_ne!(validator_config, genesis_validator_config);
+    assert_eq!(
+        &validator_config,
+        rpc_api.mock_chain.read().latest_block_header().validator_config()
+    );
+
+    // The new validator set signs the next block.
+    rpc_api.advance_blocks(1);
+    let summary = client.sync_state().await.unwrap();
+    assert_eq!(summary.block_num, rpc_api.get_chain_tip_block_num());
+}
+
+/// Verifies that a sync does not accept the validator set of a block header that the trusted
+/// validator set did not sign. A node returns such a header in a response that has no new blocks.
+#[tokio::test]
+async fn sync_state_rejects_validator_set_of_unsigned_header() {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    // The mock needs these blocks to answer the note requests of the sync.
+    rpc_api.advance_blocks(2);
+
+    let trusted_header = client.get_latest_block_header().await.unwrap();
+    let block_num = trusted_header.block_num();
+    let mut partial_mmr = client.get_current_partial_mmr().await.unwrap();
+
+    // The node builds two headers that commit to its own validator set. The first one is for the
+    // block that the client is at and has no signatures. The node signs the second one.
+    let (signers, node_validator_config) = ValidatorConfig::random_with_signers(1);
+    let header_with = |block_num: BlockNumber, chain_commitment: Word| {
+        BlockHeader::new(
+            trusted_header.prev_block_commitment(),
+            block_num,
+            chain_commitment,
+            trusted_header.account_root(),
+            trusted_header.nullifier_root(),
+            trusted_header.note_root(),
+            trusted_header.tx_commitment(),
+            node_validator_config.clone(),
+            trusted_header.fee_parameters().clone(),
+            trusted_header.protocol_config_commitment(),
+            None,
+            trusted_header.timestamp(),
+        )
+    };
+
+    let unsigned_header = header_with(block_num, partial_mmr.peaks().hash_peaks());
+    rpc_api.serve_chain_mmr_response(ChainMmrInfo {
+        block_from: block_num,
+        block_to: block_num,
+        mmr_delta: MmrDelta {
+            forest: partial_mmr.forest(),
+            data: Vec::new(),
+        },
+        block_header: unsigned_header.clone(),
+        protocol_config: None,
+        block_signatures: BlockSignatures::new(Vec::new()).unwrap(),
+        chain_tip: block_num + 1,
+    });
+
+    partial_mmr.add(unsigned_header.commitment(), false).unwrap();
+    let next_header = header_with(block_num + 1, partial_mmr.peaks().hash_peaks());
+    rpc_api.serve_chain_mmr_response(ChainMmrInfo {
+        block_from: block_num,
+        block_to: block_num + 1,
+        mmr_delta: MmrDelta {
+            forest: partial_mmr.forest(),
+            data: Vec::new(),
+        },
+        block_signatures: BlockSignatures::sign(&signers, next_header.commitment()),
+        block_header: next_header,
+        protocol_config: None,
+        chain_tip: block_num + 1,
+    });
+
+    let result = client.sync_state().await;
+
+    assert_eq!(
+        &client.get_validator_config().await.unwrap(),
+        trusted_header.validator_config(),
+        "the client trusts the validator set of the node, sync result: {result:?}"
+    );
+    assert_eq!(client.get_sync_height().await.unwrap(), block_num);
+    assert!(matches!(result, Err(ClientError::ChainValidationError(_))), "got {result:?}");
 }
 
 #[tokio::test]

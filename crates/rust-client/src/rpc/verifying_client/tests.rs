@@ -284,6 +284,14 @@ impl NodeRpcClient for CannedTransport {
         unimplemented!("not used in these tests")
     }
 
+    async fn sync_chain_mmr_v2(
+        &self,
+        _current_block_height: BlockNumber,
+        _upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        unimplemented!("not used in these tests")
+    }
+
     async fn sync_notes(
         &self,
         _block_from: BlockNumber,

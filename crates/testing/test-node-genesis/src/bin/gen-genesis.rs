@@ -1,22 +1,21 @@
-//! Generates the genesis fixtures (`.mac` account files + `accounts.toml`) that `miden-validator
-//! genesis` builds a testing node's genesis block from.
+//! Generates the genesis fixtures (`.mac` account files + `accounts.toml`) that `miden-genesis
+//! build` builds a testing node's genesis block from.
 //!
 //! Usage: `gen-genesis [OUTPUT_DIR]` (defaults to `./genesis`).
 //!
 //! The chain charges fees by default: every transaction pays out of its own account vault,
 //! denominated in the `MIDEN` native faucet's asset, and genesis declares the funder wallets the
 //! integration tests draw that asset from. `MIDEN_VERIFICATION_BASE_FEE` is the base fee
-//! `start-test-node.sh` passes to `miden-validator genesis`; `0` gives a fee-free chain, which
-//! declares no funder wallets here. `MIDEN_NUM_FUNDER_WALLETS` overrides how many funders are
-//! declared.
+//! `start-test-node.sh` passes to `miden-genesis build`; `0` gives a fee-free chain, which declares
+//! no funder wallets here. `MIDEN_NUM_FUNDER_WALLETS` overrides how many funders are declared.
 
 use std::path::PathBuf;
 
 use anyhow::Context;
 use test_node_genesis::DEFAULT_NUM_FUNDER_WALLETS;
 
-/// Env var carrying the genesis `verification_base_fee`. The value itself goes to `miden-validator
-/// genesis`; it is read here only to decide whether funder wallets are needed.
+/// Env var carrying the genesis `verification_base_fee`. The value itself goes to `miden-genesis
+/// build`; it is read here only to decide whether funder wallets are needed.
 const VERIFICATION_BASE_FEE_ENV: &str = "MIDEN_VERIFICATION_BASE_FEE";
 
 /// Genesis `verification_base_fee` when the env var is unset. Matches the default in

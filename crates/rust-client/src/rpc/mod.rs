@@ -245,6 +245,21 @@ pub trait NodeRpcClient: Send + Sync {
         upper_bound: SyncTarget,
     ) -> Result<ChainMmrInfo, RpcError>;
 
+    /// Fetches the MMR delta for a given block range using the `/SyncChainMmrV2` RPC endpoint.
+    ///
+    /// The returned range ends at the first block that changes the validator configuration, or at
+    /// the chain tip if no block before it changes the configuration. The validator configuration
+    /// at `current_block_height` signs the last block of the range. To reach the chain tip, call
+    /// this method again from [`ChainMmrInfo::block_to`] until it is equal to
+    /// [`ChainMmrInfo::chain_tip`].
+    ///
+    /// The parameters are the same as for [`NodeRpcClient::sync_chain_mmr`].
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError>;
+
     /// Fetches the full state of a public account from the node using the `/GetAccount` endpoint,
     /// and then resolves oversized vault and storage map entries via the `SyncVault` and
     /// `SyncStorageMap` endpoints when needed.
@@ -529,17 +544,14 @@ pub trait NodeRpcClient: Send + Sync {
             }
             // Syncing from genesis merges the full history of each slot into its absolute current
             // entries, so the result is the complete map content.
-            let entries: Vec<StorageMapEntry> = info
-                .map_entries
-                .get(&map_details.slot_name)
-                .map(|entries| {
+            let entries: Vec<StorageMapEntry> =
+                info.map_entries.get(&map_details.slot_name).map_or_default(|entries| {
                     entries
                         .as_map()
                         .iter()
                         .map(|(key, value)| StorageMapEntry { key: *key, value: *value })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             map_details.entries = StorageMapEntries::AllEntries(entries);
         }
         Ok(())
@@ -749,6 +761,7 @@ pub enum RpcEndpoint {
     GetBlockHeaderByNumber,
     GetNotesById,
     SyncChainMmr,
+    SyncChainMmrV2,
     SubmitProvenTx,
     SubmitProvenBatch,
     SyncNotes,
@@ -775,6 +788,7 @@ impl RpcEndpoint {
             RpcEndpoint::GetBlockHeaderByNumber => "GetBlockHeaderByNumber",
             RpcEndpoint::GetNotesById => "GetNotesById",
             RpcEndpoint::SyncChainMmr => "SyncChainMmr",
+            RpcEndpoint::SyncChainMmrV2 => "SyncChainMmrV2",
             RpcEndpoint::GetTransactionEncryptionKey => "GetTransactionEncryptionKey",
             RpcEndpoint::SubmitProvenTx => "SubmitProvenTransaction",
             RpcEndpoint::SubmitProvenBatch => "SubmitProvenBatch",
@@ -812,6 +826,7 @@ impl RpcEndpoint {
             | RpcEndpoint::GetBlockHeaderByNumber
             | RpcEndpoint::GetNotesById
             | RpcEndpoint::SyncChainMmr
+            | RpcEndpoint::SyncChainMmrV2
             | RpcEndpoint::SyncNotes
             | RpcEndpoint::GetNoteScriptByRoot
             | RpcEndpoint::SyncStorageMaps
@@ -841,6 +856,7 @@ impl fmt::Display for RpcEndpoint {
             },
             RpcEndpoint::GetNotesById => write!(f, "get_notes_by_id"),
             RpcEndpoint::SyncChainMmr => write!(f, "sync_chain_mmr"),
+            RpcEndpoint::SyncChainMmrV2 => write!(f, "sync_chain_mmr_v2"),
             RpcEndpoint::GetTransactionEncryptionKey => {
                 write!(f, "get_transaction_encryption_key")
             },

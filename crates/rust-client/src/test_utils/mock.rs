@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -20,7 +20,8 @@ use miden_protocol::account::{
 use miden_protocol::address::NetworkId;
 use miden_protocol::asset::{AssetVault, PartialVault};
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::block::{BlockHeader, BlockNumber, ProvenBlock, SignedBlock};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{Forest, Mmr, MmrProof};
 use miden_protocol::crypto::merkle::smt::PartialSmt;
@@ -102,6 +103,9 @@ pub struct MockRpcApi {
     /// [`MockRpcApi::fail_next_call`]. An entry is removed when served, so the call after it
     /// answers normally and a test can exercise a retry.
     next_call_failures: Arc<RwLock<BTreeMap<&'static str, RpcError>>>,
+    /// Responses that `sync_chain_mmr_v2` returns in place of its own, in order, set by
+    /// [`MockRpcApi::serve_chain_mmr_response`].
+    chain_mmr_responses: Arc<RwLock<VecDeque<ChainMmrInfo>>>,
     /// Invitation code each account was registered with, recorded by `register_account`.
     registered_accounts: Arc<RwLock<BTreeMap<AccountId, String>>>,
     /// Invitation codes that tests have made available for registration.
@@ -144,6 +148,7 @@ impl MockRpcApi {
             get_account_calls: Arc::new(AtomicUsize::new(0)),
             sync_account_vault_calls: Arc::new(AtomicUsize::new(0)),
             next_call_failures: Arc::new(RwLock::new(BTreeMap::new())),
+            chain_mmr_responses: Arc::new(RwLock::new(VecDeque::new())),
             registered_accounts: Arc::new(RwLock::new(BTreeMap::new())),
             invitation_codes: Arc::new(RwLock::new(BTreeSet::new())),
             allowlist_enforced: Arc::new(AtomicBool::new(false)),
@@ -192,6 +197,13 @@ impl MockRpcApi {
     /// silent no-op.
     pub fn fail_next_call(&self, endpoint: RpcEndpoint, error: RpcError) {
         self.next_call_failures.write().insert(endpoint.proto_name(), error);
+    }
+
+    /// Makes a call to `sync_chain_mmr_v2` return `response`. Each call consumes one response, in
+    /// the order of the calls to this function. A test uses this to act as a node that the client
+    /// must not trust.
+    pub fn serve_chain_mmr_response(&self, response: ChainMmrInfo) {
+        self.chain_mmr_responses.write().push_back(response);
     }
 
     /// Returns the failure staged for `endpoint`, removing it so it is served once.
@@ -320,11 +332,25 @@ impl MockRpcApi {
     /// Advances the mock chain by proving the next block, committing all pending objects to the
     /// chain in the process.
     pub fn prove_block(&self) {
+        self.prove_block_with(|mock_chain| mock_chain.prove_next_block().unwrap());
+    }
+
+    /// Advances the mock chain by proving the next block, which changes the validator set to the
+    /// public keys of `new_signing_keys`. The current validator set signs this block.
+    pub fn prove_block_with_validator_rotation(&self, new_signing_keys: Vec<SigningKey>) {
+        self.prove_block_with(|mock_chain| {
+            mock_chain
+                .prove_next_block_with_validator_config_rotation(new_signing_keys)
+                .unwrap()
+        });
+    }
+
+    fn prove_block_with(&self, prove: impl FnOnce(&mut MockChain) -> ProvenBlock) {
         let proven_block = {
             let mut mock_chain = self.mock_chain.write();
             let historical_block_num = mock_chain.latest_block_header().block_num();
             let snapshot = Arc::new(mock_chain.clone());
-            let proven_block = mock_chain.prove_next_block().unwrap();
+            let proven_block = prove(&mut mock_chain);
             self.historical_chains.write().insert(historical_block_num, snapshot);
             proven_block
         };
@@ -566,11 +592,41 @@ impl NodeRpcClient for MockRpcApi {
         current_block_height: BlockNumber,
         upper_bound: SyncTarget,
     ) -> Result<ChainMmrInfo, RpcError> {
+        let chain_mmr_info = self.sync_chain_mmr_v2(current_block_height, upper_bound).await?;
+        // The node serves this endpoint up to the chain tip. The mock only does so for a range
+        // without a change of the validator configuration.
+        assert_eq!(
+            chain_mmr_info.block_to, chain_mmr_info.chain_tip,
+            "the mock does not serve `sync_chain_mmr` across a validator configuration change"
+        );
+        Ok(chain_mmr_info)
+    }
+
+    async fn sync_chain_mmr_v2(
+        &self,
+        current_block_height: BlockNumber,
+        upper_bound: SyncTarget,
+    ) -> Result<ChainMmrInfo, RpcError> {
+        if let Some(error) = self.take_failure(RpcEndpoint::SyncChainMmrV2) {
+            return Err(error);
+        }
+        if let Some(response) = self.chain_mmr_responses.write().pop_front() {
+            return Ok(response);
+        }
+
         let chain_tip = self.get_chain_tip_block_num();
         // The mock chain doesn't distinguish committed vs proven tips.
         let target_block = match upper_bound {
             SyncTarget::CommittedChainTip | SyncTarget::ProvenChainTip => chain_tip,
         };
+
+        // Mirrors the node: stop at the first block that changes the validator configuration.
+        let target_block = (current_block_height.as_u32() + 1..=target_block.as_u32())
+            .find(|block_num| {
+                self.get_block_by_num((*block_num).into()).validator_config()
+                    != self.get_block_by_num((*block_num - 1).into()).validator_config()
+            })
+            .map_or(target_block, BlockNumber::from);
 
         let from_forest = if current_block_height == target_block {
             target_block.as_usize()
@@ -617,6 +673,7 @@ impl NodeRpcClient for MockRpcApi {
             block_header,
             protocol_config,
             block_signatures,
+            chain_tip,
         })
     }
 

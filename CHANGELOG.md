@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.1 (TBD)
+
+### Fixes
+
+* [FIX][store] Updated `rusqlite` to `0.43`.
+
 ## 0.19.0 (2026-12-02)
 
 ### Breaking Changes

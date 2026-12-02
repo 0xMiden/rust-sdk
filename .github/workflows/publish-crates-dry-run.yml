@@ -47,6 +47,23 @@ jobs:
         run: |
           rustup update --no-self-update
 
+      # A dry run does not send the token to crates.io, so it does not find a token that crates.io
+      # rejects. Without the secret, such as in a pull request from a fork, crates.io gives another
+      # answer and this step passes.
+      - name: Check the crates.io token
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # The response holds account data on success, so it is not printed.
+          response="$(curl --silent --show-error --user-agent "${GITHUB_REPOSITORY} CI" \
+            --header "Authorization: ${CARGO_REGISTRY_TOKEN}" https://crates.io/api/v1/me)"
+          if grep -Fq '"authentication failed"' <<< "${response}"; then
+            echo "::error::crates.io rejects the token in the CRATES_IO_TOKEN secret. A release cannot publish with it."
+            exit 1
+          fi
+
       - name: Dry run - publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}

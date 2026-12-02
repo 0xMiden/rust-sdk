@@ -495,9 +495,12 @@ impl StateSync {
 
         let chain_tip = chain_tip_header.block_num();
 
-        // The MMR advances through each validator checkpoint in the same way as to the chain tip.
-        // The store does not keep the header of a checkpoint, because it is not the sync height.
-        for (mmr_delta, block_header) in validator_checkpoints {
+        // The MMR advances through each validator checkpoint and then to the chain tip, in the same
+        // way. The store does not keep the header of a checkpoint, because it is not the sync
+        // height.
+        for (mmr_delta, block_header) in
+            validator_checkpoints.into_iter().chain([(mmr_delta, chain_tip_header)])
+        {
             Self::advance_mmr(
                 mmr_delta,
                 &block_header,
@@ -505,13 +508,6 @@ impl StateSync {
                 &mut partial_blockchain_updates,
             )?;
         }
-
-        Self::advance_mmr(
-            mmr_delta,
-            &chain_tip_header,
-            partial_mmr,
-            &mut partial_blockchain_updates,
-        )?;
 
         let blocks_with_unspent_notes: BTreeSet<BlockNumber> =
             note_updates.unspent_input_note_block_numbers().collect();

@@ -786,6 +786,9 @@ impl StateSync {
 
     /// Validates that a `sync_chain_mmr` response covers the requested range and that the chain tip
     /// block header carries the signatures of `validator_config`.
+    ///
+    /// A response without new blocks is valid only at the chain tip. This function does not verify
+    /// the block header of that response, so the caller must not use it.
     fn validate_chain_mmr_response(
         chain_mmr_info: &ChainMmrInfo,
         current_block_num: BlockNumber,
@@ -812,8 +815,16 @@ impl StateSync {
         }
 
         // An empty range returns the header of the block that the client is at. The validator
-        // configuration before that block signed it, so `validator_config` cannot verify it.
+        // configuration before that block signed it, so `validator_config` cannot verify it. The
+        // sync must not continue from a header that is not verified, so an empty range below the
+        // chain tip is an error.
         if chain_mmr_info.block_to == current_block_num {
+            if chain_mmr_info.chain_tip != current_block_num {
+                return Err(ClientError::ChainValidationError(format!(
+                    "sync_chain_mmr returned no blocks after block {current_block_num}, which is below the chain tip {}",
+                    chain_mmr_info.chain_tip
+                )));
+            }
             return Ok(());
         }
 
@@ -3165,6 +3176,15 @@ mod tests {
         response.block_from = chain_tip;
         response.block_to = BlockNumber::GENESIS;
         response.block_header = header_of(0);
+        let result =
+            StateSync::validate_chain_mmr_response(&response, chain_tip, &validator_config);
+        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
+
+        // A response without new blocks reports a chain tip above the client's current block.
+        let mut response =
+            mock_rpc.sync_chain_mmr(chain_tip, SyncTarget::CommittedChainTip).await.unwrap();
+        StateSync::validate_chain_mmr_response(&response, chain_tip, &validator_config).unwrap();
+        response.chain_tip = chain_tip + 1;
         let result =
             StateSync::validate_chain_mmr_response(&response, chain_tip, &validator_config);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));

@@ -206,6 +206,9 @@ pub struct StateSync {
     /// validates the first `sync_chain_mmr` response against it, and each subsequent response
     /// against the configuration of the block that the previous response stopped at.
     validator_config: ValidatorConfig,
+    /// The block header at the start of a sync, if the caller set one with
+    /// [`Self::with_trusted_block_header`].
+    trusted_block_header: Option<BlockHeader>,
 }
 
 impl StateSync {
@@ -234,7 +237,18 @@ impl StateSync {
             tx_discard_delta,
             sync_nullifiers: true,
             validator_config,
+            trusted_block_header: None,
         }
+    }
+
+    /// Sets the header of the block that a sync starts from. The caller must trust this header.
+    ///
+    /// A sync from that block fails if the node reports no new blocks and returns a different
+    /// header for the block. A sync that starts from another block does not use `block_header`.
+    #[must_use]
+    pub fn with_trusted_block_header(mut self, block_header: BlockHeader) -> Self {
+        self.trusted_block_header = Some(block_header);
+        self
     }
 
     /// Attaches a [`NoteObserver`] to this sync component. Observers run in attachment order
@@ -694,6 +708,17 @@ impl StateSync {
 
         // No progress — already at the tip.
         if chain_tip == current_block_num {
+            // The signatures of this response are not verified, so its block header must be the
+            // header that the caller trusts.
+            if let Some(trusted_block_header) = &self.trusted_block_header
+                && trusted_block_header.block_num() == current_block_num
+                && trusted_block_header.commitment() != chain_mmr_info.block_header.commitment()
+            {
+                return Err(ClientError::ChainValidationError(format!(
+                    "sync_chain_mmr returned a header of block {current_block_num} that is not the trusted header of that block"
+                )));
+            }
+
             info!(block_num = %current_block_num, "Already at chain tip, nothing to sync.");
             return Ok(None);
         }
@@ -2664,6 +2689,38 @@ mod tests {
         let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
         assert_eq!(update.block_num(), mock_rpc.get_chain_tip_block_num());
         assert_eq!(partial_mmr.peaks(), mock_rpc.get_mmr().peaks());
+    }
+
+    /// Verifies that a sync without new blocks fails if the node returns a header that is not the
+    /// trusted header of the block that the client is at.
+    #[tokio::test]
+    async fn sync_state_rejects_other_header_without_new_blocks() {
+        let mock_rpc = MockRpcApi::default();
+        let genesis_header = mock_rpc.mock_chain.read().block_header(0);
+        let state_sync = StateSync::new(
+            Arc::new(mock_rpc.clone()),
+            Arc::new(MockScreener),
+            None,
+            genesis_header.validator_config().clone(),
+        )
+        .with_trusted_block_header(genesis_header.clone());
+        let genesis_peaks =
+            mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
+        let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
+
+        // The node is at the block of the client and returns the header of that block.
+        state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+
+        // The node returns another header for the same block.
+        let mut response = mock_rpc
+            .sync_chain_mmr(BlockNumber::GENESIS, SyncTarget::CommittedChainTip)
+            .await
+            .unwrap();
+        response.block_header = header_with_account_root(&genesis_header, Word::from([1u32; 4]));
+        mock_rpc.serve_chain_mmr_response(response);
+
+        let result = state_sync.sync_state(&mut partial_mmr, empty()).await;
+        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
     }
 
     /// Verifies that a sync uses `sync_chain_mmr` when the node does not serve `sync_chain_mmr_v2`.

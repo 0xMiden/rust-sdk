@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.1 (TBD)
+
+### Features
+
+* [FEATURE][rust,cli] Added `StateSync::with_trusted_block_header`, which sets the header of the block that a sync starts from. A sync from that block then fails if the node reports no new blocks and returns a different header for the block. The client sets the header for each sync.
+
 ## 0.19.0 (2026-12-02)
 
 ### Breaking Changes

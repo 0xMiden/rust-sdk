@@ -180,14 +180,15 @@ where
     /// Each `NoteObserver` owns its own per-sync state, so this must be called once per sync rather
     /// than shared; `with_note_observer` just attaches it.
     async fn state_sync(&self) -> Result<StateSync, ClientError> {
-        let validator_config = self.get_validator_config().await?;
+        let block_header = self.get_latest_block_header().await?;
 
         Ok(StateSync::new(
             self.rpc_api.clone(),
             Arc::new(self.note_screener()),
             self.tx_discard_delta,
-            validator_config,
+            block_header.validator_config().clone(),
         )
+        .with_trusted_block_header(block_header)
         .with_note_observer(Arc::new(PswapChainObserver::new(self.store.clone()))))
     }
 

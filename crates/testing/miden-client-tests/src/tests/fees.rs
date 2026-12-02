@@ -521,11 +521,9 @@ async fn serialized_multisig_request_uses_native_auth_args(
         .unwrap();
     let sync_height = client.get_sync_height().await.unwrap();
 
-    let summary = unauthorized_summary(
-        Box::pin(client.execute_transaction(account.id(), request.clone()))
-            .await
-            .expect_err("an unsigned multisig request should return its summary"),
-    );
+    let summary = Box::pin(client.execute_for_summary(account.id(), request.clone()))
+        .await
+        .expect("an unsigned multisig request should return its summary");
     assert_eq!(summary.block_number(), sync_height);
 
     sign_summary(&client, account.id(), &mut request, &summary).await;
@@ -559,11 +557,9 @@ async fn multisig_proposal_reexecutes_after_bound_account_state_is_pruned() {
     // declare the bound block, so the client must track it.
     let request = TransactionRequestBuilder::new().build().unwrap().with_auth_args(&auth_args);
 
-    let original_summary = unauthorized_summary(
-        Box::pin(client.execute_transaction(account.id(), request.clone()))
-            .await
-            .expect_err("the unsigned multisig proposal should return its summary"),
-    );
+    let original_summary = Box::pin(client.execute_for_summary(account.id(), request.clone()))
+        .await
+        .expect("the unsigned multisig proposal should return its summary");
     assert_eq!(original_summary.block_number(), bound_block_num);
 
     rpc_api.prove_block();
@@ -574,11 +570,9 @@ async fn multisig_proposal_reexecutes_after_bound_account_state_is_pruned() {
     // the summary. Foreign account inputs, including the fee faucet, must use the current tip.
     rpc_api.prune_account_state_at(bound_block_num);
 
-    let later_summary = unauthorized_summary(
-        Box::pin(client.execute_transaction(account.id(), request))
-            .await
-            .expect_err("the proposal should still reach multisig authorization at the new tip"),
-    );
+    let later_summary = Box::pin(client.execute_for_summary(account.id(), request))
+        .await
+        .expect("the proposal should still reach multisig authorization at the new tip");
 
     assert_eq!(later_summary, original_summary);
 
@@ -627,11 +621,9 @@ async fn signed_multisig_transaction_fails_when_the_fee_exceeds_the_max_fee() {
         .with_max_fee(AssetAmount::new(1).unwrap());
     let mut request = TransactionRequestBuilder::new().build().unwrap().with_auth_args(&auth_args);
 
-    let summary = unauthorized_summary(
-        Box::pin(client.execute_transaction(account.id(), request.clone()))
-            .await
-            .expect_err("the unsigned execution should return its summary"),
-    );
+    let summary = Box::pin(client.execute_for_summary(account.id(), request.clone()))
+        .await
+        .expect("the unsigned execution should return its summary");
     sign_summary(&client, account.id(), &mut request, &summary).await;
 
     let err = Box::pin(client.execute_transaction(account.id(), request))
@@ -662,11 +654,9 @@ async fn signed_multisig_transaction_fails_without_fee_asset_balance() {
         .with_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id));
     let mut request = TransactionRequestBuilder::new().build().unwrap().with_auth_args(&auth_args);
 
-    let summary = unauthorized_summary(
-        Box::pin(client.execute_transaction(account.id(), request.clone()))
-            .await
-            .expect_err("the unsigned execution should return its summary"),
-    );
+    let summary = Box::pin(client.execute_for_summary(account.id(), request.clone()))
+        .await
+        .expect("the unsigned execution should return its summary");
     sign_summary(&client, account.id(), &mut request, &summary).await;
 
     let err = Box::pin(client.execute_transaction(account.id(), request))
@@ -724,20 +714,18 @@ async fn smart_multisig_proposal_executes_after_the_timelock() {
     let execute_script = compile(format!(
         "push.1 push.2 push.40 call.{procedures}::update_delayed_execution_policy drop drop drop"
     ));
-    let summary = unauthorized_summary(
-        Box::pin(
-            client.execute_transaction(
-                account.id(),
-                TransactionRequestBuilder::new()
-                    .custom_script(execute_script.clone())
-                    .auth_args(&auth_args)
-                    .build()
-                    .unwrap(),
-            ),
-        )
-        .await
-        .unwrap_err(),
-    );
+    let summary = Box::pin(
+        client.execute_for_summary(
+            account.id(),
+            TransactionRequestBuilder::new()
+                .custom_script(execute_script.clone())
+                .auth_args(&auth_args)
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
     let commitment = summary.to_commitment();
 
     // The summary binds the estimated max fee, so the execution must pass that max fee back to
@@ -780,15 +768,6 @@ async fn smart_multisig_proposal_executes_after_the_timelock() {
         account.storage().get_item(AuthMultisigSmart::delay_config_slot()).unwrap(),
         Word::from([40u32, 2, 1, 0]),
     );
-}
-
-fn unauthorized_summary(error: ClientError) -> Box<TransactionSummary> {
-    match error {
-        ClientError::TransactionExecutorError(TransactionExecutorError::Unauthorized(summary)) => {
-            summary
-        },
-        other => panic!("expected an unauthorized multisig summary, got {other:?}"),
-    }
 }
 
 /// Adds a signature over `summary` to the advice map of `request` for each key that the client

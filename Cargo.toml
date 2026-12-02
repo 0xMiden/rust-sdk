@@ -31,7 +31,7 @@ edition      = "2024"
 license      = "MIT"
 repository   = "https://github.com/0xMiden/rust-sdk"
 rust-version = "1.100.1"
-version      = "0.18.3"
+version      = "0.19.0"
 
 [profile.dev]
 codegen-units = 16
@@ -42,10 +42,10 @@ opt-level = 1
 
 [workspace.dependencies]
 # Workspace crates
-miden-client                   = { default-features = false, path = "crates/rust-client", version = "0.18" }
-miden-client-integration-tests = { default-features = false, path = "bin/integration-tests", version = "0.18" }
-miden-client-proto             = { default-features = false, path = "crates/proto", version = "0.18" }
-miden-client-sqlite-store      = { default-features = false, path = "crates/sqlite-store", version = "0.18" }
+miden-client                   = { default-features = false, path = "crates/rust-client", version = "0.19" }
+miden-client-integration-tests = { default-features = false, path = "bin/integration-tests", version = "0.19" }
+miden-client-proto             = { default-features = false, path = "crates/proto", version = "0.19" }
+miden-client-sqlite-store      = { default-features = false, path = "crates/sqlite-store", version = "0.19" }
 
 # Miden protocol dependencies
 miden-agglayer  = { default-features = false, version = "0.19" }

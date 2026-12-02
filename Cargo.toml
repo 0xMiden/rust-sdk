@@ -31,7 +31,7 @@ edition      = "2024"
 license      = "MIT"
 repository   = "https://github.com/0xMiden/rust-sdk"
 rust-version = "1.100.1"
-version      = "0.18.2"
+version      = "0.18.3"
 
 [profile.dev]
 codegen-units = 16
@@ -58,7 +58,7 @@ miden-tx-batch  = { default-features = false, version = "0.19" }
 miden-usdcx     = { default-features = false, version = "0.19" }
 
 # Miden node dependencies
-miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "54b42ff9a0f6a1313b82492f71a3c5a9a3949862" }
+miden-node-proto-build = { default-features = false, version = "0.18.4" }
 
 # Miden VM dependencies
 miden-assembly-syntax = { default-features = false, version = "0.36" }

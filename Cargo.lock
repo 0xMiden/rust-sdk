@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client-bench"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client-cli"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client-integration-tests"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "assert_matches",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client-proto"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "miden-client",
  "miden-objects",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client-sqlite-store"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "miden-client-unit-tests"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "miden-client",
@@ -3282,8 +3282,9 @@ dependencies = [
 
 [[package]]
 name = "miden-node-proto-build"
-version = "0.18.3"
-source = "git+https://github.com/0xMiden/node?rev=54b42ff9a0f6a1313b82492f71a3c5a9a3949862#54b42ff9a0f6a1313b82492f71a3c5a9a3949862"
+version = "0.18.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ed9f9ed450e96f6c5364206746120dd0ac80717b2a41ccca20b3eaef1305296"
 dependencies = [
  "build-rs",
  "codegen",
@@ -3713,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "miden-web3signer-authenticator"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "hex",
  "k256",
@@ -5838,7 +5839,7 @@ checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
 
 [[package]]
 name = "test-node-genesis"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "miden-agglayer",
@@ -6966,7 +6967,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "anyhow",
  "clap",

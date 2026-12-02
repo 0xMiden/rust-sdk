@@ -102,6 +102,8 @@ pub enum DiscardCause {
     Stale,
     /// Another transaction reached the same account nonce first, so this one can never commit.
     Superseded,
+    /// The node rejected the transaction when the client submitted it.
+    Rejected,
 }
 
 impl DiscardCause {
@@ -112,6 +114,7 @@ impl DiscardCause {
             "DiscardedInitialState" => Ok(DiscardCause::DiscardedInitialState),
             "Stale" => Ok(DiscardCause::Stale),
             "Superseded" => Ok(DiscardCause::Superseded),
+            "Rejected" => Ok(DiscardCause::Rejected),
             _ => Err(DeserializationError::InvalidValue(format!("Invalid discard cause: {cause}"))),
         }
     }
@@ -125,6 +128,7 @@ impl fmt::Display for DiscardCause {
             DiscardCause::DiscardedInitialState => write!(f, "DiscardedInitialState"),
             DiscardCause::Stale => write!(f, "Stale"),
             DiscardCause::Superseded => write!(f, "Superseded"),
+            DiscardCause::Rejected => write!(f, "Rejected"),
         }
     }
 }

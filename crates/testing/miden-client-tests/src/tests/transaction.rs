@@ -24,11 +24,13 @@ use miden_client::transaction::{
     LocalTransactionProver,
     ProvenTransaction,
     TransactionExecutorError,
+    TransactionId,
     TransactionProver,
     TransactionProverError,
     TransactionRequest,
     TransactionRequestBuilder,
     TransactionRequestError,
+    TransactionResult,
     TransactionScript,
     TransactionStatus,
     TransactionWitness,
@@ -52,7 +54,7 @@ use miden_protocol::account::{
 use miden_protocol::assembly::diagnostics::miette::GraphicalReportHandler;
 use miden_protocol::asset::{Asset, FungibleAsset, PartialVault};
 use miden_protocol::block::BlockNumber;
-use miden_protocol::note::{NoteRecipient, NoteStorage, NoteType};
+use miden_protocol::note::{NoteId, NoteRecipient, NoteStorage, NoteType};
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET,
     ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
@@ -1045,16 +1047,15 @@ async fn missing_selected_block_fetches_header_and_proof_together() {
 // INDETERMINATE SUBMISSIONS
 // ================================================================================================
 
-/// A submission whose outcome the node never confirmed hands back everything a retry needs, and
-/// that payload alone submits again: no execute, no prove, same transaction id.
-///
-/// This is the only test that drives the real `submit_proven_transaction` twice, which is what
-/// makes it worth its runtime. The classification itself is covered by the cheap unit tests in
-/// `rpc::errors`.
-#[tokio::test]
-async fn indeterminate_submission_is_retryable_with_the_attached_payload() {
+/// Creates a client that tracks a wallet, and returns them with the mock node.
+async fn client_with_wallet() -> (TestClient, MockRpcApi, Account) {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let account = add_wallet(&mut client).await;
+    (client, rpc_api, account)
+}
 
+/// Adds a wallet to the client and syncs the client.
+async fn add_wallet(client: &mut TestClient) -> Account {
     let secret_key = AuthSecretKey::new_falcon512_eidos();
     let account = AccountBuilder::new(Default::default())
         .with_component(BasicWallet)
@@ -1067,46 +1068,221 @@ async fn indeterminate_submission_is_retryable_with_the_attached_payload() {
     client.keystore().add_key(&secret_key, account.id()).await.unwrap();
     client.add_account(&account, false).await.unwrap();
     client.sync_state().await.unwrap();
+    account
+}
 
-    // A transaction that does nothing but advance the nonce, proven with a dummy proof: the
-    // submission path does not verify proofs, and a real one is the expensive part.
+/// Executes a transaction that only increments the nonce of the account, and proves it with a dummy
+/// proof. The submission path does not verify proofs.
+async fn execute_and_prove_dummy(
+    client: &mut TestClient,
+    account_id: AccountId,
+) -> (TransactionResult, ProvenTransaction) {
     let request = TransactionRequestBuilder::new().build().unwrap();
-    let tx_result = Box::pin(client.execute_transaction(account.id(), request)).await.unwrap();
+    let tx_result = Box::pin(client.execute_transaction(account_id, request)).await.unwrap();
     let proven = LocalTransactionProver::default()
         .prove_dummy(tx_result.executed_transaction().clone())
         .unwrap();
+    (tx_result, proven)
+}
+
+/// Sets up a private wallet with a committed private note, then executes a transaction that
+/// consumes the note and proves it with a dummy proof.
+async fn consume_note_setup()
+-> (TestClient, MockRpcApi, AccountId, NoteId, TransactionResult, ProvenTransaction) {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
+    let note = client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap().1;
+    rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+
+    let note_id = note.id();
+    let request = TransactionRequestBuilder::new().build_consume_notes(vec![note]).unwrap();
+    let tx_result = Box::pin(client.execute_transaction(wallet.id(), request)).await.unwrap();
+    let proven = LocalTransactionProver::default()
+        .prove_dummy(tx_result.executed_transaction().clone())
+        .unwrap();
+    (client, rpc_api, wallet.id(), note_id, tx_result, proven)
+}
+
+fn submission_error(error_kind: GrpcError) -> RpcError {
+    RpcError::RequestError {
+        endpoint: RpcEndpoint::SubmitProvenTx,
+        error_kind,
+        endpoint_error: None,
+        source: None,
+    }
+}
+
+fn unknown_outcome() -> RpcError {
+    submission_error(GrpcError::Unknown("transport error".into()))
+}
+
+/// Returns the status of a transaction that the client tracks.
+async fn status_of(client: &TestClient, tx_id: TransactionId) -> TransactionStatus {
+    client
+        .get_transactions(TransactionFilter::Ids(vec![tx_id]))
+        .await
+        .unwrap()
+        .pop()
+        .expect("the client must track the transaction")
+        .status
+}
+
+/// A submission whose outcome the node never confirmed leaves the transaction pending, because the
+/// client applies it before it sends it. The error hands back everything a retry needs. The retry
+/// only sends the transaction, and an apply after it does nothing.
+#[tokio::test]
+async fn indeterminate_submission_is_retryable_with_the_attached_payload() {
+    let (mut client, rpc_api, account) = client_with_wallet().await;
+    let (tx_result, proven) = execute_and_prove_dummy(&mut client, account.id()).await;
     let tx_id = proven.id();
 
-    // The connection breaks while the response is in flight, so the node may or may not have taken
-    // the transaction.
+    rpc_api.fail_next_call(RpcEndpoint::SubmitProvenTx, unknown_outcome());
+    let err = Box::pin(client.submit_proven_transaction(proven, &tx_result))
+        .await
+        .unwrap_err();
+    let ClientError::SubmissionOutcomeUnknown { transaction, transaction_result, .. } = err else {
+        panic!("expected SubmissionOutcomeUnknown, got: {err:?}");
+    };
+    assert_eq!(transaction.id(), tx_id, "the retry has to send the same transaction");
+    assert!(matches!(status_of(&client, tx_id).await, TransactionStatus::Pending));
+
+    let submission_height =
+        Box::pin(client.submit_proven_transaction(*transaction, &transaction_result))
+            .await
+            .expect("the attached payload must be enough to submit again");
+    Box::pin(client.apply_transaction(&transaction_result, submission_height))
+        .await
+        .expect("applying a tracked transaction must do nothing");
+    assert_eq!(client.get_transactions(TransactionFilter::All).await.unwrap().len(), 1);
+}
+
+/// A client that is behind the chain tip applies the transaction at the chain tip of the node. The
+/// next sync must not discard the transaction as stale, because the node can still include it.
+#[tokio::test]
+async fn indeterminate_submission_of_a_lagging_client_is_not_stale() {
+    let rpc_api = prebuilt_rpc_api().await;
+    let mut client = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api.clone()))
+            .await
+            .tx_discard_delta(Some(TX_DISCARD_DELTA))
+            .build()
+            .await
+            .unwrap(),
+    );
+    let account = add_wallet(&mut client).await;
+    let (tx_result, proven) = execute_and_prove_dummy(&mut client, account.id()).await;
+
+    // The chain moves past the discard delta while the client does not sync.
+    rpc_api.advance_blocks(TX_DISCARD_DELTA + 5);
+
+    rpc_api.fail_next_call(RpcEndpoint::SubmitProvenTx, unknown_outcome());
+    Box::pin(client.submit_proven_transaction(proven, &tx_result))
+        .await
+        .unwrap_err();
+
+    let pending = client.get_transactions(TransactionFilter::All).await.unwrap();
+    assert_eq!(pending[0].details.submission_height, rpc_api.get_chain_tip_block_num());
+
+    client.sync_state().await.unwrap();
+    let status = status_of(&client, tx_result.id()).await;
+    assert!(matches!(status, TransactionStatus::Pending), "got: {status:?}");
+}
+
+/// The node accepts a transaction, but its response is lost. The transaction is already pending,
+/// and a sync commits it once the node includes it, with no retry.
+#[tokio::test]
+async fn accepted_transaction_with_a_lost_response_is_committed() {
+    let (mut client, rpc_api, _, _, tx_result, proven) = consume_note_setup().await;
+
+    rpc_api.lose_next_submission_response(unknown_outcome());
+    let err = Box::pin(client.submit_proven_transaction(proven, &tx_result))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::SubmissionOutcomeUnknown { .. }), "got: {err:?}");
+    assert!(matches!(status_of(&client, tx_result.id()).await, TransactionStatus::Pending));
+
+    rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+    let status = status_of(&client, tx_result.id()).await;
+    assert!(matches!(status, TransactionStatus::Committed { .. }), "got: {status:?}");
+}
+
+/// A transaction that the node rejects is discarded. The account goes back to its state before the
+/// transaction, and the consumed note is available again.
+#[tokio::test]
+async fn rejected_submission_is_discarded_and_rolled_back() {
+    let (mut client, rpc_api, wallet_id, note_id, tx_result, proven) = consume_note_setup().await;
+    let initial_commitment =
+        client.account_reader(wallet_id).header().await.unwrap().0.to_commitment();
+
+    rpc_api
+        .fail_next_call(RpcEndpoint::SubmitProvenTx, submission_error(GrpcError::InvalidArgument));
+    let err = Box::pin(client.submit_proven_transaction(proven, &tx_result))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::RpcError(_)), "got: {err:?}");
+
+    let status = status_of(&client, tx_result.id()).await;
+    assert!(
+        matches!(status, TransactionStatus::Discarded(DiscardCause::Rejected)),
+        "got: {status:?}"
+    );
+    let commitment = client.account_reader(wallet_id).header().await.unwrap().0.to_commitment();
+    assert_eq!(commitment, initial_commitment, "the discard must roll the account back");
+
+    let note = client.get_input_note(note_id).await.unwrap().unwrap();
+    assert!(note.is_committed(), "the note must be released, got: {}", note.state());
+}
+
+/// A retry of a transaction that an earlier attempt left pending is only sent. If the node rejects
+/// the retry, the transaction stays pending, because the earlier attempt may have reached the node.
+#[tokio::test]
+async fn rejected_retry_keeps_the_transaction_pending() {
+    let (mut client, rpc_api, account) = client_with_wallet().await;
+    let (tx_result, proven) = execute_and_prove_dummy(&mut client, account.id()).await;
+
+    rpc_api.fail_next_call(RpcEndpoint::SubmitProvenTx, unknown_outcome());
+    Box::pin(client.submit_proven_transaction(proven.clone(), &tx_result))
+        .await
+        .unwrap_err();
+
+    rpc_api
+        .fail_next_call(RpcEndpoint::SubmitProvenTx, submission_error(GrpcError::InvalidArgument));
+    Box::pin(client.submit_proven_transaction(proven, &tx_result))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(status_of(&client, tx_result.id()).await, TransactionStatus::Pending));
+}
+
+/// If the client cannot get the chain tip, it does not apply or send the transaction.
+#[tokio::test]
+async fn submission_without_a_chain_tip_does_nothing() {
+    let (mut client, rpc_api, account) = client_with_wallet().await;
+    let (tx_result, proven) = execute_and_prove_dummy(&mut client, account.id()).await;
+
     rpc_api.fail_next_call(
-        RpcEndpoint::SubmitProvenTx,
+        RpcEndpoint::GetBlockHeaderByNumber,
         RpcError::RequestError {
-            endpoint: RpcEndpoint::SubmitProvenTx,
-            error_kind: GrpcError::Unknown("transport error".into()),
+            endpoint: RpcEndpoint::GetBlockHeaderByNumber,
+            error_kind: GrpcError::Unavailable,
             endpoint_error: None,
             source: None,
         },
     );
+    // A failure staged for the submission must stay unused, because the client does not send.
+    rpc_api.fail_next_call(RpcEndpoint::SubmitProvenTx, unknown_outcome());
+    Box::pin(client.submit_proven_transaction(proven.clone(), &tx_result))
+        .await
+        .unwrap_err();
+    assert!(client.get_transactions(TransactionFilter::All).await.unwrap().is_empty());
 
+    // The staged submission failure is still there, so the submission was not sent.
     let err = Box::pin(client.submit_proven_transaction(proven, &tx_result))
         .await
         .unwrap_err();
-    let ClientError::SubmissionOutcomeUnknown { transaction, transaction_inputs, .. } = err else {
-        panic!("expected SubmissionOutcomeUnknown, got: {err:?}");
-    };
-    assert_eq!(
-        transaction.id(),
-        tx_id,
-        "the retry has to send the same transaction, not a new one"
-    );
-
-    // Nothing was recorded, so the payload is all the caller has left to work with.
-    assert!(client.get_transactions(TransactionFilter::All).await.unwrap().is_empty());
-
-    Box::pin(client.submit_proven_transaction(*transaction, *transaction_inputs))
-        .await
-        .expect("the attached payload must be enough to submit again");
+    assert!(matches!(err, ClientError::SubmissionOutcomeUnknown { .. }), "got: {err:?}");
 }
 
 /// A note that a pending local transaction is already consuming is not a valid input for another

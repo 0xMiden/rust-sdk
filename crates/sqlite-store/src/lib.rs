@@ -264,6 +264,17 @@ impl Store for SqliteStore {
             .await
     }
 
+    async fn discard_transaction(
+        &self,
+        transaction: TransactionRecord,
+        released_notes: Vec<InputNoteRecord>,
+    ) -> Result<(), StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::discard_transaction(conn, &transaction, &released_notes)
+        })
+        .await
+    }
+
     async fn apply_transaction_batch(
         &self,
         batch_update: BatchStoreUpdate,

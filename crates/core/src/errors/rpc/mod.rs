@@ -76,34 +76,37 @@ impl RpcError {
     }
 
     /// Returns whether this is a submission that came back without a definite outcome, so the node
-    /// may or may not have accepted the transaction.
+    /// may or may not have accepted the transaction. Call it only on an error that a submission
+    /// returned.
     ///
     /// In practice a lost submission arrives as `Unavailable`, `Unknown` or `Cancelled`. The match
     /// lists the codes the node issues deliberately instead, so a code this client does not
-    /// recognize stays on the "may have landed" side.
+    /// recognize stays on the "may have landed" side. A response that the client cannot read is
+    /// also indeterminate, because the node answered and may have accepted the transaction.
     pub fn is_indeterminate_submission(&self) -> bool {
-        let Self::RequestError {
-            endpoint: RpcEndpoint::SubmitProvenTx | RpcEndpoint::SubmitProvenBatch,
-            error_kind,
-            ..
-        } = self
-        else {
-            return false;
-        };
-
-        !matches!(
-            error_kind,
-            // The node processed the request and rejected it
-            GrpcError::InvalidArgument
-                | GrpcError::FailedPrecondition
-                | GrpcError::NotFound
-                | GrpcError::AlreadyExists
-                | GrpcError::OutOfRange
-                | GrpcError::ResourceExhausted
-                | GrpcError::Unauthenticated
-                | GrpcError::PermissionDenied
-                | GrpcError::Unimplemented
-        )
+        match self {
+            Self::RequestError {
+                endpoint: RpcEndpoint::SubmitProvenTx | RpcEndpoint::SubmitProvenBatch,
+                error_kind,
+                ..
+            } => !matches!(
+                error_kind,
+                // The node processed the request and rejected it
+                GrpcError::InvalidArgument
+                    | GrpcError::FailedPrecondition
+                    | GrpcError::NotFound
+                    | GrpcError::AlreadyExists
+                    | GrpcError::OutOfRange
+                    | GrpcError::ResourceExhausted
+                    | GrpcError::Unauthenticated
+                    | GrpcError::PermissionDenied
+                    | GrpcError::Unimplemented
+            ),
+            Self::DeserializationError(_)
+            | Self::ExpectedDataMissing(_)
+            | Self::InvalidResponse(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -342,6 +345,19 @@ mod tests {
         };
 
         assert!(!err.is_indeterminate_submission());
+    }
+
+    /// A response that the client cannot read leaves the outcome unknown: the node answered, so it
+    /// may have accepted the transaction.
+    #[test]
+    fn unreadable_responses_are_indeterminate() {
+        for err in [
+            RpcError::DeserializationError("malformed".into()),
+            RpcError::ExpectedDataMissing("block_num".into()),
+            RpcError::InvalidResponse("unexpected".into()),
+        ] {
+            assert!(err.is_indeterminate_submission(), "{err}");
+        }
     }
 
     /// A connection that was never opened is not a submission failure: nothing was sent.

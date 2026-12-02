@@ -166,6 +166,7 @@ impl From<DiscardCause> for proto::DiscardCause {
             DiscardCause::DiscardedInitialState => Self::DiscardedInitialState,
             DiscardCause::Stale => Self::Stale,
             DiscardCause::Superseded => Self::Superseded,
+            DiscardCause::Rejected => Self::Rejected,
         }
     }
 }
@@ -182,6 +183,7 @@ impl TryFrom<proto::DiscardCause> for DiscardCause {
             proto::DiscardCause::DiscardedInitialState => Ok(Self::DiscardedInitialState),
             proto::DiscardCause::Stale => Ok(Self::Stale),
             proto::DiscardCause::Superseded => Ok(Self::Superseded),
+            proto::DiscardCause::Rejected => Ok(Self::Rejected),
             proto::DiscardCause::Unspecified => {
                 Err(ProtoDecodeError::InvalidValue("discard cause is unspecified".to_string()))
             },

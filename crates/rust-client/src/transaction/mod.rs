@@ -290,46 +290,12 @@ where
             .await?;
         }
 
-        let tx_result = self.execute_transaction(account_id, transaction_request).await?;
-        let tx_id = tx_result.executed_transaction().id();
+        let tx_result = Box::pin(self.execute_transaction(account_id, transaction_request)).await?;
+        let proven_transaction =
+            Box::pin(self.prove_transaction_with(&tx_result, tx_prover)).await?;
+        Box::pin(self.submit_proven_transaction(proven_transaction, &tx_result)).await?;
 
-        let proven_transaction = self.prove_transaction_with(&tx_result, tx_prover).await?;
-        let submission_height =
-            self.submit_proven_transaction(proven_transaction, &tx_result).await?;
-
-        // The transaction has been accepted by the node; the local store update is a separate step
-        // that can fail independently. On failure, return a distinct error carrying the pending
-        // update so the caller can decide how to recover (re-apply later via
-        // `apply_transaction_update`, persist for the next session, etc.).
-        //
-        // The update is boxed so it does not inflate the enclosing future across await points
-        // (triggers clippy::large_futures).
-        let tx_update =
-            Box::new(self.get_transaction_store_update(&tx_result, submission_height).await?);
-
-        if let Err(apply_err) = self.apply_transaction_update((*tx_update).clone()).await {
-            info!(
-                "apply_transaction_update failed for submitted tx {tx_id}; returning \
-                 ApplyTransactionAfterSubmitFailed with the pending update attached: {apply_err}"
-            );
-            return Err(ClientError::ApplyTransactionAfterSubmitFailed {
-                pending_update: tx_update,
-                source: Box::new(apply_err),
-            });
-        }
-
-        // Fire transaction observers (mirrors `apply_transaction`). Per-observer failures are
-        // logged and never propagate — they're feature-specific side-channels, not part of the
-        // submit contract.
-        for observer in &self.transaction_observers {
-            crate::errors::log_observer_failure(
-                observer.name(),
-                "TransactionObserver::apply",
-                observer.apply(&tx_result).await,
-            );
-        }
-
-        Ok(tx_id)
+        Ok(tx_result.id())
     }
 
     /// Creates and executes a transaction specified by the request against the specified account,
@@ -665,19 +631,35 @@ where
         Ok(proven_transaction)
     }
 
-    /// Submits a previously proven transaction to the RPC endpoint and returns the node’s chain tip
-    /// upon mempool admission.
+    /// Submits a proven transaction to the node and returns the node's chain tip upon mempool
+    /// admission.
+    ///
+    /// Before it sends the transaction, the client applies it as pending, at the chain tip of the
+    /// node. Thus the client keeps the data of the transaction if the node accepts it but the
+    /// client does not get the response, or if the client stops during the submission. A sync then
+    /// commits the transaction, or discards it and rolls the account back. If the node rejects the
+    /// transaction, the client discards it immediately.
+    ///
+    /// The caller does not have to call [`Self::apply_transaction`] after the submission. A call
+    /// does nothing.
+    ///
+    /// If the client already tracks the transaction as pending or committed, for example on a retry
+    /// after an unknown outcome, the client only sends it. A rejection of such a retry does not
+    /// discard the transaction, because the node also rejects a transaction that it accepted from
+    /// an earlier attempt.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::SubmissionOutcomeUnknown`] when the submission came back without a
-    /// definite answer. It carries the proven transaction and the inputs it was submitted with, so
-    /// a retry does not have to execute or prove again. Every other failure is a rejection the node
-    /// issued deliberately.
+    /// - Returns [`ClientError::SubmissionOutcomeUnknown`] if the outcome is unknown. The
+    ///   transaction stays pending. The error carries the proven transaction and the execution
+    ///   result, so a retry does not have to execute or prove again.
+    /// - Returns the submission error if the node rejects the transaction.
+    /// - Returns an error if the client cannot get the chain tip or cannot apply the transaction.
+    ///   The client does not send the transaction in this case.
     pub async fn submit_proven_transaction(
         &mut self,
         proven_transaction: ProvenTransaction,
-        transaction_inputs: impl Into<TransactionInputs>,
+        tx_result: &TransactionResult,
     ) -> Result<BlockNumber, ClientError> {
         // A transaction that creates an account is gated by the network allowlist.
         let account_id = proven_transaction.account_id();
@@ -685,30 +667,98 @@ where
             ensure_account_allowed(account_id, self.is_account_allowed(account_id).await)?;
         }
 
-        info!("Submitting transaction to the network...");
         let tx_id = proven_transaction.id();
         let key = self.transaction_encryption_key().await?;
 
-        // Both are kept so an indeterminate outcome can hand back everything a retry needs. The
-        // inputs cannot be recovered from the proven transaction, which only commits to them, and
-        // sealing draws fresh randomness so every attempt has to seal again.
-        let transaction_inputs = transaction_inputs.into();
-
+        // Sealing draws fresh randomness, so every attempt has to seal again.
+        let transaction_inputs: TransactionInputs = tx_result.into();
         let sealed_inputs =
             seal_transaction_inputs(&mut self.rng, &key, tx_id, &transaction_inputs)?;
 
+        let applied_now = if self.is_transaction_tracked(tx_id).await? {
+            false
+        } else {
+            let chain_tip = self.chain_tip().await?;
+            // The update is boxed. A large value held across await points makes the future too
+            // large for clippy::large_futures.
+            let tx_update =
+                Box::new(Box::pin(self.get_transaction_store_update(tx_result, chain_tip)).await?);
+            Box::pin(self.store_transaction_update(*tx_update)).await?;
+            true
+        };
+
+        info!("Submitting transaction to the network...");
         let result =
             self.rpc_api.submit_proven_transaction(&proven_transaction, sealed_inputs).await;
         if let Err(err) = &result {
             self.forget_stale_transaction_encryption_key(err).await;
         }
+        let result = result.map_err(|err| {
+            promote_indeterminate_submission(err, proven_transaction, tx_result.clone())
+        });
 
-        let block_num = result.map_err(|err| {
-            promote_indeterminate_submission(err, proven_transaction, transaction_inputs)
-        })?;
+        if applied_now {
+            match &result {
+                // The submission error is the error that the caller needs. A transaction that stays
+                // pending is discarded by a later sync.
+                Err(err) if !matches!(err, ClientError::SubmissionOutcomeUnknown { .. }) => {
+                    if let Err(discard_err) = self.discard_rejected_transaction(tx_id).await {
+                        tracing::warn!(
+                            "failed to discard rejected transaction {tx_id}: {discard_err}"
+                        );
+                    }
+                },
+                Ok(_) | Err(_) => self.notify_transaction_observers(tx_result).await,
+            }
+        }
+
+        let block_num = result?;
         info!("Transaction submitted.");
-
         Ok(block_num)
+    }
+
+    /// Discards a pending transaction that the node rejected, and rolls the account back.
+    async fn discard_rejected_transaction(&self, tx_id: TransactionId) -> Result<(), ClientError> {
+        let Some(mut record) =
+            self.store.get_transactions(TransactionFilter::Ids(vec![tx_id])).await?.pop()
+        else {
+            return Ok(());
+        };
+        if !record.discard_transaction(DiscardCause::Rejected) {
+            return Ok(());
+        }
+
+        let mut released_notes = Vec::new();
+        for mut note in self.store.get_input_notes(NoteFilter::Processing).await? {
+            if note.transaction_discarded(tx_id)? {
+                released_notes.push(note);
+            }
+        }
+
+        self.store.discard_transaction(record, released_notes).await?;
+        info!("Discarded rejected transaction {tx_id}.");
+        Ok(())
+    }
+
+    /// Returns the chain tip of the node.
+    ///
+    /// The client uses the chain tip as the submission height of a transaction that it applies
+    /// before the submission. The node accepts the transaction at or after this block, so the
+    /// stale-transaction rule does not discard the transaction too early.
+    async fn chain_tip(&self) -> Result<BlockNumber, ClientError> {
+        let (header, _) = self.rpc_api.get_block_header_by_number(None, false).await?;
+        Ok(header.block_num())
+    }
+
+    /// Returns whether the store holds the transaction as pending or committed.
+    ///
+    /// A discarded transaction does not count. The client can submit and apply a transaction with
+    /// the same ID again, for example when it consumes the same notes from the same account state.
+    async fn is_transaction_tracked(&self, tx_id: TransactionId) -> Result<bool, ClientError> {
+        let records = self.store.get_transactions(TransactionFilter::Ids(vec![tx_id])).await?;
+        Ok(records
+            .iter()
+            .any(|record| !matches!(record.status, TransactionStatus::Discarded(_))))
     }
 
     /// Returns the validator set's transaction encryption key, fetching and verifying it on first
@@ -820,40 +870,53 @@ where
 
     /// Persists the effects of a submitted transaction into the local store, updating account data,
     /// note metadata, and future note tracking.
+    ///
+    /// If the client already tracks the transaction as pending or committed, this method does
+    /// nothing. [`Self::submit_proven_transaction`] applies the transaction itself, so a call after
+    /// it does nothing.
     pub async fn apply_transaction(
         &self,
         tx_result: &TransactionResult,
         submission_height: BlockNumber,
     ) -> Result<(), ClientError> {
-        let tx_update = self.get_transaction_store_update(tx_result, submission_height).await?;
-
-        self.apply_transaction_update(tx_update).await?;
-
-        // Fire transaction observers. Per-observer failures are logged.
-        for observer in &self.transaction_observers {
-            if let Err(err) = observer.apply(tx_result).await {
-                tracing::warn!(
-                    observer = observer.name(),
-                    error = ?err,
-                    "TransactionObserver::apply failed; continuing with remaining observers",
-                );
-            }
+        if self.is_transaction_tracked(tx_result.id()).await? {
+            info!("Transaction {} is already applied.", tx_result.id());
+            return Ok(());
         }
+
+        let tx_update = self.get_transaction_store_update(tx_result, submission_height).await?;
+        self.store_transaction_update(tx_update).await?;
+        self.notify_transaction_observers(tx_result).await;
 
         Ok(())
     }
 
+    /// Persists a transaction store update into the local store.
+    ///
+    /// If the client already tracks the transaction as pending or committed, this method does
+    /// nothing.
     pub async fn apply_transaction_update(
         &self,
         tx_update: TransactionStoreUpdate,
     ) -> Result<(), ClientError> {
-        // The transaction was proven and submitted to the node, so its note details and account
-        // update can be persisted.
+        let tx_id = tx_update.executed_transaction().id();
+        if self.is_transaction_tracked(tx_id).await? {
+            info!("Transaction {tx_id} is already applied.");
+            return Ok(());
+        }
+
+        self.store_transaction_update(tx_update).await
+    }
+
+    /// Persists a transaction store update into the local store. The caller checks that the client
+    /// does not track the transaction yet.
+    async fn store_transaction_update(
+        &self,
+        tx_update: TransactionStoreUpdate,
+    ) -> Result<(), ClientError> {
         info!("Applying transaction to the local store...");
 
-        let executed_transaction = tx_update.executed_transaction();
-        let account_id = executed_transaction.account_id();
-
+        let account_id = tx_update.executed_transaction().account_id();
         if self.account_reader(account_id).status().await?.is_locked() {
             return Err(ClientError::AccountLocked(account_id));
         }
@@ -861,6 +924,20 @@ where
         self.store.apply_transaction(tx_update).await?;
         info!("Transaction stored.");
         Ok(())
+    }
+
+    /// Notifies the transaction observers of an applied transaction.
+    ///
+    /// The client logs the failure of an observer and continues with the other observers. Observers
+    /// are side channels of features, so their failures do not fail the apply.
+    async fn notify_transaction_observers(&self, tx_result: &TransactionResult) {
+        for observer in &self.transaction_observers {
+            crate::errors::log_observer_failure(
+                observer.name(),
+                "TransactionObserver::apply",
+                observer.apply(tx_result).await,
+            );
+        }
     }
 
     /// Executes the provided transaction script against the specified account, and returns the
@@ -1069,8 +1146,7 @@ where
 
         let tx_result = self.execute_transaction(account_id, registration_request).await?;
         let proven = self.prove_transaction_with(&tx_result, tx_prover).await?;
-        let submission_height = self.submit_proven_transaction(proven, &tx_result).await?;
-        self.apply_transaction(&tx_result, submission_height).await?;
+        Box::pin(self.submit_proven_transaction(proven, &tx_result)).await?;
 
         Ok(())
     }
@@ -1796,11 +1872,11 @@ pub(crate) async fn fetch_public_account_inputs(
 }
 
 /// Promotes a submission failure whose outcome is unknown, attaching everything a retry needs. Any
-/// other failure is a rejection the node issued deliberately and passes through unchanged.
+/// other failure passes through unchanged.
 fn promote_indeterminate_submission(
     err: RpcError,
     transaction: ProvenTransaction,
-    transaction_inputs: TransactionInputs,
+    transaction_result: TransactionResult,
 ) -> ClientError {
     if !err.is_indeterminate_submission() {
         return ClientError::RpcError(err);
@@ -1808,7 +1884,7 @@ fn promote_indeterminate_submission(
 
     ClientError::SubmissionOutcomeUnknown {
         transaction: Box::new(transaction),
-        transaction_inputs: Box::new(transaction_inputs),
+        transaction_result: Box::new(transaction_result),
         source: err,
     }
 }

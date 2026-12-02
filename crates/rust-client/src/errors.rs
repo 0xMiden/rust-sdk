@@ -21,7 +21,7 @@ use miden_protocol::errors::{
     ProvenBatchError,
 };
 use miden_protocol::note::NoteId;
-use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
+use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 // RE-EXPORTS
 // ================================================================================================
 pub use miden_standards::errors::CodeBuilderError;
@@ -218,17 +218,16 @@ pub enum ClientError {
     },
     #[error(
         "submission of transaction {} came back without a definite outcome, so the node may or \
-         may not have accepted it; nothing was recorded locally",
+         may not have accepted it; the transaction stays pending locally",
         transaction.id()
     )]
     SubmissionOutcomeUnknown {
         /// The transaction as submitted. Pass it back to
-        /// [`Client::submit_proven_transaction`](crate::Client::submit_proven_transaction)
-        /// alongside `transaction_inputs` to retry, or track `transaction.id()` instead.
+        /// [`Client::submit_proven_transaction`](crate::Client::submit_proven_transaction) with
+        /// `transaction_result` to retry, or track `transaction.id()` instead.
         transaction: Box<ProvenTransaction>,
-        /// The inputs the submission sealed. Required to retry: they cannot be recovered from the
-        /// proven transaction, which only commits to them.
-        transaction_inputs: Box<TransactionInputs>,
+        /// The execution result of the transaction. Required to retry.
+        transaction_result: Box<crate::transaction::TransactionResult>,
         #[source]
         source: RpcError,
     },
@@ -375,10 +374,11 @@ impl From<&ClientError> for Option<ErrorHint> {
                     message: format!(
                         "Do not build and submit a replacement for {tx_id}: that would be a \
                          different transaction, and it would be rejected as a conflict if the \
-                         original landed. Either retry with the `transaction` and \
-                         `transaction_inputs` attached to this error, whose id is fixed so it \
-                         cannot double spend, or keep syncing and check `get_transactions` for \
-                         {tx_id} until it commits or expires."
+                         original landed. The client keeps {tx_id} as a pending transaction, so a \
+                         sync commits it once it is included, or discards it and rolls the account \
+                         back if it is not. You can also retry with the `transaction` and \
+                         `transaction_result` attached to this error, whose id is fixed so it \
+                         cannot double spend."
                     ),
                     docs_url: Some(TROUBLESHOOTING_DOC),
                 })

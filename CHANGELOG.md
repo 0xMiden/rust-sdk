@@ -123,6 +123,7 @@
 * [BREAKING][param][rust] `Client::set_setting` takes the value as `Vec<u8>` and `Client::get_setting` returns `Option<Vec<u8>>`, so the caller encodes the value ([#2749](https://github.com/0xMiden/rust-sdk/pull/2749)).
 * [BREAKING][removal][rust] Removed `ClientError::DataDeserializationError`. The client no longer decodes setting values, so nothing produced it ([#2749](https://github.com/0xMiden/rust-sdk/pull/2749)).
 * [BREAKING][arch][rust] Moved the `NoteTransportClient` trait, `NoteTransportPage`, `NoteInfo`, `TransportNote` and `NoteTransportError` to `miden-client-core`. `miden_client::note_transport` re-exports them, so their paths keep working. Removed the `miden_client::note_transport::errors` module ([#2749](https://github.com/0xMiden/rust-sdk/pull/2749)).
+* [BREAKING][param][rust] `StateSync::sync_state` and `StateSync::fetch_state` take the header of the block that the sync starts from, and `StateSync::new` no longer takes a `ValidatorConfig`. The sync verifies the chain tip block header with the validator configuration of that header. If the node reports no new blocks, the sync does not check the block signatures. It fails if the node returns a different header for that block.
 
 ### Features
 

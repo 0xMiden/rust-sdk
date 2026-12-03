@@ -364,13 +364,14 @@ CREATE UNIQUE INDEX idx_pswap_lineages_active_tip ON pswap_lineages(current_tip_
 -- ── Code registry ────────────────────────────────────────────────────────
 
 -- The MAST forests of the code registry. Each forest is stored once, also when it has many
--- procedures.
+-- procedures. The table has a rowid because key lookups in a WITHOUT ROWID table are slow when the
+-- rows hold large blobs.
 CREATE TABLE code_mast_forests (
     commitment BLOB NOT NULL,  -- MastForest::commitment()
     mast       BLOB NOT NULL,  -- serialized MastForest
 
     PRIMARY KEY (commitment)
-) WITHOUT ROWID, STRICT;
+) STRICT;
 
 -- The procedures of the code registry and the forest that holds each one.
 CREATE TABLE code_procedures (

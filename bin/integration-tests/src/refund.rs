@@ -106,8 +106,8 @@ impl Refunds {
             return;
         }
 
-        let target = match self.target().await {
-            Ok(target) => target,
+        let funding_service_account_id = match self.funding_service_account_id().await {
+            Ok(account_id) => account_id,
             Err(err) => {
                 warn!(error = %format!("{err:#}"), "Cannot refund the test accounts");
                 return;
@@ -115,7 +115,9 @@ impl Refunds {
         };
 
         for (files, account_ids) in funded {
-            if let Err(err) = refund_client(config, &files, target, &account_ids).await {
+            if let Err(err) =
+                refund_client(config, &files, funding_service_account_id, &account_ids).await
+            {
                 warn!(
                     store = %files.store_path.display(),
                     error = %format!("{err:#}"),
@@ -126,7 +128,7 @@ impl Refunds {
     }
 
     /// Returns the account of the funding service, which receives the refunds.
-    async fn target(&self) -> Result<AccountId> {
+    async fn funding_service_account_id(&self) -> Result<AccountId> {
         #[derive(Deserialize)]
         struct Status {
             account_id: String,
@@ -146,11 +148,12 @@ impl Refunds {
     }
 }
 
-/// Opens the client in `files` and refunds each account in `account_ids` to `target`.
+/// Opens the client in `files` and refunds each account in `account_ids` to
+/// `funding_service_account_id`.
 async fn refund_client(
     config: &ClientConfig,
     files: &ClientFiles,
-    target: AccountId,
+    funding_service_account_id: AccountId,
     account_ids: &BTreeSet<AccountId>,
 ) -> Result<()> {
     let mut client = config.open_client(files).await?;
@@ -164,8 +167,14 @@ async fn refund_client(
 
     // A failure for one account does not stop the refund of the other accounts.
     for &account_id in account_ids {
-        if let Err(err) =
-            refund_account(&mut client, account_id, target, fee_faucet_id, max_fee).await
+        if let Err(err) = refund_account(
+            &mut client,
+            account_id,
+            funding_service_account_id,
+            fee_faucet_id,
+            max_fee,
+        )
+        .await
         {
             warn!(
                 %account_id,
@@ -178,7 +187,8 @@ async fn refund_client(
     Ok(())
 }
 
-/// Sends the native asset balance of `account_id` to `target` in a public pay-to-ID note.
+/// Sends the native asset balance of `account_id` to `funding_service_account_id` in a public
+/// pay-to-ID note.
 ///
 /// The account keeps `max_fee` to pay for the refund transaction. It sends nothing when its balance
 /// does not exceed `max_fee`. It does not wait for the transaction to commit, because nothing after
@@ -186,7 +196,7 @@ async fn refund_client(
 async fn refund_account(
     client: &mut TestClient,
     account_id: AccountId,
-    target: AccountId,
+    funding_service_account_id: AccountId,
     fee_faucet_id: AccountId,
     max_fee: u64,
 ) -> Result<()> {
@@ -203,7 +213,7 @@ async fn refund_account(
 
     let note: Note = P2idNote::builder()
         .sender(account_id)
-        .target(target)
+        .target(funding_service_account_id)
         .asset(FungibleAsset::new(fee_faucet_id, amount)?)
         .note_type(NoteType::Public)
         .serial_number(client.rng().random())

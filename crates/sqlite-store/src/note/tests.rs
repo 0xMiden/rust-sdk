@@ -34,12 +34,18 @@ use miden_client_core::sync::{
     AccountUpdates,
     PartialBlockchainUpdates,
     StateSyncUpdate,
-    TransactionUpdateTracker,
+    TransactionUpdates,
 };
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::note::{NoteAttachment, NoteAttachmentScheme, NoteDetails, NoteScript};
+use miden_protocol::note::{
+    NoteAttachment,
+    NoteAttachmentScheme,
+    NoteDetails,
+    NoteDetailsCommitment,
+    NoteScript,
+};
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
     ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
@@ -492,7 +498,7 @@ async fn input_note_reader_separates_notes_consumed_by_the_same_transaction() {
     }
 
     let mut expected: Vec<_> = notes.iter().map(InputNoteRecord::details_commitment).collect();
-    expected.sort_by_key(Serializable::to_bytes);
+    expected.sort_by_key(NoteDetailsCommitment::as_bytes);
 
     assert_eq!(collected, expected);
 }
@@ -781,9 +787,10 @@ async fn output_notes_filtered_by_script_root() {
 
     let state_sync_update = StateSyncUpdate::from_parts(
         BlockNumber::from(0u32),
+        BlockNumber::from(0u32),
         PartialBlockchainUpdates::default(),
         NoteUpdates::from_records([], [], [swap_note.clone(), partial_note.clone()]),
-        TransactionUpdateTracker::default(),
+        TransactionUpdates::default(),
         AccountUpdates::default(),
         None,
     );
@@ -835,9 +842,10 @@ async fn output_note_state_blob_does_not_embed_script() {
     let note = create_expected_output_note_with_script(0, StandardNote::SWAP.script());
     let state_sync_update = StateSyncUpdate::from_parts(
         BlockNumber::from(0u32),
+        BlockNumber::from(0u32),
         PartialBlockchainUpdates::default(),
         NoteUpdates::from_records([], [], [note.clone()]),
-        TransactionUpdateTracker::default(),
+        TransactionUpdates::default(),
         AccountUpdates::default(),
         None,
     );
@@ -870,9 +878,10 @@ async fn consumed_output_note_round_trips() {
     let note = create_consumed_output_note_with_script(0, StandardNote::P2ID.script());
     let state_sync_update = StateSyncUpdate::from_parts(
         BlockNumber::from(0u32),
+        BlockNumber::from(0u32),
         PartialBlockchainUpdates::default(),
         NoteUpdates::from_records([], [], [note.clone()]),
-        TransactionUpdateTracker::default(),
+        TransactionUpdates::default(),
         AccountUpdates::default(),
         None,
     );
@@ -902,9 +911,10 @@ async fn state_sync_stores_scripts_of_new_input_notes() {
     for _ in 0..2 {
         let state_sync_update = StateSyncUpdate::from_parts(
             BlockNumber::from(0u32),
+            BlockNumber::from(0u32),
             PartialBlockchainUpdates::default(),
             NoteUpdates::from_records(notes.clone(), [], []),
-            TransactionUpdateTracker::default(),
+            TransactionUpdates::default(),
             AccountUpdates::default(),
             None,
         );
@@ -1028,9 +1038,10 @@ async fn input_note_state_update_persists_attachments() {
 
     let state_sync_update = StateSyncUpdate::from_parts(
         BlockNumber::from(0u32),
+        BlockNumber::from(0u32),
         PartialBlockchainUpdates::default(),
         NoteUpdates::from_records([], [updated], []),
-        TransactionUpdateTracker::default(),
+        TransactionUpdates::default(),
         AccountUpdates::default(),
         None,
     );

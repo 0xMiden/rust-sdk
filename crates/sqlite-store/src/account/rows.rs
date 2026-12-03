@@ -20,8 +20,7 @@ use miden_protocol::address::Address;
 use miden_protocol::asset::{Asset, AssetId};
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use miden_protocol::{Felt, Word};
-use rusqlite::types::{ToSqlOutput, Value};
-use rusqlite::{Connection, OptionalExtension, Params, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Params, ToSql, params, params_from_iter};
 
 use crate::sql_error::SqlResultExt;
 use crate::{column_value_as_u64, proto, text_array, word_from_blob};
@@ -316,24 +315,22 @@ fn query_filtered_storage_values(
     const BASE_QUERY: &str =
         "SELECT slot_name, slot_value, slot_type FROM latest_account_storage WHERE account_id = ?1";
 
-    let mut values_params: Vec<ToSqlOutput<'static>> =
-        vec![ToSqlOutput::Owned(Value::Blob(account_id.to_bytes()))];
+    let mut values_params: Vec<Box<dyn ToSql>> = vec![Box::new(account_id.to_bytes())];
     let query = match filter {
         AccountStorageFilter::All => BASE_QUERY.to_string(),
         AccountStorageFilter::SlotName(name) => {
-            values_params.push(ToSqlOutput::Owned(Value::Text(name.to_string())));
+            values_params.push(Box::new(name.to_string()));
             format!("{BASE_QUERY} AND slot_name = ?2")
         },
         AccountStorageFilter::SlotNames(names) => {
             if names.is_empty() {
                 return Ok(BTreeMap::new());
             }
-            values_params
-                .push(ToSqlOutput::Array(text_array(names.iter().map(StorageSlotName::to_string))));
+            values_params.push(Box::new(text_array(names.iter().map(StorageSlotName::to_string))));
             format!("{BASE_QUERY} AND slot_name IN rarray(?2)")
         },
         AccountStorageFilter::Root(root) => {
-            values_params.push(ToSqlOutput::Owned(Value::Blob(root.as_bytes().to_vec())));
+            values_params.push(Box::new(root.as_bytes().to_vec()));
             format!("{BASE_QUERY} AND slot_value = ?2")
         },
     };

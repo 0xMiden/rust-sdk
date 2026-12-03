@@ -553,8 +553,8 @@ where
             self.note_transport_api = Some(Arc::new(transport) as Arc<dyn NoteTransportClient>);
         }
 
-        // Built-in transaction observers fired by `apply_transaction`. Additional observers can be
-        // attached via `Client::with_transaction_observer`.
+        // Built-in transaction observers. They run when the client stores a transaction. Additional
+        // observers can be attached via `Client::with_transaction_observer`.
         let transaction_observers: Vec<Arc<dyn TransactionObserver>> =
             vec![Arc::new(PswapTransactionObserver::new(store.clone()))];
 

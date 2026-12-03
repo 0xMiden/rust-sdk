@@ -558,10 +558,9 @@ async fn standard_fpi(
     let tx_request = client2.fund_request(native_account.id(), tx_request);
     let tx_result = (*client2).execute_transaction(native_account.id(), tx_request).await?;
     let proven_transaction = client2.prove_transaction(&tx_result).await?;
-    let submission_height = client2
+    client2
         .submit_proven_transaction_retrying(proven_transaction, &tx_result)
         .await?;
-    client2.apply_transaction(&tx_result, submission_height).await?;
 
     // After the transaction the foreign account should be cached (for public accounts only)
     if account_type == AccountType::Public {

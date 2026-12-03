@@ -424,8 +424,7 @@ async fn an_existing_account_is_not_checked() {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
 
     let account = client.insert_wallet(AccountType::Private).await.unwrap();
-    let (tx_result, submission_height) = submit_deploy(&mut client, account.id()).await.unwrap();
-    client.apply_transaction(&tx_result, submission_height).await.unwrap();
+    submit_deploy(&mut client, account.id()).await.unwrap();
     rpc_api.prove_block();
     client.sync_state().await.unwrap();
 

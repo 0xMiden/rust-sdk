@@ -659,28 +659,17 @@ where
     /// Submits a proven transaction to the node and returns the node's chain tip upon mempool
     /// admission.
     ///
-    /// Before it sends the transaction, the client applies it as pending, at the chain tip of the
-    /// node. Thus the client keeps the data of the transaction if the node accepts it but the
-    /// client does not get the response, or if the client stops during the submission. A sync then
-    /// commits the transaction, or discards it and rolls the account back. If the node rejects the
-    /// transaction, the client discards it immediately.
+    /// The client applies the transaction as pending before it sends it, so it keeps the
+    /// transaction data if the outcome is unknown or the client stops.
     ///
-    /// The caller does not have to call [`Self::apply_transaction`] after the submission. A call
-    /// does nothing.
-    ///
-    /// If the client already tracks the transaction as pending or committed, for example on a retry
-    /// after an unknown outcome, the client only sends it. A rejection of such a retry does not
-    /// discard the transaction, because the node also rejects a transaction that it accepted from
-    /// an earlier attempt.
+    /// If the client already tracks the transaction, for example on a retry, it only sends it.
     ///
     /// # Errors
     ///
     /// - Returns [`ClientError::SubmissionOutcomeUnknown`] if the outcome is unknown. The
-    ///   transaction stays pending. The error carries the proven transaction and the execution
-    ///   result, so a retry does not have to execute or prove again.
+    ///   transaction stays pending, and the error carries what a retry needs.
     /// - Returns the submission error if the node rejects the transaction.
-    /// - Returns an error if the client cannot get the chain tip or cannot apply the transaction.
-    ///   The client does not send the transaction in this case.
+    /// - Returns an error if the client cannot apply the transaction. The client does not send it.
     pub async fn submit_proven_transaction(
         &mut self,
         proven_transaction: ProvenTransaction,

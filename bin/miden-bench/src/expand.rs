@@ -85,8 +85,7 @@ async fn submit_expansion_batches(
         let tx_result = client.execute_transaction(account_id, tx_request).await?;
         let proven_tx = client.prove_transaction(&tx_result).await?;
         let tx_size = proven_transaction_size(&proven_tx);
-        let submission_height = client.submit_proven_transaction(proven_tx, &tx_result).await?;
-        client.apply_transaction(&tx_result, submission_height).await?;
+        client.submit_proven_transaction(proven_tx, &tx_result).await?;
 
         println!(
             "  Batch {}/{total_batches}: entries [{batch_offset}..{batch_end}] in {:.2?} (tx size: {})",

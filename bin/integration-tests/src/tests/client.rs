@@ -699,11 +699,10 @@ pub async fn test_multiple_transactions_can_be_committed_in_different_blocks_wit
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let proven_transaction = client.prove_transaction(&transaction_result).await.unwrap();
-        let submission_height = client
+        client
             .submit_proven_transaction(proven_transaction, &transaction_result)
             .await
             .unwrap();
-        client.apply_transaction(&transaction_result, submission_height).await.unwrap();
 
         (note_id, transaction_id)
     };
@@ -739,11 +738,10 @@ pub async fn test_multiple_transactions_can_be_committed_in_different_blocks_wit
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let proven_transaction = client.prove_transaction(&transaction_result).await.unwrap();
-        let submission_height = client
+        client
             .submit_proven_transaction(proven_transaction, &transaction_result)
             .await
             .unwrap();
-        client.apply_transaction(&transaction_result, submission_height).await.unwrap();
 
         (note_id, transaction_id)
     };

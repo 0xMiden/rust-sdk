@@ -2474,7 +2474,7 @@ mod tests {
         let tx_a_b6_2 = make_tx(account_a, 4, 5, 6, 3);
         let tx_b_b6 = make_tx(account_b, 10, 20, 6, 2);
 
-        // Insert transactions not ordered by commit order.
+        // Insert transactions ordered by commit order.
         let mut records = [tx_a_b6_1, tx_b_b6, tx_a_b5_2, tx_a_b6_2, tx_a_b5_1];
         super::sort_in_commit_order(&mut records);
         let result = super::derive_account_commitments(&records);

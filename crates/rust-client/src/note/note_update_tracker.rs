@@ -197,8 +197,8 @@ impl NoteUpdateTracker {
         self.output_notes_by_nullifier.get(&nullifier).copied()
     }
 
-    /// Returns the position of the transaction that consumed the given nullifier in its block, or
-    /// `None` if the nullifier is not present.
+    /// Returns the position of the transaction that consumed the note with the given nullifier in
+    /// its block, or `None` if the nullifier is not present.
     fn get_nullifier_position(&self, nullifier: Nullifier) -> Option<u32> {
         self.nullifier_positions.get(&nullifier).copied()
     }
@@ -234,7 +234,8 @@ impl NoteUpdateTracker {
         }
     }
 
-    /// Records the position in the block of the transaction that consumed each nullifier.
+    /// Records the position in the block of the transaction that consumed the note of each
+    /// nullifier.
     ///
     /// The first position recorded for a nullifier is kept.
     pub(crate) fn record_nullifier_positions(

@@ -19,13 +19,13 @@ Applications that use the client should depend on `miden-client`, which re-expor
 Add to `Cargo.toml`:
 
 ```toml
-miden-client-core = { version = "0.18" }
+miden-client-core = { version = "0.19" }
 ```
 
 To use it in a `no_std` environment, turn off the default features:
 
 ```toml
-miden-client-core = { version = "0.18", default-features = false }
+miden-client-core = { version = "0.19", default-features = false }
 ```
 
 ## Features

@@ -16,7 +16,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use miden_processor::LoadedMastForest;
 use miden_protocol::account::{
     Account,
     AccountCode,
@@ -684,12 +683,12 @@ pub trait Store: Send + Sync {
     /// with.
     async fn insert_procedures(&self, procedures: Vec<Arc<MastForest>>) -> Result<(), StoreError>;
 
-    /// Returns the MAST forest that holds the procedure, with the debug info of the forest if the
-    /// code registry has it, or `None` if the procedure is not registered.
+    /// Returns the MAST forest that holds the procedure, or `None` if the procedure is not
+    /// registered.
     async fn get_procedure(
         &self,
         procedure_root: ProcedureRoot,
-    ) -> Result<Option<LoadedMastForest>, StoreError>;
+    ) -> Result<Option<Arc<MastForest>>, StoreError>;
 
     /// Returns a witness that proves the presence or absence of the procedure in the code tree.
     async fn get_procedure_witness(

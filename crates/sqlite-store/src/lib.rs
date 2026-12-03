@@ -39,7 +39,6 @@ use miden_client_core::store::{
 use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
 use miden_client_core::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
 use miden_client_proto as proto;
-use miden_processor::LoadedMastForest;
 use miden_protocol::account::{
     Account,
     AccountCode,
@@ -667,7 +666,7 @@ impl Store for SqliteStore {
     async fn get_procedure(
         &self,
         procedure_root: ProcedureRoot,
-    ) -> Result<Option<LoadedMastForest>, StoreError> {
+    ) -> Result<Option<Arc<MastForest>>, StoreError> {
         self.interact_with_connection(move |conn| {
             SqliteStore::query_procedure(conn, procedure_root)
         })

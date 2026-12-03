@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_processor::LoadedMastForest;
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
@@ -172,31 +171,26 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Returns the MAST forest that holds the procedure, with the debug info of the forest if the
-    /// registry has it.
+    /// Returns the MAST forest that holds the procedure.
     pub(crate) fn query_procedure(
         conn: &Connection,
         procedure_root: ProcedureRoot,
-    ) -> Result<Option<LoadedMastForest>, StoreError> {
-        const QUERY: &str = "SELECT f.mast, d.debug_info FROM code_procedures p \
+    ) -> Result<Option<Arc<MastForest>>, StoreError> {
+        const QUERY: &str = "SELECT f.mast FROM code_procedures p \
              JOIN code_mast_forests f ON f.commitment = p.commitment \
-             LEFT JOIN code_debug_info d ON d.commitment = p.commitment \
              WHERE p.procedure_root = ?1";
 
-        let row: Option<(Vec<u8>, Option<Vec<u8>>)> = conn
+        let mast: Option<Vec<u8>> = conn
             .prepare_cached(QUERY)
             .into_store_error()?
-            .query_row([procedure_root.as_word().as_bytes()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row([procedure_root.as_word().as_bytes()], |row| row.get(0))
             .optional()
             .into_store_error()?;
-        let Some((mast, debug_info)) = row else {
+        let Some(mast) = mast else {
             return Ok(None);
         };
 
-        let mast = Arc::new(MastForest::read_from_bytes(&mast)?);
-        let debug_info =
-            debug_info.map(|bytes| PackageDebugInfo::read_from_bytes(&bytes)).transpose()?;
-        Ok(Some(LoadedMastForest::with_package_debug_info(mast, Ok(debug_info))))
+        Ok(Some(Arc::new(MastForest::read_from_bytes(&mast)?)))
     }
 }
 
@@ -241,6 +235,20 @@ mod tests {
             .unwrap()
     }
 
+    async fn has_debug_info(store: &SqliteStore, mast_forest_commitment: Word) -> bool {
+        store
+            .interact_with_connection(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM code_debug_info WHERE commitment = ?1)",
+                    [mast_forest_commitment.as_bytes()],
+                    |row| row.get(0),
+                )
+                .into_store_error()
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn added_procedures_can_be_read_back() {
         let store = create_test_store().await;
@@ -250,7 +258,7 @@ mod tests {
 
         for procedure_root in procedure_roots_of(&protocol) {
             let stored = store.get_procedure(procedure_root).await.unwrap().unwrap();
-            assert_eq!(stored.mast_forest().commitment(), protocol.commitment());
+            assert_eq!(stored.commitment(), protocol.commitment());
         }
         assert!(store.get_procedure(absent_procedure_root()).await.unwrap().is_none());
     }
@@ -298,7 +306,7 @@ mod tests {
 
             for procedure_root in &shared_roots {
                 let stored = store.get_procedure(*procedure_root).await.unwrap().unwrap();
-                assert_eq!(stored.mast_forest().commitment(), first.commitment());
+                assert_eq!(stored.commitment(), first.commitment());
             }
         }
     }
@@ -342,29 +350,23 @@ mod tests {
         assert_eq!(store.get_code_tree_root().await.unwrap(), empty_root);
     }
 
-    /// Debug info is served with its forest, and stays when the same forest is added again.
+    /// Debug info stays when the same forest is added again.
     #[tokio::test]
-    async fn get_procedure_serves_debug_info() {
+    async fn debug_info_stays_when_the_forest_is_added_again() {
         let store = create_test_store().await;
         let package = protocol_package();
         let mast = package.mast_forest().clone();
-        let procedure_root =
-            ProcedureRoot::from_raw(mast.local_procedure_digests().next().unwrap());
 
         store.insert_procedures(vec![mast.clone()]).await.unwrap();
         store
             .upsert_debug_info(mast.commitment(), package.debug_info().unwrap().unwrap())
             .await
             .unwrap();
+        assert!(has_debug_info(&store, mast.commitment()).await);
 
-        let loaded = store.get_procedure(procedure_root).await.unwrap().unwrap();
-        assert_eq!(loaded.mast_forest().commitment(), mast.commitment());
-        assert!(loaded.package_debug_info().unwrap().is_some());
+        store.insert_procedures(vec![mast.clone()]).await.unwrap();
 
-        store.insert_procedures(vec![mast]).await.unwrap();
-
-        let loaded = store.get_procedure(procedure_root).await.unwrap().unwrap();
-        assert!(loaded.package_debug_info().unwrap().is_some());
+        assert!(has_debug_info(&store, mast.commitment()).await);
     }
 
     /// A forest is added with its debug info, and its procedure roots are added to the code tree.
@@ -379,8 +381,8 @@ mod tests {
 
         store.insert_procedures_with_debug_info(vec![package.clone()]).await.unwrap();
 
-        let loaded = store.get_procedure(procedure_root).await.unwrap().unwrap();
-        assert!(loaded.package_debug_info().unwrap().is_some());
+        assert!(store.get_procedure(procedure_root).await.unwrap().is_some());
+        assert!(has_debug_info(&store, package.mast_forest().commitment()).await);
         let code_tree = CodeTree::with_entries(procedure_roots_of(package.mast_forest())).unwrap();
         assert_eq!(store.get_code_tree_root().await.unwrap(), code_tree.root());
 
@@ -402,8 +404,8 @@ mod tests {
 
         store.insert_procedures_with_debug_info(vec![package.clone()]).await.unwrap();
 
-        let loaded = store.get_procedure(procedure_root).await.unwrap().unwrap();
-        assert!(loaded.package_debug_info().unwrap().is_none());
+        assert!(store.get_procedure(procedure_root).await.unwrap().is_some());
+        assert!(!has_debug_info(&store, package.mast_forest().commitment()).await);
         let code_tree = CodeTree::with_entries(procedure_roots_of(package.mast_forest())).unwrap();
         assert_eq!(store.get_code_tree_root().await.unwrap(), code_tree.root());
     }

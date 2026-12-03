@@ -64,6 +64,29 @@ jobs:
       - name: Check workspace inheritance
         run: cargo workspace-inheritance-check --promotion-threshold 2 --promotion-failure
 
+  audit:
+    name: Dependency audit
+    # A new advisory fails this job, so it runs only for main.
+    if: ${{ github.base_ref == 'main' || github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - *update-ca-certificates
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # Keep this on a released install-action commit with an explicit tool; shortcut tags can
+      # trip zizmor's impostor-commit audit when they are later retagged.
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@055f5df8c3f65ea01cd41e9dc855becd88953486 # v2.75.18
+        with:
+          tool: cargo-binstall
+      - name: Install cargo-audit
+        run: cargo binstall --no-confirm cargo-audit@0.22.2
+      # The audit fails on a RustSec vulnerability advisory, a yanked crate, or an advisory for
+      # unsound code in Cargo.lock. It reports an unmaintained crate as a warning.
+      - name: Audit dependencies
+        run: cargo audit --deny yanked --deny unsound
+
   typos:
     name: Spellcheck
     runs-on: ubuntu-slim

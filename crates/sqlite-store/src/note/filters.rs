@@ -7,11 +7,15 @@ use miden_client::account::AccountId;
 use miden_client::note::{BlockNumber, NoteId};
 use miden_client::store::{InputNoteCursor, InputNoteState, NoteFilter, OutputNoteState};
 use miden_client::utils::Serializable;
-use rusqlite::types::{ToSqlOutput, Value};
+use rusqlite::ToSql;
+use rusqlite::types::Value;
 
 use crate::blob_array;
 
-type NoteQueryParams = Vec<ToSqlOutput<'static>>;
+/// The values that a note query binds. Each value is converted when the statement binds it. A
+/// `rarray` value list must not be converted earlier, because the conversion gives SQLite the
+/// ownership of a pointer.
+type NoteQueryParams = Vec<Box<dyn ToSql>>;
 
 /// Builds a `column IN rarray(?)` condition, pushing the bound value list onto `params`.
 ///
@@ -22,7 +26,7 @@ fn in_rarray_condition(
     values: Rc<Vec<Value>>,
     params: &mut NoteQueryParams,
 ) -> String {
-    params.push(ToSqlOutput::Array(values));
+    params.push(Box::new(values));
     format!("({column} IN rarray(?))")
 }
 
@@ -143,7 +147,7 @@ pub(super) fn note_filter_to_query_input_note_after(
 
     // `consumer_account_id` is the first column of `idx_input_notes_consumption`. The equality
     // avoids a full sort for the ORDER BY.
-    params.push(ToSqlOutput::from(consumer.to_bytes()));
+    params.push(Box::new(consumer.to_bytes()));
     condition.push_str(" AND note.consumer_account_id = ?");
     condition.push_str(" AND note.consumed_tx_order IS NOT NULL");
 
@@ -159,21 +163,21 @@ pub(super) fn note_filter_to_query_input_note_after(
                 " AND (note.consumed_block_height, note.consumed_tx_order, \
                  note.details_commitment) > (?, ?, ?)",
             );
-            params.push(ToSqlOutput::from(cursor.consumed_block_height().as_u32()));
-            params.push(ToSqlOutput::from(cursor.consumed_tx_order()));
-            params.push(ToSqlOutput::from(cursor.details_commitment().to_bytes()));
+            params.push(Box::new(cursor.consumed_block_height().as_u32()));
+            params.push(Box::new(cursor.consumed_tx_order()));
+            params.push(Box::new(cursor.details_commitment().to_bytes()));
         },
         None => {
             if let Some(start) = block_start {
                 condition.push_str(" AND note.consumed_block_height >= ?");
-                params.push(ToSqlOutput::from(start.as_u32()));
+                params.push(Box::new(start.as_u32()));
             }
         },
     }
 
     if let Some(end) = block_end {
         condition.push_str(" AND note.consumed_block_height <= ?");
-        params.push(ToSqlOutput::from(end.as_u32()));
+        params.push(Box::new(end.as_u32()));
     }
 
     // `details_commitment` is the primary key of the `WITHOUT ROWID` table, so it trails every

@@ -109,6 +109,9 @@ pub struct MockRpcApi {
     /// [`MockRpcApi::fail_next_call`]. An entry is removed when served, so the call after it
     /// answers normally and a test can exercise a retry.
     next_call_failures: Arc<RwLock<BTreeMap<&'static str, RpcError>>>,
+    /// Error that the next `submit_proven_transaction` returns after it accepts the transaction,
+    /// modelling a node that accepts a transaction whose response is lost.
+    next_submission_lost_response: Arc<RwLock<Option<RpcError>>>,
     /// Invitation code each account was registered with, recorded by `register_account`.
     registered_accounts: Arc<RwLock<BTreeMap<AccountId, String>>>,
     /// Invitation codes that tests have made available for registration.
@@ -150,6 +153,7 @@ impl MockRpcApi {
             get_account_calls: Arc::new(AtomicUsize::new(0)),
             sync_account_vault_calls: Arc::new(AtomicUsize::new(0)),
             next_call_failures: Arc::new(RwLock::new(BTreeMap::new())),
+            next_submission_lost_response: Arc::new(RwLock::new(None)),
             registered_accounts: Arc::new(RwLock::new(BTreeMap::new())),
             invitation_codes: Arc::new(RwLock::new(BTreeSet::new())),
             allowlist_enforced: Arc::new(AtomicBool::new(false)),
@@ -198,6 +202,12 @@ impl MockRpcApi {
     /// silent no-op.
     pub fn fail_next_call(&self, endpoint: RpcEndpoint, error: RpcError) {
         self.next_call_failures.write().insert(endpoint.proto_name(), error);
+    }
+
+    /// Makes the next `submit_proven_transaction` accept the transaction and then return `error`,
+    /// as if the response of the node was lost.
+    pub fn lose_next_submission_response(&self, error: RpcError) {
+        *self.next_submission_lost_response.write() = Some(error);
     }
 
     /// Returns the failure staged for `endpoint`, removing it so it is served once.
@@ -661,6 +671,10 @@ impl NodeRpcClient for MockRpcApi {
         block_num: Option<BlockNumber>,
         include_mmr_proof: bool,
     ) -> Result<(BlockHeader, Option<MmrProof>), RpcError> {
+        if let Some(error) = self.take_failure(RpcEndpoint::GetBlockHeaderByNumber) {
+            return Err(error);
+        }
+
         self.block_header_requests
             .write()
             .push(BlockHeaderRequest { block_num, include_mmr_proof });
@@ -758,6 +772,10 @@ impl NodeRpcClient for MockRpcApi {
             let mut mock_chain = self.mock_chain.write();
             mock_chain.add_pending_proven_transaction(proven_transaction.clone());
         };
+
+        if let Some(error) = self.next_submission_lost_response.write().take() {
+            return Err(error);
+        }
 
         let block_num = self.get_chain_tip_block_num();
 

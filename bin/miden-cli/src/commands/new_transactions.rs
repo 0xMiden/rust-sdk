@@ -826,11 +826,7 @@ pub(crate) async fn execute_transaction<AUTH: Keystore + Sync + 'static>(
 
     println!("Submitting transaction to node...");
 
-    let submission_height = client
-        .submit_proven_transaction(proven_transaction, &transaction_result)
-        .await?;
-    println!("Applying transaction to store...");
-    Box::pin(client.apply_transaction(&transaction_result, submission_height)).await?;
+    Box::pin(client.submit_proven_transaction(proven_transaction, &transaction_result)).await?;
 
     println!("Successfully created transaction.");
     println!("Transaction ID: {transaction_id}");

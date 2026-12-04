@@ -554,9 +554,7 @@ pub async fn test_recall_note_before_ntx_consumes_it(client_config: ClientConfig
     let _bump_submission_height =
         client.submit_proven_transaction_retrying(bump_proven, &bump_result).await?;
 
-    let consume_submission_height =
-        client.submit_proven_transaction(consume_proven, &consume_result).await?;
-    client.apply_transaction(&consume_result, consume_submission_height).await?;
+    client.submit_proven_transaction(consume_proven, &consume_result).await?;
 
     client.wait_for_blocks(2).await?;
 

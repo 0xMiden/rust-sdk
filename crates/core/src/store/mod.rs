@@ -146,6 +146,17 @@ pub trait Store: Send + Sync {
     /// part of the update.
     async fn apply_transaction(&self, tx_update: TransactionStoreUpdate) -> Result<(), StoreError>;
 
+    /// Discards a pending transaction that the node rejected, atomically.
+    ///
+    /// The store writes `transaction` with its discarded status, rolls the account back to the
+    /// state before the transaction, and writes `released_notes`, the input notes that the
+    /// transaction no longer consumes.
+    async fn discard_transaction(
+        &self,
+        transaction: TransactionRecord,
+        released_notes: Vec<InputNoteRecord>,
+    ) -> Result<(), StoreError>;
+
     /// Applies a [`BatchStoreUpdate`] atomically. On any error no part of the update is visible.
     ///
     /// The store inserts each transaction and applies its account patch in batch order, then

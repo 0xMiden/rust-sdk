@@ -128,9 +128,7 @@ impl TestClient {
         let tx_result =
             Box::pin(self.client.execute_transaction(account_id, transaction_request)).await?;
         let proven_transaction = self.client.prove_transaction(&tx_result).await?;
-        let submission_height =
-            self.submit_proven_transaction_retrying(proven_transaction, &tx_result).await?;
-        self.client.apply_transaction(&tx_result, submission_height).await?;
+        self.submit_proven_transaction_retrying(proven_transaction, &tx_result).await?;
         info!(
             tx_id = %tx_result.id(),
             %account_id,

@@ -149,7 +149,7 @@ where
     /// of the transaction. Its commitment is the ID of the proposal.
     ///
     /// Guardian executes the proposal again from `request`, so the request must be reproducible
-    /// (see [`TransactionRequest::check_reproducible`]) and must declare the block that the summary
+    /// (see [`TransactionRequest::is_reproducible`]) and must declare the block that the summary
     /// binds. The client sends `request` without changes.
     ///
     /// # Errors
@@ -170,7 +170,7 @@ where
         &self,
         request: TransactionRequest,
     ) -> Result<TransactionSummary, GuardedClientError> {
-        request.check_reproducible().map_err(ClientError::from)?;
+        request.is_reproducible().map_err(ClientError::from)?;
         let summary = self.client.execute_for_summary(self.account_id, request.clone()).await?;
         check_approval_expiration(&summary)?;
         check_max_fee(&request)?;

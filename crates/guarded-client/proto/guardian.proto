@@ -53,6 +53,8 @@ message ConfigureRequest {
 message ConfigureResponse {
   bool success = 1;
   string message = 2;
+  string ack_pubkey = 3;
+  string ack_commitment = 4;
   string error_code = 5;
 }
 
@@ -91,6 +93,9 @@ message AccountState {
 message DeltaObject {
   // JSON string.
   string delta_payload = 4;
+  string ack_sig = 6;
+  optional string ack_pubkey = 11;
+  optional string ack_scheme = 12;
 }
 
 message GetDeltaSinceRequest {

@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountHeader, AccountId, StorageSlotType};
 use miden_protocol::block::account_tree::{AccountIdKey, AccountWitness};
-use miden_protocol::block::{BlockHeader, BlockNumber, ValidatorConfig};
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrDelta, PartialMmr};
 use miden_protocol::note::{NoteId, NoteTag, Nullifier};
@@ -202,9 +202,6 @@ pub struct StateSync {
     /// If true, queries the node for consumption of tracked unspent-note nullifiers each sync and
     /// discards local transactions whose inputs were nullified.
     sync_nullifiers: bool,
-    /// The validator set and quorum that the chain tip block header must be signed by. A sync
-    /// validates every `sync_chain_mmr` response against it.
-    validator_config: ValidatorConfig,
 }
 
 impl StateSync {
@@ -218,12 +215,10 @@ impl StateSync {
     /// * `rpc_api` - The RPC client used to communicate with the node.
     /// * `note_screener` - The note screener used to check the relevance of notes.
     /// * `tx_discard_delta` - Number of blocks after which pending transactions are discarded.
-    /// * `validator_config` - The validator set and quorum the chain tip header must be signed by.
     pub fn new(
         rpc_api: Arc<dyn NodeRpcClient>,
         note_screener: Arc<dyn OnNoteReceived>,
         tx_discard_delta: Option<u32>,
-        validator_config: ValidatorConfig,
     ) -> Self {
         Self {
             rpc_api,
@@ -231,7 +226,6 @@ impl StateSync {
             note_observers: Vec::new(),
             tx_discard_delta,
             sync_nullifiers: true,
-            validator_config,
         }
     }
 
@@ -283,6 +277,9 @@ impl StateSync {
     /// mutable reference so callers can keep it in memory across syncs; it is only modified once
     /// every check has passed.
     ///
+    /// `current_block_header` is the header of the block that `current_partial_mmr` is at. The
+    /// caller must trust this header, see [`Self::fetch_state`].
+    ///
     /// During the sync process, the following steps are performed:
     /// 1. Fetch sync data from the node (MMR delta, note inclusions, transactions).
     /// 2. Update account states (fetch updated public accounts, flag mismatched private ones).
@@ -299,12 +296,11 @@ impl StateSync {
     /// [`Self::fetch_nullifiers`] and 7 [`Self::build_update`]; each can be driven separately.
     pub async fn sync_state(
         &self,
+        current_block_header: &BlockHeader,
         current_partial_mmr: &mut PartialMmr,
         input: StateSyncInput,
     ) -> Result<StateSyncUpdate, ClientError> {
-        let block_num = block_num_from_forest(current_partial_mmr)?;
-
-        let mut chain_sync_data = self.fetch_state(block_num, input).await?;
+        let mut chain_sync_data = self.fetch_state(current_block_header, input).await?;
         self.derive_state_updates(&mut chain_sync_data).await?;
         self.fetch_nullifiers(&mut chain_sync_data).await?;
 
@@ -316,8 +312,13 @@ impl StateSync {
         Ok(update)
     }
 
-    /// Fetches the node's view of everything that changed since `block_from`: the MMR delta, the
-    /// note inclusions, the transactions, and the account states.
+    /// Fetches the node's view of everything that changed since the block of
+    /// `current_block_header`: the MMR delta, the note inclusions, the transactions, and the
+    /// account states.
+    ///
+    /// The caller must trust `current_block_header`. Its validator configuration must sign the
+    /// chain tip block header. If the node reports no new blocks, the header that the node returns
+    /// must be `current_block_header`.
     ///
     /// Every node call that does not depend on note screening happens here, so a caller can run
     /// this concurrently with another sync's fetch. Interpreting the response is
@@ -326,9 +327,10 @@ impl StateSync {
     /// and check nullifiers once across all of them.
     pub async fn fetch_state(
         &self,
-        block_from: BlockNumber,
+        current_block_header: &BlockHeader,
         input: StateSyncInput,
     ) -> Result<ChainSyncData, ClientError> {
+        let block_from = current_block_header.block_num();
         let StateSyncInput {
             accounts,
             note_tags,
@@ -344,7 +346,8 @@ impl StateSync {
         let transaction_updates = TransactionUpdateTracker::new(uncommitted_transactions);
         let mut account_updates = AccountUpdateTracker::default();
 
-        let Some(sync_data) = self.fetch_sync_data(block_from, &account_ids, &note_tags).await?
+        let Some(sync_data) =
+            self.fetch_sync_data(current_block_header, &account_ids, &note_tags).await?
         else {
             // No progress — already at the tip.
             return Ok(ChainSyncData {
@@ -628,10 +631,12 @@ impl StateSync {
     /// Returns `None` when the client is already at the chain tip (no progress).
     async fn fetch_sync_data(
         &self,
-        current_block_num: BlockNumber,
+        current_block_header: &BlockHeader,
         account_ids: &[AccountId],
         note_tags: &Arc<BTreeSet<NoteTag>>,
     ) -> Result<Option<FetchedSyncData>, ClientError> {
+        let current_block_num = current_block_header.block_num();
+
         // Step 1: Fetch the MMR delta and chain tip header.
         let chain_mmr_info = self
             .rpc_api
@@ -639,12 +644,8 @@ impl StateSync {
             .await?;
         let chain_tip = chain_mmr_info.block_to;
 
-        // Validate the response covers the range we requested and is signed by the validator set.
-        Self::validate_chain_mmr_response(
-            &chain_mmr_info,
-            current_block_num,
-            &self.validator_config,
-        )?;
+        // Validate that the response covers the requested range and that its header is authentic.
+        Self::validate_chain_mmr_response(&chain_mmr_info, current_block_header)?;
 
         // No progress — already at the tip.
         if chain_tip == current_block_num {
@@ -735,13 +736,18 @@ impl StateSync {
             .map_err(ClientError::RpcError)
     }
 
-    /// Validates that a `sync_chain_mmr` response covers the requested range and that the chain tip
-    /// block header carries the signatures of `validator_config`.
+    /// Validates that a `sync_chain_mmr` response covers the requested range and that its block
+    /// header is authentic.
+    ///
+    /// The header of a response with new blocks must carry the signatures of the validator
+    /// configuration of `current_block_header`. The header of a response without new blocks must be
+    /// `current_block_header`.
     fn validate_chain_mmr_response(
         chain_mmr_info: &ChainMmrInfo,
-        current_block_num: BlockNumber,
-        validator_config: &ValidatorConfig,
+        current_block_header: &BlockHeader,
     ) -> Result<(), ClientError> {
+        let current_block_num = current_block_header.block_num();
+
         if chain_mmr_info.block_header.block_num() != chain_mmr_info.block_to {
             return Err(ClientError::ChainValidationError(format!(
                 "sync_chain_mmr block_header.block_num ({}) does not match block_to ({})",
@@ -762,10 +768,25 @@ impl StateSync {
             )));
         }
 
+        // The validator configuration of the parent block signs a block. The client does not always
+        // hold that configuration for its current block, so it does not check the signatures of a
+        // response without new blocks.
+        if chain_mmr_info.block_to == current_block_num {
+            if chain_mmr_info.block_header.commitment() != current_block_header.commitment() {
+                return Err(ClientError::ChainValidationError(format!(
+                    "sync_chain_mmr returned a header of block {current_block_num} that is not the header that the client holds for that block"
+                )));
+            }
+            return Ok(());
+        }
+
         // Check that the validator set signed the chain tip block header.
         chain_mmr_info
             .block_signatures
-            .verify_against(chain_mmr_info.block_header.commitment(), validator_config)
+            .verify_against(
+                chain_mmr_info.block_header.commitment(),
+                current_block_header.validator_config(),
+            )
             .map_err(|err| {
                 ClientError::ChainValidationError(format!(
                     "chain tip block header {} does not carry valid validator signatures: {err}",
@@ -1734,9 +1755,10 @@ mod tests {
         }
     }
 
-    /// The validator configuration committed by the mock chain's genesis block header.
-    fn genesis_validator_config(mock_rpc: &MockRpcApi) -> ValidatorConfig {
-        mock_rpc.mock_chain.read().block_header(0).validator_config().clone()
+    /// The header of the mock chain block that `partial_mmr` is at.
+    fn current_header(mock_rpc: &MockRpcApi, partial_mmr: &PartialMmr) -> BlockHeader {
+        let block_num = block_num_from_forest(partial_mmr).unwrap();
+        mock_rpc.mock_chain.read().block_header(block_num.as_usize())
     }
 
     /// The signatures the mock chain produced for `block_num`.
@@ -1796,9 +1818,7 @@ mod tests {
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         // Local state is at a higher nonce than the node's snapshot (our own tx isn't committed
         // there yet), so the node snapshot must be ignored.
@@ -1835,9 +1855,7 @@ mod tests {
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         // Local state is at the same nonce as the node's but with a different commitment: a fork
         // where the local transaction lost the race and must be discarded.
@@ -1990,9 +2008,7 @@ mod tests {
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
         let on_chain_commitment = account.to_commitment();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         let result = state_sync
             .verify_private_account_mismatch(account.id(), on_chain_commitment, &chain_tip_header)
@@ -2014,9 +2030,7 @@ mod tests {
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
         let on_chain_commitment = account.to_commitment();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
         let stale_local_commitment = word(0xdead_beef);
 
         let result = state_sync
@@ -2043,9 +2057,7 @@ mod tests {
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let real_header = rpc_api.mock_chain.read().latest_block_header();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         // Same block number so the request resolves, but a tampered account root the witness cannot
         // verify against.
@@ -2110,9 +2122,7 @@ mod tests {
                 .to_commitment(),
             local_header.to_commitment()
         );
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         let current_public_accounts = vec![&local_header];
         let commitment_updates = vec![(account.id(), account.to_commitment())];
@@ -2564,12 +2574,8 @@ mod tests {
         let (chain, account, [note1, note2, note3]) = build_chain_with_chained_consume_txs().await;
 
         let mock_rpc = MockRpcApi::new(chain);
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(CommitAllScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync =
+            StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(CommitAllScreener), None);
 
         let genesis_peaks =
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
@@ -2592,7 +2598,8 @@ mod tests {
             uncommitted_transactions: vec![],
         };
 
-        let update = state_sync.sync_state(&mut partial_mmr, sync_input).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, sync_input).await.unwrap();
 
         let updated_notes = update.note_updates().input_notes();
 
@@ -2627,12 +2634,7 @@ mod tests {
         mock_rpc.advance_blocks(3);
         let chain_tip_1 = mock_rpc.get_chain_tip_block_num();
 
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync = StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(MockScreener), None);
 
         // Build the initial PartialMmr from genesis (only 1 leaf).
         let genesis_peaks =
@@ -2641,7 +2643,8 @@ mod tests {
         assert_eq!(partial_mmr.forest().num_leaves(), 1);
 
         // First sync
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, empty()).await.unwrap();
 
         assert_eq!(update.block_num(), chain_tip_1);
         let forest_1 = partial_mmr.forest();
@@ -2652,7 +2655,8 @@ mod tests {
         mock_rpc.advance_blocks(2);
         let chain_tip_2 = mock_rpc.get_chain_tip_block_num();
 
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, empty()).await.unwrap();
 
         assert_eq!(update.block_num(), chain_tip_2);
         let forest_2 = partial_mmr.forest();
@@ -2660,7 +2664,8 @@ mod tests {
         assert_eq!(forest_2.num_leaves(), chain_tip_2.as_u32() as usize + 1);
 
         // Third sync (no new blocks)
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, empty()).await.unwrap();
 
         assert_eq!(update.block_num(), chain_tip_2);
         assert_eq!(partial_mmr.forest(), forest_2);
@@ -2785,14 +2790,13 @@ mod tests {
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
         let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
 
-        let validator_config = genesis_validator_config(&mock_rpc);
+        let genesis_header = mock_rpc.mock_chain.read().block_header(0);
         let mut input = empty();
-        let state_sync =
-            StateSync::new(Arc::new(mock_rpc), Arc::new(MockScreener), None, validator_config)
-                .with_note_observer(Arc::new(AlwaysRelevantObserver));
+        let state_sync = StateSync::new(Arc::new(mock_rpc), Arc::new(MockScreener), None)
+            .with_note_observer(Arc::new(AlwaysRelevantObserver));
         input.note_tags = note_tags;
 
-        let update = state_sync.sync_state(&mut partial_mmr, input).await.unwrap();
+        let update = state_sync.sync_state(&genesis_header, &mut partial_mmr, input).await.unwrap();
         let observed_non_tip_block = BlockNumber::from(1u32);
 
         assert!(
@@ -2841,19 +2845,18 @@ mod tests {
 
         // Test that fetch_sync_data returns note blocks with valid MMR paths that can be used to
         // track blocks in the partial MMR.
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync = StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(MockScreener), None);
 
         let genesis_peaks =
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
         let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
 
         let sync_data = state_sync
-            .fetch_sync_data(BlockNumber::GENESIS, &[], &Arc::new(note_tags.clone()))
+            .fetch_sync_data(
+                &current_header(&mock_rpc, &partial_mmr),
+                &[],
+                &Arc::new(note_tags.clone()),
+            )
             .await
             .unwrap()
             .expect("should have progressed past genesis");
@@ -3060,12 +3063,7 @@ mod tests {
         let network_header =
             AccountHeader::new(network_account_id, ZERO, EMPTY_WORD, EMPTY_WORD, EMPTY_WORD);
 
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync = StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(MockScreener), None);
 
         let genesis_peaks =
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
@@ -3079,7 +3077,8 @@ mod tests {
             uncommitted_transactions: vec![],
         };
 
-        let update = state_sync.sync_state(&mut partial_mmr, sync_input).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, sync_input).await.unwrap();
 
         // The output note record should transition to consumed.
         let updated_output = update
@@ -3123,28 +3122,29 @@ mod tests {
         mock_rpc.advance_blocks(3);
         let chain_tip = mock_rpc.get_chain_tip_block_num();
         let current = BlockNumber::GENESIS;
-        let validator_config = genesis_validator_config(&mock_rpc);
 
         let header_of =
             |block_num: u32| mock_rpc.mock_chain.read().block_header(block_num as usize);
+        let genesis_header = header_of(0);
+        let tip_header = header_of(chain_tip.as_u32());
         let chain_mmr_response = || async {
             mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap()
         };
 
         // Sanity check: the untampered response passes validation.
         let response = chain_mmr_response().await;
-        StateSync::validate_chain_mmr_response(&response, current, &validator_config).unwrap();
+        StateSync::validate_chain_mmr_response(&response, &genesis_header).unwrap();
 
         // The returned block header doesn't correspond to `block_to`.
         let mut response = chain_mmr_response().await;
         response.block_header = header_of(chain_tip.as_u32() - 1);
-        let result = StateSync::validate_chain_mmr_response(&response, current, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&response, &genesis_header);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
 
         // `block_from` doesn't match the block the sync was requested from.
         let mut response = chain_mmr_response().await;
         response.block_from = current + 1;
-        let result = StateSync::validate_chain_mmr_response(&response, current, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&response, &genesis_header);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
 
         // `block_to` (and its header) regress behind the client's current block.
@@ -3152,8 +3152,19 @@ mod tests {
         response.block_from = chain_tip;
         response.block_to = BlockNumber::GENESIS;
         response.block_header = header_of(0);
-        let result =
-            StateSync::validate_chain_mmr_response(&response, chain_tip, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&response, &tip_header);
+        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
+
+        // A response without new blocks passes validation if its header is the header of the
+        // client. The validation does not check the signatures of this response.
+        let mut response =
+            mock_rpc.sync_chain_mmr(chain_tip, SyncTarget::CommittedChainTip).await.unwrap();
+        response.block_signatures = BlockSignatures::new(Vec::new()).unwrap();
+        StateSync::validate_chain_mmr_response(&response, &tip_header).unwrap();
+
+        // A response without new blocks returns another header for the block of the client.
+        response.block_header = header_with_account_root(&tip_header, word(1));
+        let result = StateSync::validate_chain_mmr_response(&response, &tip_header);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
     }
 
@@ -3189,21 +3200,22 @@ mod tests {
         let chain_tip = mock_rpc.get_chain_tip_block_num();
         let current = BlockNumber::GENESIS;
 
-        let validator_config = genesis_validator_config(&mock_rpc);
-        assert!(!validator_config.is_empty(), "the mock chain must commit a validator set");
+        let genesis_header = mock_rpc.mock_chain.read().block_header(0);
+        assert!(
+            !genesis_header.validator_config().is_empty(),
+            "the mock chain must commit a validator set"
+        );
 
         // The signatures the validator set produced for the chain tip are accepted.
         let mut chain_mmr_info =
             mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap();
-        StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config)
-            .unwrap();
+        StateSync::validate_chain_mmr_response(&chain_mmr_info, &genesis_header).unwrap();
 
         let parent = BlockNumber::from(chain_tip.as_u32() - 1);
         // Override the chain_mmr_info with the signatures of a different block
         chain_mmr_info.block_signatures = block_signatures(&mock_rpc, parent);
         // `validate_chain_mmr_response` returns an error when the signature verification fails
-        let result =
-            StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&chain_mmr_info, &genesis_header);
         assert!(
             matches!(result, Err(ClientError::ChainValidationError(_))),
             "signatures of another block must be rejected, got {result:?}"

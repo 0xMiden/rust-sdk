@@ -440,7 +440,6 @@ where
         account_id: AccountId,
         transaction_request: TransactionRequest,
     ) -> Result<TransactionResult, ClientError> {
-        self.load_known_procedures_into_cache();
         self.execute_transaction_with_mode(
             account_id,
             transaction_request,
@@ -927,7 +926,6 @@ where
         advice_inputs: AdviceInputs,
         foreign_accounts: BTreeMap<AccountId, ForeignAccount>,
     ) -> Result<[Felt; MIN_STACK_DEPTH], ClientError> {
-        self.load_known_procedures_into_cache();
         let (data_store, block_ref) =
             self.prepare_program_execution(account_id, foreign_accounts).await?;
 
@@ -1315,18 +1313,6 @@ where
             return Err(ClientError::AccountIsWatched(account_id));
         }
         Ok(account_record)
-    }
-
-    /// Adds the transaction kernel and the libraries to the client's MAST forest cache.
-    ///
-    /// The debug adapter polls each request to the host once and fails if the answer is not ready,
-    /// so the code that a debug execution needs must be in memory before it starts.
-    #[cfg(feature = "dap")]
-    fn load_known_procedures_into_cache(&self) {
-        for package in crate::builder::known_packages() {
-            let forest = miden_protocol::package::loaded_mast_forest_from_package(&package);
-            self.mast_forest_cache.insert(&forest);
-        }
     }
 
     /// Creates a transaction executor configured for DAP (Debug Adapter Protocol) debugging.

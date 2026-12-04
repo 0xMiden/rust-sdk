@@ -30,8 +30,8 @@ struct Inner {
 }
 
 impl MastForestCache {
-    /// The number of forests that the cache keeps by default: the known packages, the account code
-    /// and the code of the registry that recent transactions used.
+    /// The number of forests that the cache keeps by default: the code of the registry that recent
+    /// transactions used.
     pub const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
     /// Creates an empty cache that keeps at most `capacity` forests.

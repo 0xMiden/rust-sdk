@@ -25,7 +25,13 @@ use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
 use miden_protocol::{MastForest, Word, ZERO};
-use miden_tx::{DataStore, DataStoreError, LoadedMastForest};
+use miden_tx::{
+    DataStore,
+    DataStoreError,
+    LoadedMastForest,
+    MastForestStore,
+    TransactionMastStore,
+};
 
 use super::Store;
 use crate::rpc::domain::account::{
@@ -39,6 +45,7 @@ use crate::rpc::domain::account::{
 use crate::rpc::{AccountStateAt, NodeRpcClient};
 use crate::store::StoreError;
 use crate::transaction::fetch_public_account_inputs;
+use crate::utils::LazyLock;
 
 mod account_code_store;
 mod cache;
@@ -46,6 +53,11 @@ mod mast_forest_cache;
 pub use account_code_store::AccountCodeStore;
 use cache::DataStoreCache;
 pub use mast_forest_cache::MastForestCache;
+
+/// The transaction kernel and the libraries that the client is built with, with their debug info.
+///
+/// The data stores serve this code from memory. The store does not need to hold it.
+static KNOWN_CODE: LazyLock<TransactionMastStore> = LazyLock::new(TransactionMastStore::new);
 
 // DATA STORE
 // ================================================================================================
@@ -621,9 +633,9 @@ impl DataStore for ClientDataStore {
         }
     }
 
-    /// Returns the MAST forest from the account code of this data store or from the client's MAST
-    /// forest cache, or else from the code registry of the store. A forest read from the store is
-    /// added to the cache.
+    /// Returns the MAST forest from the account code of this data store, from the transaction
+    /// kernel and the libraries, or from the client's MAST forest cache, or else from the code
+    /// registry of the store. A forest read from the store is added to the cache.
     fn get_mast_forest(
         &self,
         procedure_root: ProcedureRoot,
@@ -632,6 +644,7 @@ impl DataStore for ClientDataStore {
             .cache
             .account_code
             .get(&procedure_root.as_word())
+            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()))
             .or_else(|| self.mast_forest_cache.get(&procedure_root.as_word()));
         let mast_forest_cache = self.mast_forest_cache.clone();
         let store = self.store.clone();
@@ -640,12 +653,16 @@ impl DataStore for ClientDataStore {
             if in_memory.is_some() {
                 return Ok(in_memory);
             }
-            let stored = store.get_procedure(procedure_root).await.map_err(|err| {
-                DataStoreError::other_with_source(
-                    format!("failed to get procedure {procedure_root} from the store"),
-                    err,
-                )
-            })?;
+            let stored = store
+                .get_procedure(procedure_root)
+                .await
+                .map_err(|err| {
+                    DataStoreError::other_with_source(
+                        format!("failed to get procedure {procedure_root} from the store"),
+                        err,
+                    )
+                })?
+                .map(LoadedMastForest::new);
             if let Some(forest) = &stored {
                 mast_forest_cache.insert(forest);
             }

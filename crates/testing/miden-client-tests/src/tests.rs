@@ -2622,9 +2622,9 @@ async fn execution_input_cache_matches_uncached_reads() {
     assert_eq!(other.0.id(), second);
 }
 
-/// A MAST forest that is not in the client's cache is read from the code registry of the store,
-/// with its debug info, and added to the cache. Account code is served from the data store and is
-/// not added to the cache.
+/// A MAST forest that is not in memory is read from the code registry of the store and added to the
+/// client's cache. The transaction kernel and the libraries are served from memory with their debug
+/// info. Account code is served from the data store. Neither is added to the cache.
 #[tokio::test]
 async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
     use miden_client::testing::{ClientDataStore, DataStore, MastForestCache};
@@ -2642,15 +2642,30 @@ async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
 
     let protocol_root =
         ProtocolLib::default().mast_forest().local_procedure_digests().next().unwrap();
-    assert!(cache.get(&protocol_root).is_none());
-
     let forest = data_store
         .get_mast_forest(ProcedureRoot::from_raw(protocol_root))
         .await
         .unwrap()
         .unwrap();
     assert!(forest.package_debug_info().unwrap().is_some());
-    assert!(cache.get(&protocol_root).is_some());
+    assert!(cache.get(&protocol_root).is_none());
+
+    let registered = client
+        .code_builder()
+        .compile_tx_script("@transaction_script pub proc main push.1 drop end")
+        .unwrap()
+        .mast();
+    client.test_store().insert_procedures(vec![registered.clone()]).await.unwrap();
+    let registered_root = registered.local_procedure_digests().next().unwrap();
+    assert!(cache.get(&registered_root).is_none());
+
+    let forest = data_store
+        .get_mast_forest(ProcedureRoot::from_raw(registered_root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(forest.mast_forest().commitment(), registered.commitment());
+    assert!(cache.get(&registered_root).is_some());
 
     let account_code = wallet.code();
     let account_root = account_code.mast().local_procedure_digests().next().unwrap();

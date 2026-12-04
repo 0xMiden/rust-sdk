@@ -20,7 +20,7 @@
 * [FEATURE][rust] Added `Client::execute_for_summary`, which executes a transaction that needs signatures and returns the `TransactionSummary` to sign without changing the store. It returns `ClientError::NoSignaturesRequired` when the transaction needs no signatures ([#2820](https://github.com/0xMiden/rust-sdk/pull/2820)).
 * [FEATURE][rust] Added `Client::track_expected_output_notes`, which stores the output notes of a transaction that another party executes, so that sync commits them ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
 * [FEATURE][rust] `miden-client-proto` implements `ProtobufValue` for `TransactionSummary` and `Account` with the messages of `miden-objects` ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
-* [FEATURE][rust] Added `TransactionRequest::check_reproducible`, which fails when the request has no explicit auth args or has an input note without an explicit authentication ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
+* [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which fails when the request has no explicit auth args or has an input note without an explicit authentication ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
 
 ### Fixes
 

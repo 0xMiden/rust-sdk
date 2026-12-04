@@ -286,6 +286,30 @@ impl TransactionRequest {
         self.account_code_upgrade.as_ref()
     }
 
+    /// Checks that executors with different stores and reference blocks read this request the same
+    /// way: the auth args are explicit and each input note carries its authentication.
+    ///
+    /// The check does not cover the foreign account state, which each executor reads at its own
+    /// reference block.
+    ///
+    /// # Errors
+    /// - If the auth args are not explicit.
+    /// - If an input note was added without an explicit authentication.
+    pub fn is_reproducible(&self) -> Result<(), TransactionRequestError> {
+        if !matches!(self.auth_args, RequestAuthArgs::Explicit(_)) {
+            return Err(TransactionRequestError::AuthArgsNotExplicit);
+        }
+        if let Some(note) = self
+            .input_notes
+            .iter()
+            .find(|note| matches!(note.authentication(), InputNoteAuthentication::Inferred(_)))
+        {
+            return Err(TransactionRequestError::InputNoteNotExplicit(note.id()));
+        }
+
+        Ok(())
+    }
+
     // STATE MUTATORS
     // --------------------------------------------------------------------------------------------
 
@@ -521,6 +545,14 @@ pub enum TransactionRequestError {
     AssetError(#[from] AssetError),
     #[error("duplicate input note: note {0} was added more than once to the transaction")]
     DuplicateInputNote(NoteId),
+    #[error(
+        "the request has no explicit auth args, so executors at different blocks compute different summaries"
+    )]
+    AuthArgsNotExplicit,
+    #[error(
+        "input note {0} has no explicit authentication, so executors with different stores compute different summaries"
+    )]
+    InputNoteNotExplicit(NoteId),
     #[error("transaction expiration delta must be greater than zero")]
     ZeroExpirationDelta,
     #[error("cannot set both explicit auth args and a fee conversion salt")]
@@ -622,9 +654,11 @@ mod tests {
     use super::{
         BlockNumber,
         ExpirationTransactionScript,
+        InputNote,
         NonZeroU16,
         RequestAuthArgs,
         TransactionRequestBuilder,
+        TransactionRequestError,
         TransactionScript,
     };
 
@@ -670,11 +704,10 @@ mod tests {
         assert!(tx_request.build_transaction_script(&code_interface).unwrap().is_none());
     }
 
-    #[test]
-    fn expected_output_recipients_exclude_own_output_note_recipients() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0);
+    /// Returns a private P2ID note with a serial number from `rng`.
+    fn p2id_note(rng: &mut ChaCha20Rng) -> Note {
         let faucet_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET).unwrap();
-        let note: Note = P2idNote::builder()
+        P2idNote::builder()
             .sender(AccountId::try_from(ACCOUNT_ID_SENDER).unwrap())
             .target(AccountId::try_from(ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE).unwrap())
             .assets(vec![FungibleAsset::new(faucet_id, 100).unwrap()])
@@ -682,7 +715,46 @@ mod tests {
             .serial_number(rng.random())
             .build()
             .unwrap()
-            .into();
+            .into()
+    }
+
+    #[test]
+    fn is_reproducible_requires_explicit_auth_args_and_input_notes() {
+        let note = p2id_note(&mut ChaCha20Rng::seed_from_u64(0));
+        let auth_args = MultisigAuthArgs::new(BlockNumber::from(7u32), Word::from([1u32, 2, 3, 4]));
+        let explicit_note = (InputNote::unauthenticated(note.clone()), None);
+
+        let reproducible = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note.clone()])
+            .auth_args(&auth_args)
+            .build()
+            .unwrap();
+        assert!(reproducible.is_reproducible().is_ok());
+
+        let default_auth_args = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note])
+            .build()
+            .unwrap();
+        assert!(matches!(
+            default_auth_args.is_reproducible(),
+            Err(TransactionRequestError::AuthArgsNotExplicit)
+        ));
+
+        let inferred_note = TransactionRequestBuilder::new()
+            .input_notes([(note.clone(), None)])
+            .auth_args(&auth_args)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            inferred_note.is_reproducible(),
+            Err(TransactionRequestError::InputNoteNotExplicit(id)) if id == note.id()
+        ));
+    }
+
+    #[test]
+    fn expected_output_recipients_exclude_own_output_note_recipients() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0);
+        let note = p2id_note(&mut rng);
         let recipient = note.recipient();
         let other = NoteRecipient::new(
             rng.random(),

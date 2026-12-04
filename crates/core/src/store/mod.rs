@@ -40,7 +40,6 @@ use miden_protocol::errors::AccountError;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag, Nullifier};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{TransactionId, TransactionLogs};
-use miden_protocol::vm::Package;
 use miden_protocol::{Felt, MastForest, Word};
 
 use crate::errors::StoreError;
@@ -662,21 +661,7 @@ pub trait Store: Send + Sync {
     // CODE REGISTRY
     // --------------------------------------------------------------------------------------------
 
-    /// Adds the MAST forests of the packages and their debug info to the code registry, and their
-    /// procedure roots to the code tree.
-    ///
-    /// A package whose forest already has debug info in the registry is skipped. A package without
-    /// debug info is added without debug info.
-    ///
-    /// The client calls this method when it is built, to store the transaction kernel and the
-    /// libraries it is built with.
-    async fn insert_procedures_with_debug_info(
-        &self,
-        packages: Vec<Arc<Package>>,
-    ) -> Result<(), StoreError>;
-
-    /// Adds the procedures of all MAST forests to the code registry and to the code tree, without
-    /// debug info.
+    /// Adds the procedures of all MAST forests to the code registry and to the code tree.
     ///
     /// The registry and the code tree are updated together. If one forest fails, no forest is
     /// added. A procedure that is already registered keeps the forest that it was first registered

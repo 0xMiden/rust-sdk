@@ -21,12 +21,16 @@ pub(crate) mod api_client_wrapper {
 
     use super::{MetadataInterceptor, accept_header_interceptor};
     use crate::generated::node::v1::node_service_client::NodeServiceClient as ProtoClient;
+    use crate::generated::node::v2::node_service_client::NodeServiceClient as ProtoV2Client;
 
     pub type WasmClient = tonic_web_wasm_client::Client;
     pub type InnerClient = ProtoClient<InterceptedService<WasmClient, MetadataInterceptor>>;
+    pub type InnerV2Client = ProtoV2Client<InterceptedService<WasmClient, MetadataInterceptor>>;
     #[derive(Clone)]
     pub struct ApiClient {
         pub(crate) client: InnerClient,
+        /// The client of the `miden.node.v2` API. It shares the transport of `client`.
+        pub(crate) v2: InnerV2Client,
         wasm_client: WasmClient,
         endpoint: String,
         interceptor: MetadataInterceptor,
@@ -52,10 +56,11 @@ pub(crate) mod api_client_wrapper {
             let wasm_client = WasmClient::new_with_options(endpoint.clone(), fetch_options);
             let interceptor =
                 accept_header_interceptor(genesis_commitment, bearer_token.as_deref())?;
-            let client = ProtoClient::with_interceptor(wasm_client.clone(), interceptor.clone())
-                .max_decoding_message_size(max_decoding_message_size);
+            let (client, v2) =
+                proto_clients(wasm_client.clone(), interceptor.clone(), max_decoding_message_size);
             Ok(ApiClient {
                 client,
+                v2,
                 wasm_client,
                 endpoint,
                 interceptor,
@@ -79,10 +84,11 @@ pub(crate) mod api_client_wrapper {
             let wasm_client = WasmClient::new_with_options(endpoint.clone(), fetch_options);
             let interceptor =
                 MetadataInterceptor::default().with_bearer_token(bearer_token.as_deref())?;
-            let client = ProtoClient::with_interceptor(wasm_client.clone(), interceptor.clone())
-                .max_decoding_message_size(max_decoding_message_size);
+            let (client, v2) =
+                proto_clients(wasm_client.clone(), interceptor.clone(), max_decoding_message_size);
             Ok(ApiClient {
                 client,
+                v2,
                 wasm_client,
                 endpoint,
                 interceptor,
@@ -100,9 +106,11 @@ pub(crate) mod api_client_wrapper {
             let interceptor =
                 accept_header_interceptor(Some(genesis_commitment), self.bearer_token.as_deref())
                     .expect("bearer token already validated at construction time");
-            self.client =
-                ProtoClient::with_interceptor(self.wasm_client.clone(), interceptor.clone())
-                    .max_decoding_message_size(self.max_decoding_message_size);
+            (self.client, self.v2) = proto_clients(
+                self.wasm_client.clone(),
+                interceptor.clone(),
+                self.max_decoding_message_size,
+            );
             self.interceptor = interceptor;
             self
         }
@@ -113,10 +121,26 @@ pub(crate) mod api_client_wrapper {
         pub fn without_request_timeout(mut self) -> Self {
             let wasm_client =
                 WasmClient::new_with_options(self.endpoint.clone(), FetchOptions::new());
-            self.client = ProtoClient::with_interceptor(wasm_client, self.interceptor.clone())
-                .max_decoding_message_size(self.max_decoding_message_size);
+            (self.client, self.v2) = proto_clients(
+                wasm_client,
+                self.interceptor.clone(),
+                self.max_decoding_message_size,
+            );
             self
         }
+    }
+
+    /// Returns one client for each node RPC API version. The clients share `transport`.
+    fn proto_clients(
+        transport: WasmClient,
+        interceptor: MetadataInterceptor,
+        max_decoding_message_size: usize,
+    ) -> (InnerClient, InnerV2Client) {
+        let client = ProtoClient::with_interceptor(transport.clone(), interceptor.clone())
+            .max_decoding_message_size(max_decoding_message_size);
+        let v2 = ProtoV2Client::with_interceptor(transport, interceptor)
+            .max_decoding_message_size(max_decoding_message_size);
+        (client, v2)
     }
 }
 
@@ -134,11 +158,15 @@ pub(crate) mod api_client_wrapper {
 
     use super::{MetadataInterceptor, accept_header_interceptor};
     use crate::generated::node::v1::node_service_client::NodeServiceClient as ProtoClient;
+    use crate::generated::node::v2::node_service_client::NodeServiceClient as ProtoV2Client;
 
     pub type InnerClient = ProtoClient<InterceptedService<Channel, MetadataInterceptor>>;
+    pub type InnerV2Client = ProtoV2Client<InterceptedService<Channel, MetadataInterceptor>>;
     #[derive(Clone)]
     pub struct ApiClient {
         pub(crate) client: InnerClient,
+        /// The client of the `miden.node.v2` API. It shares the transport of `client`.
+        pub(crate) v2: InnerV2Client,
         channel: Channel,
         bearer_token: Option<String>,
         max_decoding_message_size: usize,
@@ -173,10 +201,11 @@ pub(crate) mod api_client_wrapper {
                 .map_err(|err| RpcError::ConnectionError(Box::new(err)))?;
 
             // Return the connected client.
-            let client = ProtoClient::with_interceptor(channel.clone(), interceptor)
-                .max_decoding_message_size(max_decoding_message_size);
+            let (client, v2) =
+                proto_clients(channel.clone(), interceptor, max_decoding_message_size);
             Ok(ApiClient {
                 client,
+                v2,
                 channel,
                 bearer_token,
                 max_decoding_message_size,
@@ -207,10 +236,11 @@ pub(crate) mod api_client_wrapper {
                 .await
                 .map_err(|err| RpcError::ConnectionError(Box::new(err)))?;
 
-            let client = ProtoClient::with_interceptor(channel.clone(), interceptor)
-                .max_decoding_message_size(max_decoding_message_size);
+            let (client, v2) =
+                proto_clients(channel.clone(), interceptor, max_decoding_message_size);
             Ok(ApiClient {
                 client,
+                v2,
                 channel,
                 bearer_token,
                 max_decoding_message_size,
@@ -226,8 +256,8 @@ pub(crate) mod api_client_wrapper {
             let interceptor =
                 accept_header_interceptor(Some(genesis_commitment), self.bearer_token.as_deref())
                     .expect("bearer token already validated at construction time");
-            self.client = ProtoClient::with_interceptor(self.channel.clone(), interceptor)
-                .max_decoding_message_size(self.max_decoding_message_size);
+            (self.client, self.v2) =
+                proto_clients(self.channel.clone(), interceptor, self.max_decoding_message_size);
             self
         }
 
@@ -238,6 +268,19 @@ pub(crate) mod api_client_wrapper {
         pub fn without_request_timeout(self) -> Self {
             self
         }
+    }
+
+    /// Returns one client for each node RPC API version. The clients share `transport`.
+    fn proto_clients(
+        transport: Channel,
+        interceptor: MetadataInterceptor,
+        max_decoding_message_size: usize,
+    ) -> (InnerClient, InnerV2Client) {
+        let client = ProtoClient::with_interceptor(transport.clone(), interceptor.clone())
+            .max_decoding_message_size(max_decoding_message_size);
+        let v2 = ProtoV2Client::with_interceptor(transport, interceptor)
+            .max_decoding_message_size(max_decoding_message_size);
+        (client, v2)
     }
 }
 

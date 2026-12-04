@@ -2955,6 +2955,7 @@ dependencies = [
  "hex",
  "miden-agglayer",
  "miden-client",
+ "miden-client-grpc",
  "miden-client-sqlite-store",
  "miden-protocol",
  "rand 0.10.3",

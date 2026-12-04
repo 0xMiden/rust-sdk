@@ -7,6 +7,7 @@ members = [
   "bin/miden-cli",
   "crates/core",
   "crates/grpc",
+  "crates/guarded-client",
   "crates/proto",
   "crates/rust-client",
   "crates/sqlite-store",
@@ -76,6 +77,7 @@ miden-processor       = { default-features = false, version = "=1.0.0-rc.1" }
 anyhow                = { default-features = false, version = "1.0" }
 assert_cmd            = { version = "2.0" }
 async-trait           = { version = "0.1" }
+base64                = { version = "0.22" }
 chrono                = { version = "0.4" }
 clap                  = { version = "4.5" }
 comfy-table           = { version = "7.1" }

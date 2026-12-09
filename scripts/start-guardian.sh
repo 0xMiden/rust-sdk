@@ -8,8 +8,8 @@
 #   --background     return once Guardian serves, leaving it running (used by CI)
 #   --install-only   build the server binary and exit (used by CI to fill the cache)
 #
-# Guardian serves gRPC on 127.0.0.1:50061, because the remote prover of the testing node uses the
-# default Guardian port. It keeps its state on the filesystem, and starts empty on each run.
+# Guardian serves gRPC on its default port 127.0.0.1:50051 and HTTP on 127.0.0.1:3000, which it
+# does not let configure. It keeps its state on the filesystem, and starts empty on each run.
 #
 # Building the server needs `protoc`.
 
@@ -34,10 +34,10 @@ DATA="$CACHE/data"
 LOG="$DATA/server.log"
 PID_FILE="$CACHE/pid"
 
-GRPC_PORT=50061
-HTTP_PORT=50062
+GRPC_PORT=50051
+HTTP_PORT=3000
 NODE_RPC="http://127.0.0.1:57291"
-PROVER="http://127.0.0.1:50051"
+PROVER="http://127.0.0.1:50071"
 
 if [ -x "$SERVER" ]; then
     echo "==> using the cached Guardian server"
@@ -61,8 +61,6 @@ rm -rf "$DATA"
 mkdir -p "$DATA/storage" "$DATA/metadata" "$DATA/keystore"
 
 echo "==> starting Guardian (gRPC on 127.0.0.1:$GRPC_PORT)"
-GUARDIAN_GRPC_PORT="$GRPC_PORT" \
-GUARDIAN_HTTP_PORT="$HTTP_PORT" \
 GUARDIAN_NETWORK_TYPE=MidenLocal \
 GUARDIAN_MIDEN_RPC_ENDPOINT="$NODE_RPC" \
 GUARDIAN_TX_PROVER_URL="$PROVER" \

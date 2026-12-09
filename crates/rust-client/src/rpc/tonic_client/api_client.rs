@@ -62,31 +62,6 @@ pub(crate) mod api_client_wrapper {
             })
         }
 
-        /// Connects to the Miden node API without injecting an Accept header.
-        ///
-        /// `bearer_token`, if set, is still forwarded as `authorization: Bearer <token>`.
-        // Kept async for API parity with the native client; in WASM this is synchronous.
-        #[allow(clippy::unused_async)]
-        pub async fn new_client_without_accept_header(
-            endpoint: String,
-            timeout_ms: u64,
-            bearer_token: Option<String>,
-            max_decoding_message_size: usize,
-        ) -> Result<ApiClient, RpcError> {
-            let fetch_options = FetchOptions::new().timeout(Duration::from_millis(timeout_ms));
-            let wasm_client = WasmClient::new_with_options(endpoint, fetch_options);
-            let interceptor =
-                MetadataInterceptor::default().with_bearer_token(bearer_token.as_deref())?;
-            let client = ProtoClient::with_interceptor(wasm_client.clone(), interceptor)
-                .max_decoding_message_size(max_decoding_message_size);
-            Ok(ApiClient {
-                client,
-                wasm_client,
-                bearer_token,
-                max_decoding_message_size,
-            })
-        }
-
         /// Returns a new `ApiClient` with an updated genesis commitment. This creates a new client
         /// that shares the same underlying channel. Any `bearer_token` passed to the constructor is
         /// preserved.
@@ -158,40 +133,6 @@ pub(crate) mod api_client_wrapper {
                 .map_err(|err| RpcError::ConnectionError(Box::new(err)))?;
 
             // Return the connected client.
-            let client = ProtoClient::with_interceptor(channel.clone(), interceptor)
-                .max_decoding_message_size(max_decoding_message_size);
-            Ok(ApiClient {
-                client,
-                channel,
-                bearer_token,
-                max_decoding_message_size,
-            })
-        }
-
-        /// Connects to the Miden node API without injecting an Accept header.
-        ///
-        /// `bearer_token`, if set, is still forwarded as `authorization: Bearer <token>`.
-        pub async fn new_client_without_accept_header(
-            endpoint: String,
-            timeout_ms: u64,
-            bearer_token: Option<String>,
-            max_decoding_message_size: usize,
-        ) -> Result<ApiClient, RpcError> {
-            // Fail fast on an invalid bearer token, before opening the channel.
-            let interceptor =
-                MetadataInterceptor::default().with_bearer_token(bearer_token.as_deref())?;
-
-            // Setup connection channel.
-            let endpoint = tonic::transport::Endpoint::try_from(endpoint)
-                .map_err(|err| RpcError::ConnectionError(Box::new(err)))?
-                .timeout(Duration::from_millis(timeout_ms));
-            let channel = endpoint
-                .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
-                .map_err(|err| RpcError::ConnectionError(Box::new(err)))?
-                .connect()
-                .await
-                .map_err(|err| RpcError::ConnectionError(Box::new(err)))?;
-
             let client = ProtoClient::with_interceptor(channel.clone(), interceptor)
                 .max_decoding_message_size(max_decoding_message_size);
             Ok(ApiClient {

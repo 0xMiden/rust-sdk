@@ -328,15 +328,16 @@ impl GrpcClient {
         }
     }
 
-    /// Fetches RPC status without injecting an Accept header.
+    /// Fetches RPC status without the genesis commitment in the Accept header.
     ///
-    /// This instantiates a separate API client without the Accept interceptor, so it does not reuse
-    /// the primary gRPC client. Any caller-supplied [`with_bearer_auth`](Self::with_bearer_auth)
-    /// token is still forwarded so gateway authentication keeps working.
+    /// This instantiates a separate API client, so it does not reuse the primary gRPC client. Any
+    /// caller-supplied [`with_bearer_auth`](Self::with_bearer_auth) token is still forwarded so
+    /// gateway authentication keeps working.
     pub async fn get_status_unversioned(&self) -> Result<RpcStatusInfo, RpcError> {
-        let mut rpc_api = ApiClient::new_client_without_accept_header(
+        let mut rpc_api = ApiClient::new_client(
             self.endpoint.clone(),
             self.timeout_ms,
+            None,
             self.bearer_token.clone(),
             self.max_decoding_message_size,
         )

@@ -5,11 +5,15 @@
 ### Features
 
 * [FEATURE][rust] Added `Client::execute_for_summary`, which executes a transaction that needs signatures and returns the `TransactionSummary` to sign without changing the store. It returns `ClientError::NoSignaturesRequired` when the transaction needs no signatures ([#2820](https://github.com/0xMiden/rust-sdk/pull/2820)).
+* [FEATURE][rust] Added `Client::track_expected_output_notes`, which stores the output notes of a transaction that another party executes, so that sync commits them ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
+* [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which fails when the request has no explicit auth args or has an input note without an explicit authentication ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
 
 ### Fixes
 
 * [FIX][store] Updated `rusqlite` to `0.43`.
 
+* [BREAKING][param][store] Added the required `Store::upsert_output_notes` method. Store implementations must implement it ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
+* [BREAKING][type][rust] Added the `TransactionRequestError::AuthArgsNotExplicit` and `TransactionRequestError::InputNoteNotExplicit` variants, so exhaustive matches on `TransactionRequestError` must handle them ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
 ## 0.19.0 (2026-12-02)
 
 ### Breaking Changes

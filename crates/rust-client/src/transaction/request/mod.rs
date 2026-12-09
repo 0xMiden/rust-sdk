@@ -273,6 +273,28 @@ impl TransactionRequest {
         self.account_code_upgrade.as_ref()
     }
 
+    /// Checks that executors with different stores and reference blocks read this request the same
+    /// way: the auth args are explicit and each input note carries its authentication.
+    ///
+    /// The check does not cover the foreign account state, which each executor reads at its own
+    /// reference block.
+    ///
+    /// # Errors
+    /// - If the auth args are not explicit.
+    /// - If an input note was added without an explicit authentication.
+    pub fn is_reproducible(&self) -> Result<(), TransactionRequestError> {
+        if self.auth_arg.is_none() {
+            return Err(TransactionRequestError::AuthArgsNotExplicit);
+        }
+        if let Some(note) =
+            self.input_notes.iter().find(|note| !self.explicit_input_notes.contains_key(&note.id()))
+        {
+            return Err(TransactionRequestError::InputNoteNotExplicit(note.id()));
+        }
+
+        Ok(())
+    }
+
     // STATE MUTATORS
     // --------------------------------------------------------------------------------------------
 
@@ -613,6 +635,14 @@ pub enum TransactionRequestError {
     AssetError(#[from] AssetError),
     #[error("duplicate input note: note {0} was added more than once to the transaction")]
     DuplicateInputNote(NoteId),
+    #[error(
+        "the request has no explicit auth args, so executors at different blocks compute different summaries"
+    )]
+    AuthArgsNotExplicit,
+    #[error(
+        "input note {0} has no explicit authentication, so executors with different stores compute different summaries"
+    )]
+    InputNoteNotExplicit(NoteId),
     #[error("transaction expiration delta must be greater than zero")]
     ZeroExpirationDelta,
     #[error(
@@ -706,7 +736,7 @@ mod tests {
     use miden_protocol::asset::FungibleAsset;
     use miden_protocol::block::account_tree::AccountTree;
     use miden_protocol::crypto::SequentialCommit;
-    use miden_protocol::note::{NoteTag, NoteType};
+    use miden_protocol::note::{Note, NoteTag, NoteType};
     use miden_protocol::testing::account_id::{
         ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET,
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
@@ -727,6 +757,7 @@ mod tests {
         NonZeroU16,
         TransactionRequest,
         TransactionRequestBuilder,
+        TransactionRequestError,
         TransactionScript,
     };
     use crate::rng::draw_word;
@@ -802,6 +833,48 @@ mod tests {
         // Without a delta there is still no script to run.
         let tx_request = TransactionRequestBuilder::new().build().unwrap();
         assert!(tx_request.build_transaction_script(&code_interface).unwrap().is_none());
+    }
+
+    #[test]
+    fn is_reproducible_requires_explicit_auth_args_and_input_notes() {
+        let faucet_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET).unwrap();
+        let note: Note = P2idNote::builder()
+            .sender(AccountId::try_from(ACCOUNT_ID_SENDER).unwrap())
+            .target(AccountId::try_from(ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE).unwrap())
+            .assets(vec![FungibleAsset::new(faucet_id, 100).unwrap()])
+            .note_type(NoteType::Private)
+            .serial_number(draw_word(&mut ChaCha20Rng::seed_from_u64(0)))
+            .build()
+            .unwrap()
+            .into();
+        let auth_args = MultisigAuthArgs::new(BlockNumber::from(7u32), Word::from([1u32, 2, 3, 4]));
+        let explicit_note = (InputNote::unauthenticated(note.clone()), None);
+
+        let reproducible = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note.clone()])
+            .auth_args(&auth_args)
+            .build()
+            .unwrap();
+        assert!(reproducible.is_reproducible().is_ok());
+
+        let default_auth_args = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note])
+            .build()
+            .unwrap();
+        assert!(matches!(
+            default_auth_args.is_reproducible(),
+            Err(TransactionRequestError::AuthArgsNotExplicit)
+        ));
+
+        let inferred_note = TransactionRequestBuilder::new()
+            .input_notes([(note.clone(), None)])
+            .auth_args(&auth_args)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            inferred_note.is_reproducible(),
+            Err(TransactionRequestError::InputNoteNotExplicit(id)) if id == note.id()
+        ));
     }
 
     #[test]

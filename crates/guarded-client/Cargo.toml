@@ -25,7 +25,7 @@ miden-standards    = { features = ["std"], workspace = true }
 miden-tx           = { features = ["std"], workspace = true }
 
 # External dependencies
-base64      = { version = "0.22" }
+base64      = { workspace = true }
 chrono      = { workspace = true }
 hex         = { workspace = true }
 prost       = { features = ["derive"], workspace = true }

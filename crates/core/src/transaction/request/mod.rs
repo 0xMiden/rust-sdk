@@ -295,7 +295,7 @@ impl TransactionRequest {
     /// # Errors
     /// - If the auth args are not explicit.
     /// - If an input note was added without an explicit authentication.
-    pub fn check_reproducible(&self) -> Result<(), TransactionRequestError> {
+    pub fn is_reproducible(&self) -> Result<(), TransactionRequestError> {
         if !matches!(self.auth_args, RequestAuthArgs::Explicit(_)) {
             return Err(TransactionRequestError::AuthArgsNotExplicit);
         }
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn check_reproducible_requires_explicit_auth_args_and_input_notes() {
+    fn is_reproducible_requires_explicit_auth_args_and_input_notes() {
         let note = p2id_note(&mut ChaCha20Rng::seed_from_u64(0));
         let auth_args = MultisigAuthArgs::new(BlockNumber::from(7u32), Word::from([1u32, 2, 3, 4]));
         let explicit_note = (InputNote::unauthenticated(note.clone()), None);
@@ -729,14 +729,14 @@ mod tests {
             .auth_args(&auth_args)
             .build()
             .unwrap();
-        assert!(reproducible.check_reproducible().is_ok());
+        assert!(reproducible.is_reproducible().is_ok());
 
         let default_auth_args = TransactionRequestBuilder::new()
             .explicit_input_notes([explicit_note])
             .build()
             .unwrap();
         assert!(matches!(
-            default_auth_args.check_reproducible(),
+            default_auth_args.is_reproducible(),
             Err(TransactionRequestError::AuthArgsNotExplicit)
         ));
 
@@ -746,7 +746,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(
-            inferred_note.check_reproducible(),
+            inferred_note.is_reproducible(),
             Err(TransactionRequestError::InputNoteNotExplicit(id)) if id == note.id()
         ));
     }

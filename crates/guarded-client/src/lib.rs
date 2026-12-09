@@ -93,19 +93,6 @@ pub struct GuardianExecution {
     pub state: GuardianExecutionState,
 }
 
-/// The result of [`GuardedClient::sync`].
-#[derive(Debug)]
-pub struct GuardedSyncSummary {
-    /// The result of the sync with the node.
-    pub sync: SyncSummary,
-    /// The error that stops the client from tracking the output notes of the transactions that
-    /// Guardian committed. The sync does not commit those notes, and a later sync tries again.
-    pub output_notes_error: Option<GuardedClientError>,
-    /// The error that stops the client from taking the Guardian state of a locked account. The
-    /// account stays locked, and a later sync tries again.
-    pub guardian_error: Option<GuardedClientError>,
-}
-
 // GUARDED CLIENT
 // ================================================================================================
 
@@ -149,7 +136,7 @@ where
     /// of the transaction. Its commitment is the ID of the proposal.
     ///
     /// Guardian executes the proposal again from `request`, so the request must be reproducible
-    /// (see [`TransactionRequest::check_reproducible`]) and must declare the block that the summary
+    /// (see [`TransactionRequest::is_reproducible`]) and must declare the block that the summary
     /// binds. The client sends `request` without changes.
     ///
     /// # Errors
@@ -170,7 +157,7 @@ where
         &self,
         request: TransactionRequest,
     ) -> Result<TransactionSummary, GuardedClientError> {
-        request.check_reproducible().map_err(ClientError::from)?;
+        request.is_reproducible().map_err(ClientError::from)?;
         let summary = self.client.execute_for_summary(self.account_id, request.clone()).await?;
         check_approval_expiration(&summary)?;
         check_max_fee(&request)?;
@@ -293,30 +280,31 @@ where
     /// example Guardian. The client accepts the Guardian state only if its commitment is the
     /// on-chain commitment at the sync height.
     ///
-    /// The store keeps the sync with the node also when a Guardian step fails. The summary then
-    /// carries the Guardian error, and a later sync tries again. For example, the Guardian state
-    /// can be ahead of the chain at the sync height
-    /// ([`miden_client::ClientError::AccountCommitmentMismatch`]).
+    /// The store keeps the sync with the node also when a Guardian step fails, so a later sync can
+    /// retry the failed step. For example, the Guardian state can be ahead of the chain at the sync
+    /// height ([`miden_client::ClientError::AccountCommitmentMismatch`]).
     ///
     /// # Errors
     ///
-    /// - Returns [`GuardedClientError::Client`] if the sync with the node fails.
-    pub async fn sync(&mut self) -> Result<GuardedSyncSummary, GuardedClientError> {
-        let output_notes_error = self.track_guardian_output_notes().await.err();
+    /// - Returns [`GuardedClientError::Client`] if the sync with the node fails, or if the Guardian
+    ///   state does not match the on-chain commitment of the account.
+    /// - Returns the Guardian error if tracking the output notes of the Guardian transactions or
+    ///   fetching the Guardian state fails, after the sync with the node.
+    pub async fn sync(&mut self) -> Result<SyncSummary, GuardedClientError> {
+        let tracked_output_notes = self.track_guardian_output_notes().await;
         let sync = self.client.sync_state().await?;
+        tracked_output_notes?;
 
         let (_, status) = self
             .client
             .get_account_header(self.account_id)
             .await?
             .ok_or(GuardedClientError::AccountNotTracked(self.account_id))?;
-        let guardian_error = if status.is_locked() {
-            self.take_guardian_state().await.err()
-        } else {
-            None
-        };
+        if status.is_locked() {
+            self.take_guardian_state().await?;
+        }
 
-        Ok(GuardedSyncSummary { sync, output_notes_error, guardian_error })
+        Ok(sync)
     }
 
     /// Tracks the output notes of the transactions that Guardian committed after the account state

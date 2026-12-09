@@ -356,7 +356,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
         let mut request = tonic::Request::new(message);
         let metadata = request.metadata_mut();
         metadata.insert("x-pubkey", ascii(public_key_hex(&public_key)?)?);
-        metadata.insert("x-signature", ascii(signature_hex(&signature))?);
+        metadata.insert("x-signature", ascii(signature_hex(&signature)?)?);
         metadata.insert("x-timestamp", ascii(timestamp_ms.to_string())?);
 
         Ok(request)
@@ -437,16 +437,15 @@ fn reduced_felt(value: u64) -> Felt {
 fn public_key_hex(public_key: &PublicKey) -> Result<String, GuardedClientError> {
     match public_key {
         PublicKey::Falcon512Eidos(key) => Ok(to_hex(&key.to_bytes())),
-        PublicKey::EcdsaK256Keccak(key) => Ok(to_hex(&key.to_bytes())),
         _ => Err(GuardedClientError::UnsupportedKeyScheme),
     }
 }
 
 /// Encodes the inner signature of `signature`, the format that Guardian reads from `x-signature`.
-fn signature_hex(signature: &Signature) -> String {
+fn signature_hex(signature: &Signature) -> Result<String, GuardedClientError> {
     match signature {
-        Signature::Falcon512Eidos(signature) => to_hex(&signature.to_bytes()),
-        Signature::EcdsaK256Keccak(signature) => to_hex(&signature.to_bytes()),
+        Signature::Falcon512Eidos(signature) => Ok(to_hex(&signature.to_bytes())),
+        Signature::EcdsaK256Keccak(_) => Err(GuardedClientError::UnsupportedKeyScheme),
     }
 }
 

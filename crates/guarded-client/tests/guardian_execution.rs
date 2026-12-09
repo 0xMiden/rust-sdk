@@ -37,7 +37,7 @@ use miden_client::store::NoteFilter;
 use miden_client::transaction::{InputNote, TransactionRequestBuilder};
 use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
-use miden_guarded_client::{GuardedClient, GuardedClientBuilder, GuardedSyncSummary};
+use miden_guarded_client::{GuardedClient, GuardedClientBuilder};
 use tempfile::TempDir;
 
 /// Endpoints as `(environment variable, default)`. The defaults match `make start-node-background`
@@ -80,10 +80,10 @@ async fn guardian_executes_a_signed_proposal() {
 
     // Neither client executed the transaction, so sync gets the new state from Guardian.
     let expected_nonce = 1;
-    let sync = proposer.sync().await.unwrap();
-    assert_synced(&proposer, &sync, expected_nonce).await;
-    let sync = requester.sync().await.unwrap();
-    assert_synced(&requester, &sync, expected_nonce).await;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
 }
 
 #[tokio::test]
@@ -118,10 +118,10 @@ async fn client_updates_output_notes_of_guardian_execution() {
     requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
 
     let expected_nonce = 1;
-    let sync = proposer.sync().await.unwrap();
-    assert_synced(&proposer, &sync, expected_nonce).await;
-    let sync = requester.sync().await.unwrap();
-    assert_synced(&requester, &sync, expected_nonce).await;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
 
     // The requester tracks the output notes when it asks Guardian to execute. The proposer gets
     // them from Guardian on sync. Sync commits them on both clients.
@@ -162,21 +162,14 @@ async fn cosigners_converge_after_a_proposal_from_each() {
     proposer.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
 
     let expected_nonce = 2;
-    let sync = proposer.sync().await.unwrap();
-    assert_synced(&proposer, &sync, expected_nonce).await;
-    let sync = requester.sync().await.unwrap();
-    assert_synced(&requester, &sync, expected_nonce).await;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
 }
 
-/// Checks that `sync` has no Guardian errors, and that the account of `client` has `expected_nonce`
-/// and the state commitment on the chain.
-async fn assert_synced(
-    client: &GuardedClient<FilesystemKeyStore>,
-    sync: &GuardedSyncSummary,
-    expected_nonce: u64,
-) {
-    assert!(sync.output_notes_error.is_none(), "{:?}", sync.output_notes_error);
-    assert!(sync.guardian_error.is_none(), "{:?}", sync.guardian_error);
+/// Checks that the account of `client` has `expected_nonce` and the state commitment on the chain.
+async fn assert_synced(client: &GuardedClient<FilesystemKeyStore>, expected_nonce: u64) {
     let account = client.client().get_account(client.account_id()).await.unwrap().unwrap();
 
     let (_, proof) = node_rpc().get_account(GetAccountRequest::new(account.id())).await.unwrap();

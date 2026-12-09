@@ -11,7 +11,8 @@
 # Guardian serves gRPC on its default port 127.0.0.1:50051 and HTTP on 127.0.0.1:3000, which it
 # does not let configure. It keeps its state on the filesystem, and starts empty on each run.
 #
-# Building the server needs `protoc`.
+# Building the server needs `protoc` and the protobuf well-known types (`libprotobuf-dev` on
+# Debian).
 
 set -euo pipefail
 

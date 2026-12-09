@@ -33,7 +33,6 @@ use miden_client::keystore::{FilesystemKeyStore, Keystore};
 use miden_client::note::{Note, NoteType, P2idNote};
 use miden_client::rpc::domain::account::GetAccountRequest;
 use miden_client::rpc::{Endpoint, GrpcClient, NodeRpcClient};
-use miden_client::store::NoteFilter;
 use miden_client::transaction::{InputNote, TransactionRequestBuilder};
 use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
@@ -86,7 +85,7 @@ async fn guardian_executes_a_signed_proposal() {
 
 #[tokio::test]
 #[ignore = "needs a local test node and a Guardian server"]
-async fn client_updates_output_notes_of_guardian_execution() {
+async fn guardian_executes_a_proposal_with_an_output_note() {
     let Cosigners {
         mut proposer,
         mut requester,
@@ -111,6 +110,8 @@ async fn client_updates_output_notes_of_guardian_execution() {
         .build()
         .unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
+    // The summary carries the output notes, so the caller keeps them.
+    assert!(summary.output_notes().iter().any(|note| note.id() == payment.id()));
     let proposal_id = summary.to_commitment();
     requester.request_guardian_execution(&summary).await.unwrap();
     requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
@@ -120,17 +121,6 @@ async fn client_updates_output_notes_of_guardian_execution() {
     assert_synced(&proposer, expected_nonce).await;
     requester.sync().await.unwrap();
     assert_synced(&requester, expected_nonce).await;
-
-    // The requester tracks the output notes when it asks Guardian to execute. The proposer gets
-    // them from Guardian on sync. Sync commits them on both clients.
-    for client in [&proposer, &requester] {
-        let notes = client
-            .client()
-            .get_output_notes(NoteFilter::List(vec![payment.id()]))
-            .await
-            .unwrap();
-        assert!(matches!(notes.as_slice(), [note] if note.is_committed()));
-    }
 }
 
 #[tokio::test]

@@ -106,7 +106,7 @@ thiserror    = { workspace = true }
 tokio        = { features = ["sync", "time"], optional = true, workspace = true }
 tonic        = { features = ["codegen"], workspace = true }
 tonic-health = { version = "0.14" }
-tonic-prost  = { version = "0.14" }
+tonic-prost  = { workspace = true }
 tracing      = { workspace = true }
 uuid         = { features = ["js", "serde", "v4"], optional = true, workspace = true }
 
@@ -123,7 +123,7 @@ miden-protocol         = { workspace = true }
 miden-standards        = { workspace = true }
 miette                 = { workspace = true }
 prost                  = { features = ["derive"], workspace = true }
-tonic-prost-build      = { version = "0.14" }
+tonic-prost-build      = { workspace = true }
 
 [dev-dependencies]
 miden-protocol  = { default-features = false, features = ["testing"], workspace = true }

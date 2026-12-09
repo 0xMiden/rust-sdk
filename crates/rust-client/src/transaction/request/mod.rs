@@ -279,22 +279,14 @@ impl TransactionRequest {
     /// The check does not cover the foreign account state, which each executor reads at its own
     /// reference block.
     ///
-    /// # Errors
-    /// - If the auth args are not explicit.
-    /// - If an input note was added without an explicit authentication.
-    pub fn is_reproducible(&self) -> Result<(), TransactionRequestError> {
-        if self.auth_arg.is_none() {
-            return Err(TransactionRequestError::AuthArgsNotExplicit);
-        }
-        if let Some(note) = self
-            .input_notes
-            .iter()
-            .find(|note| !self.explicit_input_notes.contains_key(&note.id()))
-        {
-            return Err(TransactionRequestError::InputNoteNotExplicit(note.id()));
-        }
-
-        Ok(())
+    /// Returns `false` if the auth args are not explicit, or if an input note was added without an
+    /// explicit authentication.
+    pub fn is_reproducible(&self) -> bool {
+        self.auth_arg.is_some()
+            && self
+                .input_notes
+                .iter()
+                .all(|note| self.explicit_input_notes.contains_key(&note.id()))
     }
 
     // STATE MUTATORS
@@ -637,14 +629,6 @@ pub enum TransactionRequestError {
     AssetError(#[from] AssetError),
     #[error("duplicate input note: note {0} was added more than once to the transaction")]
     DuplicateInputNote(NoteId),
-    #[error(
-        "the request has no explicit auth args, so executors at different blocks compute different summaries"
-    )]
-    AuthArgsNotExplicit,
-    #[error(
-        "input note {0} has no explicit authentication, so executors with different stores compute different summaries"
-    )]
-    InputNoteNotExplicit(NoteId),
     #[error("transaction expiration delta must be greater than zero")]
     ZeroExpirationDelta,
     #[error(
@@ -759,7 +743,6 @@ mod tests {
         NonZeroU16,
         TransactionRequest,
         TransactionRequestBuilder,
-        TransactionRequestError,
         TransactionScript,
     };
     use crate::rng::draw_word;
@@ -857,26 +840,20 @@ mod tests {
             .auth_args(&auth_args)
             .build()
             .unwrap();
-        assert!(reproducible.is_reproducible().is_ok());
+        assert!(reproducible.is_reproducible());
 
         let default_auth_args = TransactionRequestBuilder::new()
             .explicit_input_notes([explicit_note])
             .build()
             .unwrap();
-        assert!(matches!(
-            default_auth_args.is_reproducible(),
-            Err(TransactionRequestError::AuthArgsNotExplicit)
-        ));
+        assert!(!default_auth_args.is_reproducible());
 
         let inferred_note = TransactionRequestBuilder::new()
             .input_notes([(note.clone(), None)])
             .auth_args(&auth_args)
             .build()
             .unwrap();
-        assert!(matches!(
-            inferred_note.is_reproducible(),
-            Err(TransactionRequestError::InputNoteNotExplicit(id)) if id == note.id()
-        ));
+        assert!(!inferred_note.is_reproducible());
     }
 
     #[test]

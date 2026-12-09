@@ -33,6 +33,13 @@ pub enum GuardedClientError {
     /// The authenticator failed to sign a Guardian request.
     #[error("failed to sign the Guardian request")]
     Signing(#[source] AuthenticationError),
+    /// The request does not set explicit auth args, or consumes an input note without an explicit
+    /// authentication, so Guardian could compute another summary when it executes it.
+    #[error("the request is not reproducible: it needs explicit auth args and input notes")]
+    RequestNotReproducible,
+    /// The transaction needs no signatures, so it has no summary to propose.
+    #[error("the transaction needs no signatures, so it has no summary to propose")]
+    NoSignaturesRequired,
     /// The auth args set no approval expiration. Guardian does not execute a proposal whose
     /// approval does not expire.
     #[error("the auth args set no approval expiration, so Guardian does not execute the proposal")]

@@ -11,9 +11,9 @@
 
 use std::time::Duration;
 
+use miden_client::Client;
 use miden_client::sync::SyncSummary;
 use miden_client::transaction::{TransactionId, TransactionRequest, TransactionSummary};
-use miden_client::{Client, ClientError};
 use miden_protocol::Word;
 use miden_protocol::account::auth::PublicKeyCommitment;
 use miden_protocol::account::{
@@ -134,8 +134,10 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`GuardedClientError::Client`] if `request` is not reproducible or its execution
-    ///   fails.
+    /// - Returns [`GuardedClientError::RequestNotReproducible`] if `request` is not reproducible.
+    /// - Returns [`GuardedClientError::Client`] if the execution of `request` fails.
+    /// - Returns [`GuardedClientError::NoSignaturesRequired`] if the transaction needs no
+    ///   signatures.
     /// - Returns [`GuardedClientError::ApprovalExpirationMissing`] if the multisig auth args set no
     ///   approval expiration.
     /// - Returns [`GuardedClientError::BoundBlockNotDeclared`] if `request` does not declare the
@@ -149,8 +151,14 @@ where
         &self,
         request: TransactionRequest,
     ) -> Result<TransactionSummary, GuardedClientError> {
-        request.is_reproducible().map_err(ClientError::from)?;
-        let summary = self.client.execute_for_summary(self.account_id, request.clone()).await?;
+        if !request.is_reproducible() {
+            return Err(GuardedClientError::RequestNotReproducible);
+        }
+        let summary = self
+            .client
+            .execute_for_summary(self.account_id, request.clone())
+            .await?
+            .ok_or(GuardedClientError::NoSignaturesRequired)?;
         check_approval_expiration(&summary)?;
         check_bound_block(&request, &summary)?;
         check_declared_blocks(&request)?;
@@ -182,9 +190,6 @@ where
     /// Asks Guardian to execute, prove and submit the proposal with `summary`, after the cosigners
     /// signed it.
     ///
-    /// The client stores the output notes of `summary` as expected notes, so that sync commits them
-    /// when Guardian commits the transaction.
-    ///
     /// # Errors
     ///
     /// - Returns [`GuardedClientError::SummaryAccountMismatch`] if `summary` is for another
@@ -204,15 +209,7 @@ where
             return Err(GuardedClientError::GuardianSwitchExecutesLocally);
         }
 
-        let execution = self.guardian.execute_delta_proposal(summary.to_commitment()).await?;
-        // Guardian executes the proposal in the background, so a failure shows only later. If the
-        // execution fails, the notes stay expected, like the output notes of a discarded
-        // transaction.
-        self.client
-            .track_expected_output_notes(summary.output_notes().iter().cloned())
-            .await?;
-
-        Ok(execution)
+        self.guardian.execute_delta_proposal(summary.to_commitment()).await
     }
 
     /// Returns the latest Guardian execution of the proposal with ID `proposal_id`.
@@ -263,10 +260,6 @@ where
     /// Syncs the client with the network, and then updates a locked account with the state that
     /// Guardian holds.
     ///
-    /// Before the sync with the node, the client tracks the output notes of the transactions that
-    /// Guardian committed after the account state in the store, so that the sync commits them. A
-    /// cosigner that did not ask for the execution gets the notes this way.
-    ///
     /// Sync locks a private account when another party commits a transaction of the account, for
     /// example Guardian. The client accepts the Guardian state only if its commitment is the
     /// on-chain commitment at the sync height.
@@ -279,12 +272,10 @@ where
     ///
     /// - Returns [`GuardedClientError::Client`] if the sync with the node fails, or if the Guardian
     ///   state does not match the on-chain commitment of the account.
-    /// - Returns the Guardian error if tracking the output notes of the Guardian transactions or
-    ///   fetching the Guardian state fails, after the sync with the node.
+    /// - Returns the Guardian error if fetching the Guardian state fails, after the sync with the
+    ///   node.
     pub async fn sync(&mut self) -> Result<SyncSummary, GuardedClientError> {
-        let tracked_output_notes = self.track_guardian_output_notes().await;
         let sync = self.client.sync_state().await?;
-        tracked_output_notes?;
 
         let (_, status) = self
             .client
@@ -296,18 +287,6 @@ where
         }
 
         Ok(sync)
-    }
-
-    /// Tracks the output notes of the transactions that Guardian committed after the account state
-    /// in the store.
-    async fn track_guardian_output_notes(&mut self) -> Result<(), GuardedClientError> {
-        let nonce = self.account().await?.nonce().as_canonical_u64();
-        if let Some(summary) = self.guardian.get_delta_since(nonce).await? {
-            self.client
-                .track_expected_output_notes(summary.output_notes().iter().cloned())
-                .await?;
-        }
-        Ok(())
     }
 
     /// Updates the locked account with the state that Guardian holds.

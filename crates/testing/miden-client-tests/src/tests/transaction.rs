@@ -14,7 +14,7 @@ use miden_client::rpc::domain::account::{
     StorageMapFetch,
 };
 use miden_client::rpc::{GrpcError, RpcEndpoint, RpcError};
-use miden_client::store::{NoteFilter, OutputNoteState, TransactionFilter};
+use miden_client::store::{NoteFilter, TransactionFilter};
 use miden_client::testing::common::TestClient;
 use miden_client::testing::mock::MockRpcApi;
 use miden_client::transaction::{
@@ -55,19 +55,16 @@ use miden_protocol::assembly::diagnostics::miette::GraphicalReportHandler;
 use miden_protocol::asset::{Asset, FungibleAsset, PartialVault};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::rand::FeltRng;
-use miden_protocol::note::{NoteRecipient, NoteStorage, NoteType, PartialNoteMetadata};
+use miden_protocol::note::{NoteRecipient, NoteStorage, NoteType};
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET,
     ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
     ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
 };
-use miden_protocol::transaction::RawOutputNote;
 use miden_protocol::{Felt, Word};
 use miden_standards::account::AccountBuilderSchemaCommitmentExt;
 use miden_standards::account::auth::Approver;
 use miden_standards::account::wallets::BasicWallet;
-use miden_standards::note::TxFeeNote;
-use rand::RngExt;
 
 use super::PaymentNoteDescription;
 use crate::tests::{
@@ -1682,7 +1679,7 @@ async fn discarded_transaction_releases_its_input_notes(#[case] authenticated: b
 }
 
 #[tokio::test]
-async fn execute_for_summary_rejects_a_transaction_that_needs_no_signatures() {
+async fn execute_for_summary_returns_none_for_a_transaction_that_needs_no_signatures() {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
     let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
     let note = client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap().1;
@@ -1690,56 +1687,7 @@ async fn execute_for_summary_rejects_a_transaction_that_needs_no_signatures() {
     client.sync_state().await.unwrap();
 
     let request = TransactionRequestBuilder::new().build_consume_notes(vec![note]).unwrap();
-    let err = Box::pin(client.execute_for_summary(wallet.id(), request)).await.unwrap_err();
+    let summary = Box::pin(client.execute_for_summary(wallet.id(), request)).await.unwrap();
 
-    assert!(matches!(err, ClientError::NoSignaturesRequired));
-}
-
-#[tokio::test]
-async fn track_expected_output_notes_skips_the_fee_note_and_the_tracked_notes() {
-    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
-    let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
-    let tracked = client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap().1;
-    rpc_api.prove_block();
-    client.sync_state().await.unwrap();
-
-    // A note that is not on chain, and a fee note with the same assets.
-    let expected = TransactionRequestBuilder::new()
-        .build_mint_fungible_asset(
-            FungibleAsset::new(faucet.id(), 5u64).unwrap(),
-            wallet.id(),
-            NoteType::Private,
-            client.rng(),
-        )
-        .unwrap()
-        .expected_output_own_notes()
-        .pop()
-        .unwrap();
-    let fee_recipient = NoteRecipient::new(
-        expected.recipient().serial_num(),
-        TxFeeNote::script(),
-        expected.recipient().storage().clone(),
-    );
-    let fee_note = Note::new(
-        expected.assets().clone(),
-        PartialNoteMetadata::new(faucet.id(), NoteType::Private),
-        fee_recipient,
-    );
-
-    client
-        .track_expected_output_notes(
-            [tracked.clone(), expected.clone(), fee_note.clone()].map(RawOutputNote::Full),
-        )
-        .await
-        .unwrap();
-
-    let stored = |note: &Note| client.get_output_notes(NoteFilter::List(vec![note.id()]));
-    let expected_records = stored(&expected).await.unwrap();
-    assert!(matches!(
-        expected_records.as_slice(),
-        [record] if matches!(record.state(), OutputNoteState::ExpectedFull { .. })
-    ));
-    let tracked_records = stored(&tracked).await.unwrap();
-    assert!(matches!(tracked_records.as_slice(), [record] if record.is_committed()));
-    assert!(stored(&fee_note).await.unwrap().is_empty());
+    assert!(summary.is_none());
 }

@@ -32,7 +32,6 @@ use crate::generated::{
     ExecutionEnvelope,
     GetDeltaProposalExecutionRequest,
     GetDeltaProposalRequest,
-    GetDeltaSinceRequest,
     GetPubkeyRequest,
     GetStateRequest,
     MidenFalconRpoAuth,
@@ -47,8 +46,6 @@ const EXECUTE_TAG: &[u8] = b"guardian.ExecuteDeltaProposal\0";
 /// Refusal code of a request whose timestamp is not above the last one Guardian accepted from the
 /// same signer.
 const REPLAY_CODE: &str = "authentication_replay";
-/// Refusal code of a delta request when Guardian holds no canonical transaction after the nonce.
-const DELTA_NOT_FOUND_CODE: &str = "delta_not_found";
 
 const MAX_RETRIES: usize = 4;
 /// Delay before a retry when Guardian sends no `retry-after` value.
@@ -231,35 +228,6 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
             return Err(invalid("the summary of the proposal does not match its ID"));
         }
         Ok(summary)
-    }
-
-    /// Returns the canonical transactions of the account with a nonce after `from_nonce`, merged
-    /// into one summary, or `None` if there are none.
-    pub(crate) async fn get_delta_since(
-        &self,
-        from_nonce: u64,
-    ) -> Result<Option<TransactionSummary>, GuardedClientError> {
-        let message = GetDeltaSinceRequest {
-            account_id: self.account_id.to_hex(),
-            from_nonce,
-        };
-        let response = match self
-            .call(
-                message,
-                &[],
-                |mut api, request| async move { api.get_delta_since(request).await },
-            )
-            .await
-        {
-            Err(GuardedClientError::Refused { code, .. }) if code == DELTA_NOT_FOUND_CODE => {
-                return Ok(None);
-            },
-            response => response?,
-        };
-        ensure_success(response.success, response.error_code, response.message)?;
-
-        let delta = response.merged_delta.ok_or_else(|| invalid("missing merged delta"))?;
-        decode_json(&delta.delta_payload).map(Some)
     }
 
     /// Asks Guardian to execute the proposal with ID `proposal_id`.

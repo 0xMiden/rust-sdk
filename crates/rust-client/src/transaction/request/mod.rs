@@ -286,8 +286,10 @@ impl TransactionRequest {
         if self.auth_arg.is_none() {
             return Err(TransactionRequestError::AuthArgsNotExplicit);
         }
-        if let Some(note) =
-            self.input_notes.iter().find(|note| !self.explicit_input_notes.contains_key(&note.id()))
+        if let Some(note) = self
+            .input_notes
+            .iter()
+            .find(|note| !self.explicit_input_notes.contains_key(&note.id()))
         {
             return Err(TransactionRequestError::InputNoteNotExplicit(note.id()));
         }

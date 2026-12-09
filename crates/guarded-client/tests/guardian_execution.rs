@@ -27,7 +27,7 @@ use miden_client::account::{
     AccountId,
     AccountType,
 };
-use miden_client::asset::{Asset, AssetAmount, FungibleAsset};
+use miden_client::asset::{Asset, FungibleAsset};
 use miden_client::auth::{AuthSchemeId, AuthSecretKey};
 use miden_client::keystore::{FilesystemKeyStore, Keystore};
 use miden_client::note::{Note, NoteType, P2idNote};
@@ -51,7 +51,6 @@ const RPC_TIMEOUT_MS: u64 = 10_000;
 const FUNDING_AMOUNT: u64 = 10_000_000;
 /// Guardian refuses a proposal whose approval does not expire.
 const APPROVAL_EXPIRATION_DELTA: u32 = 1_000;
-const MAX_FEE: u64 = 1_000_000;
 const EXECUTION_TIMEOUT: Duration = Duration::from_secs(300);
 /// Time for the funding service to prove its transaction and for the node to commit it.
 const FUNDING_NOTE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -199,8 +198,8 @@ struct Cosigners {
 /// account with a note on the chain.
 async fn setup() -> Cosigners {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let key_1 = AuthSecretKey::new_falcon512_eidos();
-    let key_2 = AuthSecretKey::new_falcon512_eidos();
+    let key_1 = AuthSecretKey::new_falcon512_poseidon2();
+    let key_2 = AuthSecretKey::new_falcon512_poseidon2();
     let account = guarded_account(&key_1, &key_2).await;
     let account_id = account.id();
 
@@ -231,10 +230,11 @@ async fn setup() -> Cosigners {
 async fn guarded_account(key_1: &AuthSecretKey, key_2: &AuthSecretKey) -> Account {
     let guardian_key = miden_guarded_client::guardian_key(url(GUARDIAN_URL)).await.unwrap();
     let approver = |key: &AuthSecretKey| {
-        Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Eidos)
+        Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Poseidon2)
     };
     let approvers = ApproverSet::new(vec![approver(key_1), approver(key_2)], 1).unwrap();
-    let guardian = GuardianConfig::new(Approver::new(guardian_key, AuthSchemeId::Falcon512Eidos));
+    let guardian =
+        GuardianConfig::new(Approver::new(guardian_key, AuthSchemeId::Falcon512Poseidon2));
     let auth =
         AuthGuardedMultisig::new(AuthGuardedMultisigConfig::new(approvers, guardian).unwrap())
             .unwrap();
@@ -257,8 +257,7 @@ async fn consume_note_request(
     let auth_args = MultisigAuthArgs::new(bound_block, Word::from(rand::random::<[u32; 4]>()))
         .with_approval_expiration_delta(NonZeroU32::new(APPROVAL_EXPIRATION_DELTA).unwrap())
         .unwrap()
-        .with_conversion_info(FeeConversionInfo::one_to_one(native_asset(note).faucet_id()))
-        .with_max_fee(AssetAmount::new(MAX_FEE).unwrap());
+        .with_conversion_info(FeeConversionInfo::one_to_one(native_asset(note).faucet_id()));
 
     TransactionRequestBuilder::new()
         .explicit_input_notes([(InputNote::unauthenticated(note.clone()), None)])

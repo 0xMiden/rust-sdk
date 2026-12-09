@@ -12,13 +12,9 @@
 use std::time::Duration;
 
 use miden_client::sync::SyncSummary;
-use miden_client::transaction::{
-    RequestAuthArgs,
-    TransactionId,
-    TransactionRequest,
-    TransactionSummary,
-};
+use miden_client::transaction::{TransactionId, TransactionRequest, TransactionSummary};
 use miden_client::{Client, ClientError};
+use miden_protocol::Word;
 use miden_protocol::account::auth::PublicKeyCommitment;
 use miden_protocol::account::{
     Account,
@@ -28,7 +24,6 @@ use miden_protocol::account::{
     StorageMapPatch,
     StorageSlotPatch,
 };
-use miden_protocol::{Felt, Word};
 use miden_standards::account::auth::AuthGuardedMultisig;
 use miden_standards::account::interface::{
     AccountComponentInterface,
@@ -56,8 +51,6 @@ const MAX_DECLARED_BLOCKS: usize = 16;
 
 /// The index of the approval expiration block in the user params of a multisig summary.
 const APPROVAL_EXPIRATION_USER_PARAM: usize = 0;
-/// The index of the max fee in the multisig auth args preimage.
-const MAX_FEE_AUTH_ARG: usize = 2;
 
 const INITIAL_POLL_DELAY: Duration = Duration::from_secs(1);
 const MAX_POLL_DELAY: Duration = Duration::from_secs(10);
@@ -145,7 +138,6 @@ where
     ///   fails.
     /// - Returns [`GuardedClientError::ApprovalExpirationMissing`] if the multisig auth args set no
     ///   approval expiration.
-    /// - Returns [`GuardedClientError::MaxFeeMissing`] if the multisig auth args set no max fee.
     /// - Returns [`GuardedClientError::BoundBlockNotDeclared`] if `request` does not declare the
     ///   block that the summary binds.
     /// - Returns [`GuardedClientError::TooManyDeclaredBlocks`] if `request` declares more blocks
@@ -160,7 +152,6 @@ where
         request.is_reproducible().map_err(ClientError::from)?;
         let summary = self.client.execute_for_summary(self.account_id, request.clone()).await?;
         check_approval_expiration(&summary)?;
-        check_max_fee(&request)?;
         check_bound_block(&request, &summary)?;
         check_declared_blocks(&request)?;
 
@@ -401,19 +392,6 @@ fn check_approval_expiration(summary: &TransactionSummary) -> Result<(), Guarded
     Ok(())
 }
 
-/// Checks that the multisig auth args of `request` set a max fee. The check reads the auth args and
-/// not the summary, because the summary binds a fee estimate when the max fee is 0.
-///
-/// # Errors
-///
-/// - Returns [`GuardedClientError::MaxFeeMissing`] if the auth args set no max fee.
-fn check_max_fee(request: &TransactionRequest) -> Result<(), GuardedClientError> {
-    if max_fee(request).unwrap_or(0) == 0 {
-        return Err(GuardedClientError::MaxFeeMissing);
-    }
-    Ok(())
-}
-
 /// Checks that `request` declares the block that `summary` binds.
 ///
 /// # Errors
@@ -467,16 +445,6 @@ fn cosigner_commitments(account: &Account) -> Vec<PublicKeyCommitment> {
         .collect()
 }
 
-/// Returns the max fee that the multisig auth args of `request` set. The auth args preimage is
-/// `[[bound_block_num, approval_expiration_block_num, max_fee, 0], SALT, CONVERSION_INFO]`.
-fn max_fee(request: &TransactionRequest) -> Option<u64> {
-    let RequestAuthArgs::Explicit(commitment) = request.auth_args() else {
-        return None;
-    };
-    let preimage = request.advice_map().get(commitment)?;
-    preimage.get(MAX_FEE_AUTH_ARG).map(Felt::as_canonical_u64)
-}
-
 /// Returns `true` if the transaction changes the Guardian key of the account.
 ///
 /// The first transaction of a new account creates the Guardian key slot, and that is not a change.
@@ -516,12 +484,7 @@ mod tests {
     use miden_client::auth::AuthSchemeId;
     use miden_protocol::account::{AccountDelta, AccountVaultDelta, StorageMapPatchEntries};
     use miden_protocol::block::BlockNumber;
-    use miden_protocol::transaction::{
-        InputNotes,
-        RawOutputNotes,
-        TransactionLogs,
-        TransactionSummaryUserParams,
-    };
+    use miden_protocol::transaction::{InputNotes, RawOutputNotes, TransactionSummaryUserParams};
     use miden_protocol::{Felt, ZERO};
 
     use super::*;
@@ -531,7 +494,7 @@ mod tests {
     }
 
     fn guarded_account(approvers: &[PublicKeyCommitment]) -> Account {
-        let approver = |commitment| Approver::new(commitment, AuthSchemeId::Falcon512Eidos);
+        let approver = |commitment| Approver::new(commitment, AuthSchemeId::Falcon512Poseidon2);
         let approvers =
             ApproverSet::new(approvers.iter().copied().map(approver).collect(), 1).unwrap();
         let guardian = GuardianConfig::new(approver(commitment(99)));
@@ -575,7 +538,6 @@ mod tests {
             Word::empty(),
             0,
             TransactionSummaryUserParams::new([ZERO; 6]),
-            TransactionLogs::default(),
         )
     }
 

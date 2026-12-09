@@ -3198,7 +3198,6 @@ dependencies = [
  "chrono",
  "hex",
  "miden-client",
- "miden-client-proto",
  "miden-client-sqlite-store",
  "miden-protocol",
  "miden-standards",

@@ -37,10 +37,6 @@ pub enum GuardedClientError {
     /// approval does not expire.
     #[error("the auth args set no approval expiration, so Guardian does not execute the proposal")]
     ApprovalExpirationMissing,
-    /// The auth args set no max fee. The summary then binds a fee estimate, and Guardian refuses
-    /// the execution if the fee changes before it executes the proposal.
-    #[error("the auth args set no max fee, so the summary binds a fee estimate")]
-    MaxFeeMissing,
     /// The request does not declare the block that the summary binds. Guardian needs the header of
     /// that block to execute the proposal.
     #[error("the request does not declare block {0}, which the transaction summary binds")]

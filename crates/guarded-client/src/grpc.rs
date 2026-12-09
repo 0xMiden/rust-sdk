@@ -10,11 +10,11 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use miden_client::transaction::{TransactionRequest, TransactionSummary};
-use miden_client_proto::ProtobufValue;
 use miden_protocol::account::auth::{PublicKey, PublicKeyCommitment, Signature};
 use miden_protocol::account::{Account, AccountId};
-use miden_protocol::utils::serde::Serializable;
-use miden_protocol::{Felt, Hasher, Word};
+use miden_protocol::crypto::hash::rpo::Rpo256;
+use miden_protocol::utils::serde::{Deserializable, Serializable};
+use miden_protocol::{Felt, Word};
 use miden_tx::auth::{SigningInputs, TransactionAuthenticator};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -64,7 +64,7 @@ const PROPOSAL_TYPE: &str = "custom_transaction";
 /// Version of the envelope that carries the serialized request of a proposal.
 const ENVELOPE_FORMAT_VERSION: u32 = 1;
 /// Protocol version of the serialized request. Guardian refuses a request of another version.
-const PROTOCOL_LINE: &str = "1.0";
+const PROTOCOL_LINE: &str = "0.19";
 
 // GRPC GUARDIAN CLIENT
 // ================================================================================================
@@ -118,7 +118,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
         cosigners: &[PublicKeyCommitment],
     ) -> Result<(), GuardedClientError> {
         let initial_state = serde_json::json!({
-            "data": STANDARD.encode(miden_client_proto::encode(account)),
+            "data": STANDARD.encode(account.to_bytes()),
             "account_id": self.account_id.to_hex(),
         });
         let cosigner_commitments =
@@ -175,9 +175,9 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
             .await
             .map_err(GuardedClientError::Signing)?;
 
-        let request_bytes = miden_client_proto::encode(request);
+        let request_bytes = request.to_bytes();
         let payload = serde_json::json!({
-            "tx_summary": { "data": STANDARD.encode(miden_client_proto::encode(summary)) },
+            "tx_summary": { "data": STANDARD.encode(summary.to_bytes()) },
             "signatures": [{
                 "signer_id": Word::from(self.cosigner).to_hex(),
                 "signature": proposal_signature(&signature)?,
@@ -416,7 +416,7 @@ fn payload_word(bytes: &[u8]) -> Word {
             reduced_felt(u64::from_le_bytes(chunk_bytes))
         })
         .collect();
-    Hasher::hash_elements(&elements)
+    Rpo256::hash_elements(&elements)
 }
 
 /// Returns the word the cosigner signs: `hash(account_prefix, account_suffix, timestamp, PAYLOAD)`.
@@ -426,7 +426,7 @@ fn request_word(account_id: AccountId, timestamp_ms: u64, payload: Word) -> Word
     elements.push(account_id.suffix());
     elements.push(reduced_felt(timestamp_ms));
     elements.extend_from_slice(payload.as_elements());
-    Hasher::hash_elements(&elements)
+    Rpo256::hash_elements(&elements)
 }
 
 fn reduced_felt(value: u64) -> Felt {
@@ -436,7 +436,7 @@ fn reduced_felt(value: u64) -> Felt {
 /// Encodes the inner key of `public_key`, the format that Guardian reads from `x-pubkey`.
 fn public_key_hex(public_key: &PublicKey) -> Result<String, GuardedClientError> {
     match public_key {
-        PublicKey::Falcon512Eidos(key) => Ok(to_hex(&key.to_bytes())),
+        PublicKey::Falcon512Poseidon2(key) => Ok(to_hex(&key.to_bytes())),
         _ => Err(GuardedClientError::UnsupportedKeyScheme),
     }
 }
@@ -444,7 +444,7 @@ fn public_key_hex(public_key: &PublicKey) -> Result<String, GuardedClientError> 
 /// Encodes the inner signature of `signature`, the format that Guardian reads from `x-signature`.
 fn signature_hex(signature: &Signature) -> Result<String, GuardedClientError> {
     match signature {
-        Signature::Falcon512Eidos(signature) => Ok(to_hex(&signature.to_bytes())),
+        Signature::Falcon512Poseidon2(signature) => Ok(to_hex(&signature.to_bytes())),
         Signature::EcdsaK256Keccak(_) => Err(GuardedClientError::UnsupportedKeyScheme),
     }
 }
@@ -453,7 +453,7 @@ fn signature_hex(signature: &Signature) -> Result<String, GuardedClientError> {
 /// without a prefix.
 fn proposal_signature(signature: &Signature) -> Result<serde_json::Value, GuardedClientError> {
     match signature {
-        Signature::Falcon512Eidos(signature) => Ok(serde_json::json!({
+        Signature::Falcon512Poseidon2(signature) => Ok(serde_json::json!({
             "scheme": FALCON_SCHEME,
             "signature": hex::encode(signature.to_bytes()),
         })),
@@ -575,12 +575,12 @@ fn parse_execution(
     Ok(GuardianExecution { proposal_id, state })
 }
 
-/// Decodes a `{ "data": <base64> }` JSON whose data is the protobuf encoding of a `T`.
-fn decode_json<T: ProtobufValue>(json: &str) -> Result<T, GuardedClientError> {
+/// Decodes a `{ "data": <base64> }` JSON whose data is the serialized `T`.
+fn decode_json<T: Deserializable>(json: &str) -> Result<T, GuardedClientError> {
     let encoded: EncodedJson =
         serde_json::from_str(json).map_err(|err| invalid(&err.to_string()))?;
     let bytes = STANDARD.decode(encoded.data).map_err(|err| invalid(&err.to_string()))?;
-    miden_client_proto::decode(&bytes).map_err(|err| invalid(&err.to_string()))
+    T::read_from_bytes(&bytes).map_err(|err| invalid(&err.to_string()))
 }
 
 fn decode_summary(delta_payload: &str) -> Result<TransactionSummary, GuardedClientError> {
@@ -589,7 +589,7 @@ fn decode_summary(delta_payload: &str) -> Result<TransactionSummary, GuardedClie
     let bytes = STANDARD
         .decode(payload.tx_summary.data)
         .map_err(|err| invalid(&err.to_string()))?;
-    miden_client_proto::decode(&bytes).map_err(|err| invalid(&err.to_string()))
+    TransactionSummary::read_from_bytes(&bytes).map_err(|err| invalid(&err.to_string()))
 }
 
 fn parse_word(hex: &str) -> Result<Word, GuardedClientError> {

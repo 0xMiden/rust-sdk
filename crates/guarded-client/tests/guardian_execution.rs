@@ -1,0 +1,340 @@
+//! Guardian execution against a local stack.
+//!
+//! The test needs a test node (`make start-node-background`) and a Guardian server with a
+//! configured prover. Run it with `cargo test -p miden-guarded-client --test guardian_execution --
+//! --ignored --nocapture`. `TEST_MIDEN_RPC_URL`, `TEST_GUARDIAN_URL` and
+//! `MIDEN_FUNDING_SERVICE_URL` override the local endpoints.
+
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use miden_client::account::standards::auth::{
+    Approver,
+    ApproverSet,
+    AuthGuardedMultisig,
+    AuthGuardedMultisigConfig,
+    FeeConversionInfo,
+    GuardianConfig,
+    MultisigAuthArgs,
+};
+use miden_client::account::standards::wallets::BasicWallet;
+use miden_client::account::{
+    Account,
+    AccountBuilder,
+    AccountBuilderSchemaCommitmentExt,
+    AccountId,
+    AccountType,
+};
+use miden_client::asset::{Asset, AssetAmount, FungibleAsset};
+use miden_client::auth::{AuthSchemeId, AuthSecretKey};
+use miden_client::keystore::{FilesystemKeyStore, Keystore};
+use miden_client::note::{Note, NoteType, P2idNote};
+use miden_client::rpc::domain::account::GetAccountRequest;
+use miden_client::rpc::{Endpoint, GrpcClient, NodeRpcClient};
+use miden_client::store::NoteFilter;
+use miden_client::transaction::{InputNote, TransactionRequestBuilder};
+use miden_client::{Deserializable, Word};
+use miden_client_sqlite_store::SqliteStore;
+use miden_guarded_client::{GuardedClient, GuardedClientBuilder};
+use tempfile::TempDir;
+
+/// Endpoints as `(environment variable, default)`. The defaults match `make start-node-background`
+/// and a Guardian server with `GUARDIAN_GRPC_PORT=50061`, because the remote prover of the test
+/// node uses the default Guardian port.
+const NODE_RPC_URL: (&str, &str) = ("TEST_MIDEN_RPC_URL", "http://127.0.0.1:57291");
+const GUARDIAN_URL: (&str, &str) = ("TEST_GUARDIAN_URL", "http://127.0.0.1:50061");
+const FUNDING_SERVICE_URL: (&str, &str) = ("MIDEN_FUNDING_SERVICE_URL", "http://127.0.0.1:50401");
+const RPC_TIMEOUT_MS: u64 = 10_000;
+/// Amount of the native fee asset, in base units, that the account receives.
+const FUNDING_AMOUNT: u64 = 10_000_000;
+/// Guardian refuses a proposal whose approval does not expire.
+const APPROVAL_EXPIRATION_DELTA: u32 = 1_000;
+const MAX_FEE: u64 = 1_000_000;
+const EXECUTION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Time for the funding service to prove its transaction and for the node to commit it.
+const FUNDING_NOTE_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn guardian_executes_a_signed_proposal() {
+    let Cosigners {
+        // The `GuardedClient` of cosigner 1, which registered the account in Guardian.
+        mut proposer,
+        // The `GuardedClient` of cosigner 2, which imported the account from Guardian.
+        mut requester,
+        // A note on the chain that funds the account.
+        funding_note,
+        // The store and keystore directories. They stay alive until the test ends.
+        _dirs,
+    } = setup().await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let proposal_id = proposer.propose_transaction(request).await.unwrap().to_commitment();
+    // Cosigner 2 knows only the proposal ID, and reads the summary from Guardian.
+    let summary = requester.proposal_summary(proposal_id).await.unwrap();
+
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+
+    // Neither client executed the transaction, so sync gets the new state from Guardian.
+    let expected_nonce = 1;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn client_updates_output_notes_of_guardian_execution() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+    let fee_asset = native_asset(&funding_note);
+
+    // Any account can be the target. The note only needs to leave the account.
+    let payment: Note = P2idNote::builder()
+        .sender(proposer.account_id())
+        .target(fee_asset.faucet_id())
+        .asset(FungibleAsset::new(fee_asset.faucet_id(), 1_000).unwrap())
+        .note_type(NoteType::Private)
+        .serial_number(Word::from(rand::random::<[u32; 4]>()))
+        .build()
+        .unwrap()
+        .into();
+    let request = consume_note_request(&proposer, &funding_note)
+        .await
+        .own_output_notes([payment.clone()])
+        .build()
+        .unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    let proposal_id = summary.to_commitment();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+
+    let expected_nonce = 1;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
+
+    // The requester tracks the output notes when it asks Guardian to execute. The proposer gets
+    // them from Guardian on sync. Sync commits them on both clients.
+    for client in [&proposer, &requester] {
+        let notes = client
+            .client()
+            .get_output_notes(NoteFilter::List(vec![payment.id()]))
+            .await
+            .unwrap();
+        assert!(matches!(notes.as_slice(), [note] if note.is_committed()));
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn cosigners_converge_after_a_proposal_from_each() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    let proposal_id = summary.to_commitment();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+
+    // The cosigners swap roles. The requester proposes the next transaction from the state that its
+    // sync gets from Guardian, and the proposer asks Guardian to execute it.
+    requester.sync().await.unwrap();
+    let second_note = request_funds(requester.account_id()).await;
+    let request = consume_note_request(&requester, &second_note).await.build().unwrap();
+    let summary = requester.propose_transaction(request).await.unwrap();
+    let proposal_id = summary.to_commitment();
+    proposer.request_guardian_execution(&summary).await.unwrap();
+    proposer.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+
+    let expected_nonce = 2;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
+}
+
+/// Checks that the account of `client` has `expected_nonce` and the state commitment on the chain.
+async fn assert_synced(client: &GuardedClient<FilesystemKeyStore>, expected_nonce: u64) {
+    let account = client.client().get_account(client.account_id()).await.unwrap().unwrap();
+
+    let (_, proof) = node_rpc().get_account(GetAccountRequest::new(account.id())).await.unwrap();
+    let (witness, _) = proof.into_parts();
+
+    assert_eq!(account.nonce().as_canonical_u64(), expected_nonce);
+    assert_eq!(account.to_commitment(), witness.state_commitment());
+}
+
+// SETUP
+// ================================================================================================
+
+/// Two cosigners of a funded guarded multisig account with a threshold of 1. Each cosigner has its
+/// own `GuardedClient`, with its own store and key.
+struct Cosigners {
+    /// The cosigner that created the account and registered it in Guardian with
+    /// `GuardedClientBuilder::register`.
+    proposer: GuardedClient<FilesystemKeyStore>,
+    /// The cosigner that imported the account from Guardian with `GuardedClientBuilder::open`.
+    requester: GuardedClient<FilesystemKeyStore>,
+    /// A P2ID note on the chain with the native fee asset.
+    funding_note: Note,
+    _dirs: [TempDir; 2],
+}
+
+/// Creates the account, builds a `GuardedClient` for each cosigner, syncs both, and funds the
+/// account with a note on the chain.
+async fn setup() -> Cosigners {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let key_1 = AuthSecretKey::new_falcon512_eidos();
+    let key_2 = AuthSecretKey::new_falcon512_eidos();
+    let account = guarded_account(&key_1, &key_2).await;
+    let account_id = account.id();
+
+    let mut proposer = builder(dirs[0].path(), &key_1, account_id)
+        .await
+        .register(account)
+        .await
+        .unwrap();
+    let mut requester = builder(dirs[1].path(), &key_2, account_id)
+        .await
+        .open(account_id)
+        .await
+        .unwrap();
+    proposer.sync().await.unwrap();
+    requester.sync().await.unwrap();
+
+    let funding_note = request_funds(account_id).await;
+    Cosigners {
+        proposer,
+        requester,
+        funding_note,
+        _dirs: dirs,
+    }
+}
+
+/// Builds a private guarded multisig wallet with the two cosigner keys and a threshold of 1. The
+/// random seed gives a new account ID on each run.
+async fn guarded_account(key_1: &AuthSecretKey, key_2: &AuthSecretKey) -> Account {
+    let guardian_key = miden_guarded_client::guardian_key(url(GUARDIAN_URL)).await.unwrap();
+    let approver = |key: &AuthSecretKey| {
+        Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Eidos)
+    };
+    let approvers = ApproverSet::new(vec![approver(key_1), approver(key_2)], 1).unwrap();
+    let guardian = GuardianConfig::new(Approver::new(guardian_key, AuthSchemeId::Falcon512Eidos));
+    let auth =
+        AuthGuardedMultisig::new(AuthGuardedMultisigConfig::new(approvers, guardian).unwrap())
+            .unwrap();
+
+    AccountBuilder::new(rand::random())
+        .account_type(AccountType::Private)
+        .with_component(auth)
+        .with_component(BasicWallet)
+        .build_with_schema_commitment()
+        .unwrap()
+}
+
+/// Returns a builder for a reproducible request that consumes `note` as unauthenticated and pays
+/// the fee in the native asset.
+async fn consume_note_request(
+    proposer: &GuardedClient<FilesystemKeyStore>,
+    note: &Note,
+) -> TransactionRequestBuilder {
+    let bound_block = proposer.client().get_sync_height().await.unwrap();
+    let auth_args = MultisigAuthArgs::new(bound_block, Word::from(rand::random::<[u32; 4]>()))
+        .with_approval_expiration_delta(NonZeroU32::new(APPROVAL_EXPIRATION_DELTA).unwrap())
+        .unwrap()
+        .with_conversion_info(FeeConversionInfo::one_to_one(native_asset(note).faucet_id()))
+        .with_max_fee(AssetAmount::new(MAX_FEE).unwrap());
+
+    TransactionRequestBuilder::new()
+        .explicit_input_notes([(InputNote::unauthenticated(note.clone()), None)])
+        .auth_args(&auth_args)
+        .block_numbers([bound_block])
+}
+
+// HELPERS
+// ================================================================================================
+
+/// Returns a builder for a client in `dir` that signs with `key`, the cosigner key of the account.
+async fn builder(
+    dir: &Path,
+    key: &AuthSecretKey,
+    account_id: AccountId,
+) -> GuardedClientBuilder<FilesystemKeyStore> {
+    let store = SqliteStore::new(dir.join("store.sqlite3")).await.unwrap();
+    let keystore = Arc::new(FilesystemKeyStore::new(dir.join("keystore")).unwrap());
+    keystore.add_key(key, account_id).await.unwrap();
+
+    GuardedClientBuilder::new()
+        .rpc(Arc::new(node_rpc()))
+        .store(Arc::new(store))
+        .authenticator(keystore)
+        .guardian(url(GUARDIAN_URL))
+        .cosigner(key.public_key().to_commitment())
+}
+
+/// Asks the funding service of the test node for a P2ID note to `account_id`, and waits until the
+/// note is on the chain.
+///
+/// The service answers before the node knows the note. Guardian does not submit again a transaction
+/// that the node rejects, so a proposal must not consume a note that the node does not know yet.
+async fn request_funds(account_id: AccountId) -> Note {
+    let body = serde_json::json!({ "account_id": account_id.to_hex(), "amount": FUNDING_AMOUNT });
+    let response: serde_json::Value = reqwest::Client::new()
+        .post(format!("{}/request-funds", url(FUNDING_SERVICE_URL)))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let note_hex = response["note"].as_str().expect("the answer carries the note");
+    let note = Note::read_from_bytes(&hex::decode(note_hex).unwrap()).unwrap();
+
+    let rpc = node_rpc();
+    let deadline = Instant::now() + FUNDING_NOTE_TIMEOUT;
+    while rpc.get_notes_by_id(&[note.id()]).await.unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the funding note is not on the chain");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    note
+}
+
+fn node_rpc() -> GrpcClient {
+    GrpcClient::new(&Endpoint::try_from(url(NODE_RPC_URL).as_str()).unwrap(), RPC_TIMEOUT_MS)
+}
+
+/// Returns the value of the environment variable `env`, or `default` if it is not set.
+fn url((env, default): (&str, &str)) -> String {
+    std::env::var(env)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or(default.into())
+}
+
+fn native_asset(funding_note: &Note) -> FungibleAsset {
+    funding_note
+        .assets()
+        .iter()
+        .find_map(Asset::as_fungible)
+        .expect("the funding note carries the native fee asset")
+}

@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       agglayer: ${{ steps.filter.outputs.agglayer }}
+      guardian: ${{ steps.filter.outputs.guardian }}
       integration: ${{ steps.filter.outputs.integration }}
       miden-bench: ${{ steps.filter.outputs.miden-bench }}
       test-node: ${{ steps.filter.outputs.test-node }}
@@ -340,6 +341,64 @@ jobs:
         with:
           name: allowlist-node-logs
           path: target/test-node/data/logs
+          if-no-files-found: warn
+          retention-days: 7
+
+  guardian-tests:
+    name: Guardian execution tests
+    runs-on: warp-ubuntu-latest-x64-8x
+    needs: [changes, build-test-node, install-test-node]
+    if: ${{ !cancelled() && needs.changes.outputs.guardian != 'false' && (needs.install-test-node.result == 'success' || (needs.build-test-node.result == 'success' && needs.build-test-node.outputs.cache-hit == 'true' && needs.install-test-node.result == 'skipped')) }}
+    steps:
+      - *update-ca-certificates
+      - name: Install protoc
+        run: sudo apt-get install --yes --no-install-recommends protobuf-compiler
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Cleanup large tools for build space
+        uses: ./.github/actions/cleanup-runner
+      - name: Install Rust
+        run: rustup update --no-self-update
+      - name: Add Rust Cache
+        uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
+        with:
+          shared-key: rust-integration-${{ runner.arch }}
+          prefix-key: ${{ env.RUST_CACHE_KEY }}
+          save-if: false
+      - name: Fetch test node binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-node-artifact
+          path: target/test-node/install
+      - name: Restore test node permissions
+        run: chmod +x target/test-node/install/bin/*
+      - name: Cache Guardian server
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: target/guardian/install
+          key: ${{ runner.os }}-${{ runner.arch }}-guardian-${{ hashFiles('scripts/start-guardian.sh') }}
+      - name: Build Guardian server
+        run: ./scripts/start-guardian.sh --install-only
+      - name: Start test node
+        run: make start-node-background
+      - name: Start Guardian
+        run: ./scripts/start-guardian.sh --background
+      - name: Run Guardian execution tests
+        run: cargo test -p miden-guarded-client --test guardian_execution -- --ignored
+      - name: Stop Guardian and test node
+        if: always()
+        run: |
+          ./scripts/stop-guardian.sh
+          make stop-node
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: guardian-logs
+          path: |
+            target/test-node/data/logs
+            target/guardian/data/server.log
           if-no-files-found: warn
           retention-days: 7
 

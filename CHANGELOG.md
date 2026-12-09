@@ -7,6 +7,7 @@
 * [FEATURE][rust] Added `Client::execute_for_summary`, which executes a transaction that needs signatures and returns the `TransactionSummary` to sign without changing the store. It returns `ClientError::NoSignaturesRequired` when the transaction needs no signatures ([#2820](https://github.com/0xMiden/rust-sdk/pull/2820)).
 * [FEATURE][rust] Added `Client::track_expected_output_notes`, which stores the output notes of a transaction that another party executes, so that sync commits them ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
 * [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which fails when the request has no explicit auth args or has an input note without an explicit authentication ([#2829](https://github.com/0xMiden/rust-sdk/pull/2829)).
+* [FEATURE][rust] Added the `miden-guarded-client` crate. `GuardedClient` manages one guarded multisig account: it submits signed transactions itself or asks Guardian to execute them, waits for the execution, and updates a locked private account with the Guardian state on sync. `GuardedClientBuilder` takes the client settings of `ClientBuilder`, the Guardian endpoint and the cosigner key, and registers a new account in Guardian or opens an existing one ([#2852](https://github.com/0xMiden/rust-sdk/pull/2852)).
 
 ### Fixes
 

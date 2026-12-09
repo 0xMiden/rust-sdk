@@ -5,6 +5,7 @@ members = [
   "bin/integration-tests",
   "bin/miden-bench",
   "bin/miden-cli",
+  "crates/guarded-client",
   "crates/proto",
   "crates/rust-client",
   "crates/sqlite-store",
@@ -70,9 +71,11 @@ miden-processor       = { default-features = false, version = "0.36" }
 anyhow             = { default-features = false, version = "1.0" }
 assert_cmd         = { version = "2.0" }
 async-trait        = { version = "0.1" }
+base64             = { version = "0.22" }
 chrono             = { version = "0.4" }
 clap               = { version = "4.5" }
 comfy-table        = { version = "7.1" }
+hex                = { version = "0.4" }
 miette             = { features = ["fancy"], version = "7.6" }
 predicates         = { version = "3.0" }
 prost              = { default-features = false, version = "0.14" }
@@ -91,6 +94,8 @@ thiserror          = { default-features = false, version = "2.0" }
 tokio              = { features = ["macros", "rt-multi-thread"], version = "1.48" }
 toml               = { version = "0.9" }
 tonic              = { default-features = false, version = "0.14" }
+tonic-prost        = { version = "0.14" }
+tonic-prost-build  = { version = "0.14" }
 tracing            = { version = "0.1" }
 tracing-subscriber = { default-features = false, version = "0.3" }
 uuid               = { version = "1.10" }

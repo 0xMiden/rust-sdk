@@ -12,8 +12,9 @@ use miden_protocol::block::account_tree::{AccountIdKey, AccountWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrDelta, PartialMmr};
-use miden_protocol::note::{NoteId, NoteTag, Nullifier};
+use miden_protocol::note::{NoteId, NoteTag, NoteType, Nullifier};
 use miden_protocol::protocol_config::ProtocolConfig;
+use miden_protocol::transaction::{RawOutputNote, TransactionId};
 use tracing::info;
 
 use super::account_update_tracker::AccountUpdateTracker;
@@ -26,7 +27,7 @@ use super::{
     TransactionUpdateTracker,
 };
 use crate::ClientError;
-use crate::note::{NoteConsumption, NoteUpdateTracker};
+use crate::note::{NoteConsumption, NoteUpdateTracker, is_fee_note};
 use crate::rpc::domain::account::{
     AccountDetails,
     AccountFetch,
@@ -284,16 +285,17 @@ impl StateSync {
     /// 1. Fetch sync data from the node (MMR delta, note inclusions, transactions).
     /// 2. Update account states (fetch updated public accounts, flag mismatched private ones).
     /// 3. Screen note inclusions via the configured [`OnNoteReceived`] callback.
-    /// 4. Process transaction inclusions (commit local txs, record external consumers, discard
-    ///    stale/expired txs, commit output notes).
+    /// 4. Process transaction inclusions (commit local txs, record the external txs of tracked
+    ///    accounts, discard stale/expired txs, commit output notes).
     /// 5. Recover the public notes a tracked account consumed but the client never tracked.
-    /// 6. Detect consumed notes via nullifier sync (optional, see
+    /// 6. Recover the public output notes of the external txs of tracked accounts.
+    /// 7. Detect consumed notes via nullifier sync (optional, see
     ///    [`Self::disable_nullifier_sync`]).
-    /// 7. Advance the partial MMR to the chain tip and track the screened blocks that still hold an
+    /// 8. Advance the partial MMR to the chain tip and track the screened blocks that still hold an
     ///    unspent note.
     ///
-    /// Steps 1-2 are [`Self::fetch_state`], 3-5 [`Self::derive_state_updates`], 6
-    /// [`Self::fetch_nullifiers`] and 7 [`Self::build_update`]; each can be driven separately.
+    /// Steps 1-2 are [`Self::fetch_state`], 3-6 [`Self::derive_state_updates`], 7
+    /// [`Self::fetch_nullifiers`] and 8 [`Self::build_update`]; each can be driven separately.
     pub async fn sync_state(
         &self,
         current_block_header: &BlockHeader,
@@ -399,8 +401,9 @@ impl StateSync {
     /// Turns the node's raw response into note and transaction updates.
     ///
     /// Discards the local transactions the node superseded, screens the received notes for
-    /// relevance, applies the transaction inclusions, and recovers the public notes the tracked
-    /// accounts consumed, fetching those by id.
+    /// relevance, applies the transaction inclusions, recovers the public notes the tracked
+    /// accounts consumed, and recovers the public output notes of their external transactions. It
+    /// fetches the recovered notes by id.
     pub async fn derive_state_updates(
         &self,
         chain_sync_data: &mut ChainSyncData,
@@ -437,6 +440,12 @@ impl StateSync {
         )?;
 
         self.recover_consumed_public_notes(note_updates, &advance.transactions).await?;
+        self.recover_external_output_notes(
+            note_updates,
+            transaction_updates,
+            &advance.transactions,
+        )
+        .await?;
 
         Ok(())
     }
@@ -615,6 +624,75 @@ impl StateSync {
                     .into());
                 },
             }
+        }
+
+        Ok(())
+    }
+
+    /// Stores the public output notes of the transactions that another party executed for a tracked
+    /// account. Fetches the body of each note that the client does not track by id, stores it as a
+    /// committed output note, and adds it to the output notes of the transaction record.
+    ///
+    /// The client cannot get the details of a private note from the node, so it skips private
+    /// notes. It also skips the kernel fee note, which is a bearer note for the batch builder.
+    async fn recover_external_output_notes(
+        &self,
+        note_updates: &mut NoteUpdateTracker,
+        transaction_updates: &mut TransactionUpdateTracker,
+        transactions: &[RpcTransactionRecord],
+    ) -> Result<(), ClientError> {
+        let mut recoverable_output_notes: BTreeMap<NoteId, (TransactionId, &CommittedNote)> =
+            BTreeMap::new();
+        for transaction in transactions {
+            let transaction_id = transaction.transaction_header.id();
+            if !transaction_updates.is_external(transaction_id) {
+                continue;
+            }
+            for committed_note in &transaction.output_notes {
+                let note_id = *committed_note.note_id();
+                if committed_note.metadata().note_type() == NoteType::Public
+                    && !note_updates.tracks_note(note_id)
+                {
+                    recoverable_output_notes.insert(note_id, (transaction_id, committed_note));
+                }
+            }
+        }
+
+        let note_ids: Vec<NoteId> = recoverable_output_notes.keys().copied().collect();
+        if note_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut notes_by_transaction: BTreeMap<TransactionId, Vec<RawOutputNote>> = BTreeMap::new();
+        for fetched in self.rpc_api.get_notes_by_id(&note_ids).await? {
+            let note = match fetched {
+                FetchedNote::Public(note, _) => note,
+                FetchedNote::Private(note_id, ..) => {
+                    return Err(RpcError::InvalidResponse(format!(
+                        "node returned private note {note_id} for a public output note"
+                    ))
+                    .into());
+                },
+            };
+            // The ID commits to the note body, so a body with a requested ID is the body that the
+            // transaction created.
+            let Some((transaction_id, committed_note)) = recoverable_output_notes.get(&note.id())
+            else {
+                continue;
+            };
+            let raw_note = RawOutputNote::Full(note.clone());
+            if is_fee_note(&raw_note) {
+                continue;
+            }
+
+            let mut record = OutputNoteRecord::from_full_note(note, committed_note.block_num());
+            record.inclusion_proof_received(committed_note.inclusion_proof().clone())?;
+            note_updates.insert_committed_output_note(record);
+            notes_by_transaction.entry(*transaction_id).or_default().push(raw_note);
+        }
+
+        for (transaction_id, notes) in notes_by_transaction {
+            transaction_updates.add_output_notes(transaction_id, notes)?;
         }
 
         Ok(())

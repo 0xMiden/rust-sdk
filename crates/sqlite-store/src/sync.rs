@@ -5,6 +5,7 @@ use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
 use miden_client_core::sync::{NoteTagRecord, NoteTagSource, PublicAccountUpdate, StateSyncUpdate};
+use miden_client_core::transaction::TransactionOrigin;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::address::Address;
@@ -18,7 +19,7 @@ use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::note::apply_note_updates_tx;
 use crate::settings::protocol_config_key;
 use crate::sql_error::SqlResultExt;
-use crate::transaction::upsert_transaction_record;
+use crate::transaction::{remove_transactions_tx, upsert_transaction_record};
 use crate::{insert_sql, proto, subst, with_write_tx};
 
 impl SqliteStore {
@@ -164,6 +165,7 @@ impl SqliteStore {
                 remove_note_tag_tx(db_tx, tag)?;
             }
 
+            remove_transactions_tx(db_tx, transaction_updates.replaced_ids())?;
             for transaction_record in transaction_updates
                 .committed_transactions()
                 .chain(transaction_updates.discarded_transactions())
@@ -171,9 +173,11 @@ impl SqliteStore {
                 upsert_transaction_record(db_tx, transaction_record)?;
             }
 
-            // Remove the accounts that are originated from the discarded transactions
+            // Remove the accounts that are originated from the discarded transactions. An external
+            // transaction does not change the local account, so it has no account state to remove.
             let discarded_states: Vec<(AccountId, Word)> = transaction_updates
                 .discarded_transactions()
+                .filter(|tx| tx.details.origin == TransactionOrigin::Local)
                 .map(|tx| (tx.details.account_id, tx.details.final_account_state))
                 .collect();
 

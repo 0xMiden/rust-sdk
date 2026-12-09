@@ -19,6 +19,7 @@ use miden_client::transaction::{
     BatchStoreUpdate,
     LocalTransactionProver,
     PaymentNoteDescription,
+    TransactionOrigin,
     TransactionRequestBuilder,
     TransactionStoreUpdate,
 };
@@ -846,20 +847,27 @@ async fn indeterminate_batch_submission_is_retryable_with_the_attached_payload()
     let ids: BTreeSet<_> = submission.transaction_ids().collect();
     assert_eq!(ids.len(), 2, "the payload must expose one distinct id per transaction");
 
-    // Nothing was recorded, so the payload is all the caller has left to work with.
-    assert!(client.get_transactions(TransactionFilter::All).await.unwrap().is_empty());
+    // No transaction of the batch was recorded, so the payload is all the caller has left to work
+    // with. The store holds only the chain transactions that created the account.
+    let stored = client.get_transactions(TransactionFilter::All).await.unwrap();
+    assert!(
+        stored.iter().all(|record| record.details.origin == TransactionOrigin::External
+            && !ids.contains(&record.id))
+    );
 
     Box::pin(client.retry_proven_batch(&submission))
         .await
         .expect("the attached payload must be enough to submit again");
 
-    // A retry the node accepted records the batch, so the ids the payload handed over are the ones
-    // now in the store. Nothing else can write them: they have no record until this point.
+    // A retry the node accepted records the batch, so the ids the payload handed over are the local
+    // transactions now in the store. Nothing else can write them: they have no record until this
+    // point.
     let recorded: BTreeSet<_> = client
         .get_transactions(TransactionFilter::All)
         .await
         .unwrap()
         .iter()
+        .filter(|tx| tx.details.origin == TransactionOrigin::Local)
         .map(|tx| tx.id)
         .collect();
     assert_eq!(recorded, ids, "the retry must record exactly the payload's transactions");

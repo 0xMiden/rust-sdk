@@ -24,6 +24,7 @@ use miden_client::transaction::{
     LocalTransactionProver,
     ProvenTransaction,
     TransactionExecutorError,
+    TransactionOrigin,
     TransactionProver,
     TransactionProverError,
     TransactionRequest,
@@ -38,10 +39,14 @@ use miden_debug::{DapClient, DapConfig, DapStopReason};
 use miden_protocol::account::{
     Account,
     AccountBuilder,
+    AccountCodePatch,
     AccountComponent,
     AccountComponentMetadata,
+    AccountDelta,
     AccountId,
+    AccountStoragePatch,
     AccountType,
+    AccountVaultDelta,
     PartialAccount,
     PartialStorage,
     StorageMap,
@@ -58,7 +63,15 @@ use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
     ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
 };
-use miden_protocol::transaction::RawOutputNote;
+use miden_protocol::transaction::{
+    InputNotes,
+    RawOutputNote,
+    RawOutputNotes,
+    TransactionId,
+    TransactionLogs,
+    TransactionSummary,
+    TransactionSummaryUserParams,
+};
 use miden_protocol::{Felt, Word};
 use miden_standards::account::AccountBuilderSchemaCommitmentExt;
 use miden_standards::account::auth::Approver;
@@ -1272,8 +1285,38 @@ async fn execute_for_summary_rejects_a_transaction_that_needs_no_signatures() {
     assert!(matches!(err, ClientError::NoSignaturesRequired));
 }
 
+// EXTERNAL TRANSACTIONS
+// ================================================================================================
+
+/// Returns a summary of a transaction of `account_id` that creates `output_notes`. The commitment
+/// of the summary depends on `salt`.
+fn external_summary(
+    account_id: AccountId,
+    output_notes: Vec<RawOutputNote>,
+    salt: u32,
+) -> TransactionSummary {
+    let delta = AccountDelta::new(
+        account_id,
+        AccountStoragePatch::default(),
+        AccountVaultDelta::default(),
+        AccountCodePatch::default(),
+        Felt::ZERO,
+    )
+    .unwrap();
+    TransactionSummary::new(
+        delta,
+        InputNotes::new(vec![]).unwrap(),
+        RawOutputNotes::new(output_notes).unwrap(),
+        BlockNumber::from(salt),
+        Word::empty(),
+        10,
+        TransactionSummaryUserParams::default(),
+        TransactionLogs::default(),
+    )
+}
+
 #[tokio::test]
-async fn track_expected_output_notes_skips_the_fee_note_and_the_tracked_notes() {
+async fn track_pending_transaction_stores_the_record_and_its_output_notes() {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
     let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
     let tracked = client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap().1;
@@ -1303,12 +1346,31 @@ async fn track_expected_output_notes_skips_the_fee_note_and_the_tracked_notes() 
         fee_recipient,
     );
 
-    client
-        .track_expected_output_notes(
-            [tracked.clone(), expected.clone(), fee_note.clone()].map(RawOutputNote::Full),
-        )
-        .await
-        .unwrap();
+    let account_commitment = client.account_reader(faucet.id()).commitment().await.unwrap();
+    let summary = external_summary(
+        faucet.id(),
+        [tracked.clone(), expected.clone(), fee_note.clone()]
+            .map(RawOutputNote::Full)
+            .to_vec(),
+        1,
+    );
+    client.track_pending_transaction(&summary).await.unwrap();
+
+    let placeholder_id = TransactionId::from_raw(summary.to_commitment());
+    let records = client.get_transactions(TransactionFilter::Uncommitted).await.unwrap();
+    assert!(matches!(
+        records.as_slice(),
+        [record] if record.id == placeholder_id
+            && record.status == TransactionStatus::Pending
+            && record.details.origin == TransactionOrigin::External
+            && record.details.init_account_state == account_commitment
+            && record.details.final_account_state == Word::empty()
+    ));
+    assert_eq!(
+        client.get_account(faucet.id()).await.unwrap().unwrap().to_commitment(),
+        account_commitment,
+        "tracking an external transaction must not change the account"
+    );
 
     let stored = |note: &Note| client.get_output_notes(NoteFilter::List(vec![note.id()]));
     let expected_records = stored(&expected).await.unwrap();
@@ -1319,4 +1381,123 @@ async fn track_expected_output_notes_skips_the_fee_note_and_the_tracked_notes() 
     let tracked_records = stored(&tracked).await.unwrap();
     assert!(matches!(tracked_records.as_slice(), [record] if record.is_committed()));
     assert!(stored(&fee_note).await.unwrap().is_empty());
+
+    // Only one transaction can commit from an account state, so a second pending transaction from
+    // the same state replaces the first.
+    let replacement = external_summary(faucet.id(), vec![], 2);
+    client.track_pending_transaction(&replacement).await.unwrap();
+    let records = client.get_transactions(TransactionFilter::Uncommitted).await.unwrap();
+    assert!(matches!(
+        records.as_slice(),
+        [record] if record.id == TransactionId::from_raw(replacement.to_commitment())
+    ));
+}
+
+/// Sync records the transactions that another client executes for a tracked account, with the
+/// public output notes that the node serves.
+#[tokio::test]
+async fn sync_records_the_external_transactions_of_tracked_accounts() {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Public).await.unwrap();
+    // The first transaction of the faucet puts it on chain, so the observer can import it.
+    client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap();
+    rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+
+    let mut observer = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api.clone())).await.build().await.unwrap(),
+    );
+    observer.sync_state().await.unwrap();
+    observer.import_account_by_id(faucet.id()).await.unwrap();
+
+    let (public_tx, public_note) =
+        client.mint_note(wallet.id(), faucet.id(), NoteType::Public).await.unwrap();
+    let (private_tx, private_note) =
+        client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap();
+    rpc_api.prove_block();
+    observer.sync_state().await.unwrap();
+
+    let records = observer
+        .get_transactions(TransactionFilter::Ids(vec![public_tx, private_tx]))
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert!(matches!(record.status, TransactionStatus::Committed { .. }));
+        assert_eq!(record.details.origin, TransactionOrigin::External);
+        assert_eq!(record.details.account_id, faucet.id());
+    }
+
+    let output_note_ids = |id: TransactionId| -> Vec<_> {
+        let record = records.iter().find(|record| record.id == id).unwrap();
+        record.details.output_notes.iter().map(RawOutputNote::id).collect()
+    };
+    assert_eq!(output_note_ids(public_tx), vec![public_note.id()]);
+    assert!(output_note_ids(private_tx).is_empty());
+
+    let public_records = observer
+        .get_output_notes(NoteFilter::List(vec![public_note.id()]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        public_records.as_slice(),
+        [record] if matches!(record.state(), OutputNoteState::CommittedFull { .. })
+    ));
+    assert!(
+        observer
+            .get_output_notes(NoteFilter::List(vec![private_note.id()]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Sync identifies a pending external transaction on chain by its account and initial state. The
+/// record takes the transaction ID, and the expected private note commits.
+#[tokio::test]
+async fn sync_commits_a_pending_external_transaction_under_its_chain_id() {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Public).await.unwrap();
+    client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap();
+    rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+
+    let mut observer = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api.clone())).await.build().await.unwrap(),
+    );
+    observer.sync_state().await.unwrap();
+    observer.import_account_by_id(faucet.id()).await.unwrap();
+
+    let request = TransactionRequestBuilder::new()
+        .build_mint_fungible_asset(
+            FungibleAsset::new(faucet.id(), 5u64).unwrap(),
+            wallet.id(),
+            NoteType::Private,
+            client.rng(),
+        )
+        .unwrap();
+    let private_note = request.expected_output_own_notes().pop().unwrap();
+    let summary = external_summary(faucet.id(), vec![RawOutputNote::Full(private_note.clone())], 1);
+    observer.track_pending_transaction(&summary).await.unwrap();
+    let placeholder_id = TransactionId::from_raw(summary.to_commitment());
+
+    let tx_id = Box::pin(client.submit_new_transaction(faucet.id(), request)).await.unwrap();
+    rpc_api.prove_block();
+    observer.sync_state().await.unwrap();
+
+    let records = observer.get_transactions(TransactionFilter::All).await.unwrap();
+    assert!(records.iter().all(|record| record.id != placeholder_id));
+    let record = records.iter().find(|record| record.id == tx_id).unwrap();
+    assert!(matches!(record.status, TransactionStatus::Committed { .. }));
+    assert_eq!(record.details.origin, TransactionOrigin::External);
+    assert_eq!(
+        record.details.final_account_state,
+        observer.get_account(faucet.id()).await.unwrap().unwrap().to_commitment()
+    );
+
+    let note_records = observer
+        .get_output_notes(NoteFilter::List(vec![private_note.id()]))
+        .await
+        .unwrap();
+    assert!(matches!(note_records.as_slice(), [note] if note.is_committed()));
 }

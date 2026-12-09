@@ -51,7 +51,7 @@ enum DiscardCause {
   DISCARD_CAUSE_SUPERSEDED = 5;
 }
 
-// Facts about a transaction the client executed.
+// Facts about a transaction the client tracks.
 message TransactionDetails {
   account.AccountId account_id = 1;
   primitives.Word init_account_state = 2;
@@ -63,6 +63,15 @@ message TransactionDetails {
   blockchain.BlockNumber expiration_block_num = 8;
   // Time at which the client created the transaction, in seconds since the Unix epoch.
   uint64 creation_timestamp = 9;
+  // Whether the client or another party executes the transaction. A message without the field is a
+  // transaction that the client executes.
+  TransactionOrigin origin = 10;
+}
+
+// Whether the client or another party executes a transaction.
+enum TransactionOrigin {
+  TRANSACTION_ORIGIN_LOCAL = 0;
+  TRANSACTION_ORIGIN_EXTERNAL = 1;
 }
 
 // A transaction that an account can execute.

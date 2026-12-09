@@ -5,10 +5,11 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_client_core::store::{TransactionFilter, TransactionFilterQuery};
+use miden_client_core::store::{OutputNoteRecord, TransactionFilter, TransactionFilterQuery};
 use miden_client_core::transaction::{
     BatchStoreUpdate,
     TransactionDetails,
+    TransactionOrigin,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,
@@ -29,7 +30,7 @@ use miden_protocol::{Felt, Word};
 use rusqlite::{Connection, ToSql, Transaction, params};
 
 use super::SqliteStore;
-use super::note::apply_note_updates_tx;
+use super::note::{apply_note_updates_tx, insert_output_notes_tx};
 use super::sync::add_note_tag_tx;
 use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::sql_error::SqlResultExt;
@@ -122,7 +123,7 @@ fn transaction_query_to_sql(query: &TransactionFilterQuery) -> (String, Vec<Box<
 impl SqliteStore {
     /// Retrieves tracked transactions, filtered by [`TransactionFilter`].
     pub fn get_transactions(
-        conn: &mut Connection,
+        conn: &Connection,
         filter: &TransactionFilter,
     ) -> Result<Vec<TransactionRecord>, StoreError> {
         let (query, params) = transaction_filter_to_query(filter)?;
@@ -218,6 +219,39 @@ impl SqliteStore {
             .collect::<Result<Vec<TransactionLog>, StoreError>>()?;
 
         TransactionLogs::new(logs).map(Some).map_err(|err| invalid_logs(&err))
+    }
+
+    /// Inserts the pending record of a transaction that another party executes, and its output
+    /// notes.
+    ///
+    /// The record replaces the pending external records of the same account and initial account
+    /// state, because only one transaction can commit from an account state.
+    pub(crate) fn insert_pending_transaction(
+        conn: &mut Connection,
+        transaction: &TransactionRecord,
+        output_notes: &[OutputNoteRecord],
+    ) -> Result<(), StoreError> {
+        with_write_tx(conn, |tx| {
+            let replaced_ids: Vec<TransactionId> =
+                Self::get_transactions(tx, &TransactionFilter::Uncommitted)?
+                    .into_iter()
+                    .filter(|pending| {
+                        pending.id != transaction.id
+                            && pending.details.origin == TransactionOrigin::External
+                            && pending.details.account_id == transaction.details.account_id
+                            && pending.details.init_account_state
+                                == transaction.details.init_account_state
+                    })
+                    .map(|pending| pending.id)
+                    .collect();
+
+            let mut transaction = transaction.clone();
+            transaction.details.creation_timestamp = super::current_timestamp_u64();
+
+            remove_transactions_tx(tx, &replaced_ids)?;
+            upsert_transaction_record(tx, &transaction)?;
+            insert_output_notes_tx(tx, output_notes)
+        })
     }
 
     /// Inserts a transaction and updates the current state based on the `tx_result` changes.
@@ -320,6 +354,7 @@ impl SqliteStore {
             submission_height,
             expiration_block_num: executed_transaction.expiration_block_num(),
             creation_timestamp: super::current_timestamp_u64(),
+            origin: TransactionOrigin::Local,
         };
 
         let transaction_record = TransactionRecord::new(
@@ -368,6 +403,23 @@ pub(crate) fn upsert_transaction_record(
     )
     .into_store_error()?;
 
+    Ok(())
+}
+
+/// Removes the transactions with the given IDs. An ID that the store does not hold is skipped.
+pub(crate) fn remove_transactions_tx(
+    tx: &Transaction<'_>,
+    transaction_ids: &[TransactionId],
+) -> Result<(), StoreError> {
+    if transaction_ids.is_empty() {
+        return Ok(());
+    }
+
+    tx.execute(
+        "DELETE FROM transactions WHERE id IN rarray(?)",
+        params![blob_array(transaction_ids.iter().map(TransactionId::as_bytes))],
+    )
+    .into_store_error()?;
     Ok(())
 }
 
@@ -453,6 +505,7 @@ mod tests {
     use miden_client_core::transaction::{
         DiscardCause,
         TransactionDetails,
+        TransactionOrigin,
         TransactionRecord,
         TransactionStatus,
         TransactionStatusVariant,
@@ -500,6 +553,7 @@ mod tests {
             submission_height: BlockNumber::from(BLOCK_NUM),
             expiration_block_num: BlockNumber::from(BLOCK_NUM + 1),
             creation_timestamp,
+            origin: TransactionOrigin::Local,
         };
 
         let id = TransactionId::from_raw([Felt::new_unchecked(index), ZERO, ZERO, ZERO].into());
@@ -642,10 +696,10 @@ mod tests {
         let discarded =
             create_transaction_record(3, TransactionStatus::Discarded(DiscardCause::Expired));
 
-        let mut conn = create_test_connection(&[pending.clone(), committed, discarded]);
+        let conn = create_test_connection(&[pending.clone(), committed, discarded]);
 
         let records =
-            SqliteStore::get_transactions(&mut conn, &TransactionFilter::Uncommitted).unwrap();
+            SqliteStore::get_transactions(&conn, &TransactionFilter::Uncommitted).unwrap();
 
         let ids: Vec<_> = records.iter().map(|record| record.id).collect();
         assert_eq!(ids, vec![pending.id]);

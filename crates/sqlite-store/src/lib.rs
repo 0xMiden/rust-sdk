@@ -259,6 +259,17 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn insert_pending_transaction(
+        &self,
+        transaction: TransactionRecord,
+        output_notes: Vec<OutputNoteRecord>,
+    ) -> Result<(), StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::insert_pending_transaction(conn, &transaction, &output_notes)
+        })
+        .await
+    }
+
     async fn apply_transaction(&self, tx_update: TransactionStoreUpdate) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| SqliteStore::apply_transaction(conn, &tx_update))
             .await
@@ -314,12 +325,6 @@ impl Store for SqliteStore {
     async fn upsert_input_notes(&self, notes: &[InputNoteRecord]) -> Result<(), StoreError> {
         let notes = notes.to_vec();
         self.interact_with_connection(move |conn| SqliteStore::upsert_input_notes(conn, &notes))
-            .await
-    }
-
-    async fn upsert_output_notes(&self, notes: &[OutputNoteRecord]) -> Result<(), StoreError> {
-        let notes = notes.to_vec();
-        self.interact_with_connection(move |conn| SqliteStore::upsert_output_notes(conn, &notes))
             .await
     }
 

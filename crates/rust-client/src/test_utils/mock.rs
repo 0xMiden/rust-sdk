@@ -394,7 +394,8 @@ impl MockRpcApi {
         account_ids: &[AccountId],
     ) -> Vec<TransactionRecord> {
         let mut transactions = Vec::new();
-        for block in self.mock_chain.read().proven_blocks() {
+        let mock_chain = self.mock_chain.read();
+        for block in mock_chain.proven_blocks() {
             let block_number = block.header().block_num();
             if block_number < block_from || block_number > block_to {
                 continue;
@@ -408,12 +409,26 @@ impl MockRpcApi {
                 }
 
                 let erased_output_notes = self.erased_notes.read().clone();
+                // Mirror the node: it sends each output note of the transaction that the block
+                // holds with its inclusion proof. An erased note is not in the block.
+                let output_notes = transaction_header
+                    .output_notes()
+                    .iter()
+                    .filter_map(|header| mock_chain.committed_notes().get(&header.id()))
+                    .map(|note| {
+                        CommittedNote::new(
+                            note.id(),
+                            *note.metadata(),
+                            note.inclusion_proof().clone(),
+                        )
+                    })
+                    .collect();
 
                 transactions.push(TransactionRecord::new(
                     block_number,
                     u32::try_from(transaction_index).expect("block transaction count fits in u32"),
                     transaction_header.clone(),
-                    vec![],
+                    output_notes,
                     erased_output_notes,
                     vec![],
                 ));

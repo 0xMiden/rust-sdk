@@ -323,6 +323,16 @@ impl NoteUpdateTracker {
         self.output_notes.insert(note_id, TrackedNote::new(note, None));
     }
 
+    /// Inserts a committed output note that the client did not track. The store inserts the note.
+    pub(crate) fn insert_committed_output_note(&mut self, note: OutputNoteRecord) {
+        let note_id = note.id();
+        if let Some(nullifier) = note.nullifier() {
+            self.output_notes_by_nullifier.insert(nullifier, note_id);
+        }
+        self.output_notes
+            .insert(note_id, TrackedNote::new(note, Some(NoteUpdateType::Insert)));
+    }
+
     /// Inserts the new public note data into the tracker. This method doesn't check the relevance
     /// of the note, so it should only be used for notes that are guaranteed to be relevant to the
     /// client.

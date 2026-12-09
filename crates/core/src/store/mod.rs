@@ -159,6 +159,21 @@ pub trait Store: Send + Sync {
         batch_update: BatchStoreUpdate,
     ) -> Result<(), StoreError>;
 
+    /// Inserts the pending record of a transaction that another party executes, and its output
+    /// notes, atomically.
+    ///
+    /// The store does not change the account of the transaction. The record replaces every pending
+    /// record with the
+    /// [`TransactionOrigin::External`](crate::transaction::TransactionOrigin::External) origin that
+    /// has the same account and initial account state, because only one transaction can commit from
+    /// an account state. A stored output note with the same ID is replaced. The store sets the
+    /// creation time of the record.
+    async fn insert_pending_transaction(
+        &self,
+        transaction: TransactionRecord,
+        output_notes: Vec<OutputNoteRecord>,
+    ) -> Result<(), StoreError>;
+
     // NOTES
     // --------------------------------------------------------------------------------------------
 
@@ -212,10 +227,6 @@ pub trait Store: Send + Sync {
     /// Inserts the provided input notes into the database. If a note with the same ID already
     /// exists, it will be replaced.
     async fn upsert_input_notes(&self, notes: &[InputNoteRecord]) -> Result<(), StoreError>;
-
-    /// Inserts the provided output notes into the database. If a note with the same ID already
-    /// exists, it will be replaced.
-    async fn upsert_output_notes(&self, notes: &[OutputNoteRecord]) -> Result<(), StoreError>;
 
     /// Returns the note script associated with the given root.
     async fn get_note_script(&self, script_root: Word) -> Result<NoteScript, StoreError>;

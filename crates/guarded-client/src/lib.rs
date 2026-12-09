@@ -191,8 +191,9 @@ where
     /// Asks Guardian to execute, prove and submit the proposal with `summary`, after the cosigners
     /// signed it.
     ///
-    /// The client stores the output notes of `summary` as expected notes, so that sync commits them
-    /// when Guardian commits the transaction.
+    /// The client tracks the transaction as a pending transaction and stores the output notes of
+    /// `summary` as expected notes. Sync commits the transaction and the notes when Guardian
+    /// commits the transaction (see [`Client::track_pending_transaction`]).
     ///
     /// # Errors
     ///
@@ -215,11 +216,8 @@ where
 
         let execution = self.guardian.execute_delta_proposal(summary.to_commitment()).await?;
         // Guardian executes the proposal in the background, so a failure shows only later. If the
-        // execution fails, the notes stay expected, like the output notes of a discarded
-        // transaction.
-        self.client
-            .track_expected_output_notes(summary.output_notes().iter().cloned())
-            .await?;
+        // execution fails, sync discards the pending transaction like a local transaction.
+        self.client.track_pending_transaction(summary).await?;
 
         Ok(execution)
     }
@@ -272,28 +270,30 @@ where
     /// Syncs the client with the network, and then updates a locked account with the state that
     /// Guardian holds.
     ///
-    /// Before the sync with the node, the client tracks the output notes of the transactions that
-    /// Guardian committed after the account state in the store, so that the sync commits them. A
-    /// cosigner that did not ask for the execution gets the notes this way.
+    /// Before the sync with the node, the client tracks the transactions that Guardian committed
+    /// after the account state in the store as one pending transaction with their merged summary.
+    /// Sync commits the first of these transactions under that record, and commits the output notes
+    /// of all of them. A cosigner that did not ask for the execution gets the private output notes
+    /// this way.
     ///
     /// Sync locks a private account when another party commits a transaction of the account, for
     /// example Guardian. The client accepts the Guardian state only if its commitment is the
     /// on-chain commitment at the sync height.
     ///
-    /// The store keeps the sync with the node also when a Guardian step fails, so a later sync
-    /// can retry the failed step. For example, the Guardian state can be ahead of the chain at the
-    /// sync height ([`miden_client::ClientError::AccountCommitmentMismatch`]).
+    /// The store keeps the sync with the node also when a Guardian step fails, so a later sync can
+    /// retry the failed step. For example, the Guardian state can be ahead of the chain at the sync
+    /// height ([`miden_client::ClientError::AccountCommitmentMismatch`]).
     ///
     /// # Errors
     ///
     /// - Returns [`GuardedClientError::Client`] if the sync with the node fails, or if the Guardian
     ///   state does not match the on-chain commitment of the account.
-    /// - Returns the Guardian error if tracking the output notes of the Guardian transactions or
+    /// - Returns the Guardian error if tracking the Guardian transactions or
     ///   fetching the Guardian state fails, after the sync with the node.
     pub async fn sync(&mut self) -> Result<SyncSummary, GuardedClientError> {
-        let tracked_output_notes = self.track_guardian_output_notes().await;
+        let tracked_transactions = self.track_guardian_transactions().await;
         let sync = self.client.sync_state().await?;
-        tracked_output_notes?;
+        tracked_transactions?;
 
         let (_, status) = self
             .client
@@ -307,14 +307,12 @@ where
         Ok(sync)
     }
 
-    /// Tracks the output notes of the transactions that Guardian committed after the account state
-    /// in the store.
-    async fn track_guardian_output_notes(&mut self) -> Result<(), GuardedClientError> {
+    /// Tracks the transactions that Guardian committed after the account state in the store as one
+    /// pending transaction.
+    async fn track_guardian_transactions(&mut self) -> Result<(), GuardedClientError> {
         let nonce = self.account().await?.nonce().as_canonical_u64();
         if let Some(summary) = self.guardian.get_delta_since(nonce).await? {
-            self.client
-                .track_expected_output_notes(summary.output_notes().iter().cloned())
-                .await?;
+            self.client.track_pending_transaction(&summary).await?;
         }
         Ok(())
     }

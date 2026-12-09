@@ -135,6 +135,7 @@ pub use miden_client_core::transaction::{
     BatchStoreUpdate,
     DiscardCause,
     TransactionDetails,
+    TransactionOrigin,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,
@@ -377,6 +378,90 @@ where
             Ok(_) => Err(ClientError::NoSignaturesRequired),
             Err(err) => Err(err),
         }
+    }
+
+    /// Tracks the transaction with `summary`, which another party executes, as a pending
+    /// transaction.
+    ///
+    /// The client stores a pending record of the transaction and stores its output notes as
+    /// expected notes. It does not change the account. The initial account state of the record is
+    /// the account state in the store, so the account must be up to date. Sync identifies the
+    /// transaction on chain by its account and its initial account state. Then it commits the
+    /// record under the transaction ID, and commits the output notes. If the transaction does not
+    /// commit, sync discards the record like a local transaction. The output notes stay expected.
+    ///
+    /// The record replaces a pending record of another external transaction from the same account
+    /// state. The client does not store the kernel fee note, and it does not change the output
+    /// notes that the store already tracks.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account of
+    ///   `summary`.
+    pub async fn track_pending_transaction(
+        &mut self,
+        summary: &TransactionSummary,
+    ) -> Result<(), ClientError> {
+        let account_id = summary.account_delta().id();
+        let (account, _) = self
+            .store
+            .get_account_header(account_id)
+            .await?
+            .ok_or(ClientError::AccountDataNotFound(account_id))?;
+        let sync_height = self.store.get_sync_height().await?;
+
+        let notes: Vec<RawOutputNote> = summary
+            .output_notes()
+            .iter()
+            .filter(|note| !is_fee_note(note))
+            .cloned()
+            .collect();
+        let note_ids = notes.iter().map(RawOutputNote::id).collect();
+        let tracked: BTreeSet<NoteId> = self
+            .store
+            .get_output_notes(NoteFilter::List(note_ids))
+            .await?
+            .iter()
+            .map(OutputNoteRecord::id)
+            .collect();
+        let output_notes = notes
+            .into_iter()
+            .filter(|note| !tracked.contains(&note.id()))
+            .map(|note| OutputNoteRecord::try_from_output_note(note, sync_height))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // An expiration delta of 0 means that the transaction sets no expiration.
+        let expiration_block_num = match summary.expiration_delta() {
+            0 => BlockNumber::from(u32::MAX),
+            delta => summary.block_number() + u32::from(delta),
+        };
+        let details = TransactionDetails {
+            account_id,
+            init_account_state: account.to_commitment(),
+            final_account_state: Word::empty(),
+            input_note_nullifiers: summary
+                .input_notes()
+                .iter()
+                .map(|note| note.note().nullifier().as_word())
+                .collect(),
+            output_notes: summary.output_notes().clone(),
+            block_num: summary.block_number(),
+            submission_height: sync_height,
+            expiration_block_num,
+            // The store sets the creation time.
+            creation_timestamp: 0,
+            origin: TransactionOrigin::External,
+        };
+        // The summary commitment identifies the transaction until sync finds its ID on chain.
+        let record = TransactionRecord::new(
+            TransactionId::from_raw(summary.to_commitment()),
+            details,
+            None,
+            TransactionStatus::Pending,
+        );
+
+        self.store.insert_pending_transaction(record, output_notes).await?;
+        Ok(())
     }
 
     /// Returns the block header at the client's current sync height and a partial blockchain

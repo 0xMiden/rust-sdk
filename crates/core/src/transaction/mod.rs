@@ -4,6 +4,7 @@ mod record;
 pub use record::{
     DiscardCause,
     TransactionDetails,
+    TransactionOrigin,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,

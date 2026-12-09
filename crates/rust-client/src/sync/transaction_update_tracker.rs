@@ -1,14 +1,28 @@
 use alloc::collections::BTreeMap;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::Nullifier;
-use miden_protocol::transaction::{TransactionHeader, TransactionId};
+use miden_protocol::transaction::{
+    RawOutputNote,
+    RawOutputNotes,
+    TransactionHeader,
+    TransactionId,
+};
 
 use super::TransactionUpdates;
-use crate::transaction::{DiscardCause, TransactionRecord, TransactionStatus};
+use crate::ClientError;
+use crate::rpc::RpcError;
+use crate::transaction::{
+    DiscardCause,
+    TransactionDetails,
+    TransactionOrigin,
+    TransactionRecord,
+    TransactionStatus,
+};
 
 /// Contains transaction changes to apply to the store.
 #[derive(Default)]
@@ -17,6 +31,8 @@ pub struct TransactionUpdateTracker {
     transactions: BTreeMap<TransactionId, TransactionRecord>,
     /// Nullifier-to-account mappings from external transactions by tracked accounts.
     external_nullifier_accounts: BTreeMap<Nullifier, AccountId>,
+    /// Placeholder IDs of the externally executed transactions that were found on chain.
+    replaced_ids: Vec<TransactionId>,
 }
 
 impl TransactionUpdateTracker {
@@ -28,12 +44,14 @@ impl TransactionUpdateTracker {
         Self {
             transactions,
             external_nullifier_accounts: BTreeMap::new(),
+            replaced_ids: Vec::new(),
         }
     }
 
     /// Consumes the tracker and returns the transactions that need a store write.
     pub fn into_transaction_updates(self) -> TransactionUpdates {
         TransactionUpdates::new(self.transactions.into_values())
+            .with_replaced_ids(self.replaced_ids)
     }
 
     /// Returns a reference to committed transactions.
@@ -73,9 +91,11 @@ impl TransactionUpdateTracker {
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a
     /// transaction is included in a block.
     ///
-    /// The included transaction is matched to a local pending transaction by its ID only. The node
-    /// reports the original transaction ID, so a record with an unknown ID is an external
-    /// transaction of a tracked account.
+    /// A transaction that the client executes is matched by its ID only. A transaction with an
+    /// unknown ID is an external transaction of a tracked account. If a pending record of an
+    /// externally executed transaction has the same account and initial account state, the included
+    /// transaction is that transaction: the record takes the ID and the final account state from
+    /// the chain. Only one transaction can commit from an account state, so the match is unique.
     pub fn apply_transaction_inclusion(
         &mut self,
         block_num: BlockNumber,
@@ -95,6 +115,65 @@ impl TransactionUpdateTracker {
         for commitment in header.input_notes().iter() {
             self.external_nullifier_accounts.insert(commitment.nullifier(), account_id);
         }
+
+        let placeholder_id = self
+            .mutable_pending_transactions()
+            .find(|transaction| {
+                transaction.details.origin == TransactionOrigin::External
+                    && transaction.details.account_id == account_id
+                    && transaction.details.init_account_state == header.initial_state_commitment()
+            })
+            .map(|transaction| transaction.id);
+        let mut transaction = match placeholder_id
+            .and_then(|placeholder_id| self.transactions.remove(&placeholder_id))
+        {
+            Some(mut transaction) => {
+                self.replaced_ids.extend(placeholder_id);
+                transaction.id = header.id();
+                transaction.details.final_account_state = header.final_state_commitment();
+                transaction
+            },
+            None => external_transaction_record(block_num, header, timestamp),
+        };
+
+        transaction.commit_transaction(block_num, timestamp);
+        self.transactions.insert(transaction.id, transaction);
+    }
+
+    /// Returns `true` if the record with `transaction_id` is a transaction that another party
+    /// executes.
+    pub fn is_external(&self, transaction_id: TransactionId) -> bool {
+        self.transactions
+            .get(&transaction_id)
+            .is_some_and(|transaction| transaction.details.origin == TransactionOrigin::External)
+    }
+
+    /// Adds `notes` to the output notes of the record with `transaction_id`. Notes that the record
+    /// already holds are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidResponse`] if the resulting output notes are not valid. The notes
+    /// come from the node, so the node response is not valid.
+    pub fn add_output_notes(
+        &mut self,
+        transaction_id: TransactionId,
+        notes: impl IntoIterator<Item = RawOutputNote>,
+    ) -> Result<(), ClientError> {
+        let Some(transaction) = self.transactions.get_mut(&transaction_id) else {
+            return Ok(());
+        };
+
+        let mut output_notes: Vec<RawOutputNote> =
+            transaction.details.output_notes.iter().cloned().collect();
+        for note in notes {
+            if output_notes.iter().all(|output_note| output_note.id() != note.id()) {
+                output_notes.push(note);
+            }
+        }
+        transaction.details.output_notes = RawOutputNotes::new(output_notes)
+            .map_err(|err| RpcError::InvalidResponse(err.to_string()))?;
+        Ok(())
     }
 
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a the sync
@@ -169,7 +248,13 @@ impl TransactionUpdateTracker {
             // NOTE: previous updates in a chain of state syncs could have committed a transaction,
             // so we need to check that `discard_transaction` returns `true` here (aka, it got
             // discarded from a valid state)
-            if predicate(transaction) && transaction.discard_transaction(discard_cause) {
+            //
+            // An externally executed transaction does not change the local account, so no local
+            // transaction starts from its final state.
+            if predicate(transaction)
+                && transaction.discard_transaction(discard_cause)
+                && transaction.details.origin == TransactionOrigin::Local
+            {
                 new_invalid_account_states.push(transaction.details.final_account_state);
             }
         }
@@ -178,6 +263,40 @@ impl TransactionUpdateTracker {
             self.apply_invalid_initial_account_state(state);
         }
     }
+}
+
+// HELPERS
+// ================================================================================================
+
+/// Builds the record of a transaction that another party executed, from the transaction `header`
+/// that the chain shows in block `block_num`.
+///
+/// The chain does not show the reference block, the expiration, or the output note details of the
+/// transaction. The record uses `block_num` for the block numbers and `timestamp` for the creation
+/// time, and starts without output notes.
+fn external_transaction_record(
+    block_num: BlockNumber,
+    header: &TransactionHeader,
+    timestamp: u64,
+) -> TransactionRecord {
+    let details = TransactionDetails {
+        account_id: header.account_id(),
+        init_account_state: header.initial_state_commitment(),
+        final_account_state: header.final_state_commitment(),
+        input_note_nullifiers: header
+            .input_notes()
+            .iter()
+            .map(|commitment| commitment.nullifier().as_word())
+            .collect(),
+        output_notes: RawOutputNotes::new(Vec::new()).expect("an empty note list is valid"),
+        block_num,
+        submission_height: block_num,
+        expiration_block_num: block_num,
+        creation_timestamp: timestamp,
+        origin: TransactionOrigin::External,
+    };
+
+    TransactionRecord::new(header.id(), details, None, TransactionStatus::Pending)
 }
 
 // TESTS
@@ -191,7 +310,6 @@ mod tests {
     use miden_protocol::transaction::{InputNoteCommitment, InputNotes, RawOutputNotes};
 
     use super::*;
-    use crate::transaction::TransactionDetails;
 
     fn account_id() -> AccountId {
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap()
@@ -238,13 +356,23 @@ mod tests {
             submission_height: BlockNumber::from(1u32),
             expiration_block_num: BlockNumber::from(100u32),
             creation_timestamp: 0,
+            origin: TransactionOrigin::Local,
         };
 
         TransactionRecord::new(id, details, None, TransactionStatus::Pending)
     }
 
+    fn pending_external_transaction(placeholder: u64, init_state: u64) -> TransactionRecord {
+        let mut record = pending_transaction(init_state, 0, placeholder);
+        record.id = TransactionId::from_raw(word(placeholder));
+        record.details.final_account_state = Word::empty();
+        record.details.origin = TransactionOrigin::External;
+        record
+    }
+
     /// An included transaction with an unknown ID is external, even when it shares the account and
-    /// the initial and final states with a local pending transaction.
+    /// the initial and final states with a local pending transaction. Sync records it as a
+    /// committed external transaction.
     #[test]
     fn inclusion_with_unknown_id_does_not_commit_local_transaction() {
         let local = pending_transaction(10, 11, 1);
@@ -255,10 +383,69 @@ mod tests {
         assert_ne!(included.id(), local_id);
         tracker.apply_transaction_inclusion(BlockNumber::from(5u32), &included, 0);
 
-        assert!(tracker.committed_transactions().next().is_none());
+        let committed: Vec<_> = tracker.committed_transactions().collect();
+        assert!(matches!(
+            committed.as_slice(),
+            [record] if record.id == included.id()
+                && record.details.origin == TransactionOrigin::External
+                && record.details.init_account_state == word(10)
+                && record.details.final_account_state == word(11)
+                && record.details.input_note_nullifiers == vec![word(2)]
+        ));
         assert_eq!(
             tracker.external_nullifier_account(&Nullifier::from_raw(word(2))),
             Some(account_id())
         );
+
+        let updates = tracker.into_transaction_updates();
+        assert!(updates.replaced_ids().is_empty());
+    }
+
+    /// A pending external record with the account and the initial state of an included transaction
+    /// takes the ID and the final state of that transaction.
+    #[test]
+    fn inclusion_commits_the_pending_external_record_from_the_same_state() {
+        let pending = pending_external_transaction(7, 10);
+        let placeholder_id = pending.id;
+        let other_state = pending_external_transaction(8, 20);
+        let other_state_id = other_state.id;
+        let mut tracker = TransactionUpdateTracker::new(vec![pending, other_state]);
+
+        let included = transaction_header(10, 11, 2);
+        tracker.apply_transaction_inclusion(BlockNumber::from(5u32), &included, 3);
+
+        let committed: Vec<_> = tracker.committed_transactions().collect();
+        assert!(matches!(
+            committed.as_slice(),
+            [record] if record.id == included.id()
+                && record.details.final_account_state == word(11)
+                && record.status == TransactionStatus::Committed {
+                    block_number: BlockNumber::from(5u32),
+                    commit_timestamp: 3,
+                }
+        ));
+        assert!(tracker.is_external(included.id()));
+
+        let updates = tracker.into_transaction_updates();
+        assert_eq!(updates.replaced_ids(), &[placeholder_id]);
+        assert!(updates.updated_transaction_ids().all(|id| id != other_state_id));
+    }
+
+    /// An external transaction does not change the local account, so its discard does not discard a
+    /// local transaction that starts from its final state.
+    #[test]
+    fn discarded_external_record_does_not_invalidate_other_states() {
+        let mut external = pending_external_transaction(7, 10);
+        external.details.expiration_block_num = BlockNumber::from(4u32);
+        let mut local = pending_transaction(0, 12, 1);
+        local.details.init_account_state = Word::empty();
+        let local_id = local.id;
+        let mut tracker = TransactionUpdateTracker::new(vec![external, local]);
+
+        tracker.apply_sync_height_update(BlockNumber::from(5u32), None);
+
+        let discarded: Vec<_> = tracker.discarded_transactions().map(|record| record.id).collect();
+        assert_eq!(discarded, vec![TransactionId::from_raw(word(7))]);
+        assert!(tracker.updated_transaction_ids().all(|id| id != local_id));
     }
 }

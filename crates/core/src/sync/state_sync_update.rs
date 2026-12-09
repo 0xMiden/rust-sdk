@@ -196,6 +196,9 @@ impl PartialBlockchainUpdates {
 pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
+    /// Placeholder IDs of externally executed transactions that sync found on chain. A committed
+    /// record replaces each of them under the transaction ID.
+    replaced_ids: Vec<TransactionId>,
 }
 
 impl TransactionUpdates {
@@ -212,6 +215,13 @@ impl TransactionUpdates {
         updates
     }
 
+    /// Sets the placeholder IDs that the committed records replace.
+    #[must_use]
+    pub fn with_replaced_ids(mut self, replaced_ids: Vec<TransactionId>) -> Self {
+        self.replaced_ids = replaced_ids;
+        self
+    }
+
     /// Returns the transactions committed in this sync.
     pub fn committed_transactions(&self) -> impl Iterator<Item = &TransactionRecord> {
         self.committed.iter()
@@ -220,6 +230,12 @@ impl TransactionUpdates {
     /// Returns the transactions discarded in this sync.
     pub fn discarded_transactions(&self) -> impl Iterator<Item = &TransactionRecord> {
         self.discarded.iter()
+    }
+
+    /// Returns the placeholder IDs that the store must remove, because a committed record replaces
+    /// each of them.
+    pub fn replaced_ids(&self) -> &[TransactionId] {
+        &self.replaced_ids
     }
 
     /// Returns the IDs of all transactions changed by this sync.

@@ -11,6 +11,9 @@ use miden_protocol::utils::serde::DeserializationError;
 // ================================================================================================
 
 /// Describes a transaction that has been executed and is being tracked on the Client.
+///
+/// The ID of a pending record with the [`TransactionOrigin::External`] origin is a placeholder.
+/// Sync replaces it with the transaction ID when it finds the transaction on chain.
 #[derive(Debug, Clone)]
 pub struct TransactionRecord {
     /// Unique identifier for the transaction.
@@ -78,6 +81,9 @@ pub struct TransactionDetails {
     /// Initial state of the account before the transaction was executed.
     pub init_account_state: Word,
     /// Final state of the account after the transaction was executed.
+    ///
+    /// The value is [`Word::empty`] while an externally executed transaction is pending, because
+    /// only the chain shows the final state.
     pub final_account_state: Word,
     /// Nullifiers of the input notes consumed in the transaction.
     pub input_note_nullifiers: Vec<Word>,
@@ -91,6 +97,22 @@ pub struct TransactionDetails {
     pub expiration_block_num: BlockNumber,
     /// Timestamp indicating when the transaction was created by the client.
     pub creation_timestamp: u64,
+    /// Whether the client or another party executes the transaction.
+    pub origin: TransactionOrigin,
+}
+
+/// Whether the client or another party executes a transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransactionOrigin {
+    /// The client executes and submits the transaction. The client applies the account changes when
+    /// it stores the transaction.
+    #[default]
+    Local,
+    /// Another party executes and submits the transaction. The client does not change the account
+    /// when it stores the transaction. Sync stores a transaction of a tracked account that it finds
+    /// on chain with this origin. A pending record with this origin is identified on chain by its
+    /// account and its initial account state.
+    External,
 }
 
 /// Represents the cause of the discarded transaction.

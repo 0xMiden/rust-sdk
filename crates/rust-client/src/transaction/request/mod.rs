@@ -279,10 +279,12 @@ impl TransactionRequest {
     /// The check does not cover the foreign account state, which each executor reads at its own
     /// reference block.
     ///
-    /// Returns `false` if the auth args are not explicit, or if an input note was added without an
-    /// explicit authentication.
+    /// Returns `false` if the auth args are not explicit, if an input note was added without an
+    /// explicit authentication, or if the request ignores invalid input notes, since each executor
+    /// would drop the notes that it cannot consume at its own reference block.
     pub fn is_reproducible(&self) -> bool {
-        self.auth_arg.is_some()
+        self.has_auth_arg()
+            && !self.ignore_invalid_input_notes
             && self
                 .input_notes
                 .iter()
@@ -843,7 +845,7 @@ mod tests {
         assert!(reproducible.is_reproducible());
 
         let default_auth_args = TransactionRequestBuilder::new()
-            .explicit_input_notes([explicit_note])
+            .explicit_input_notes([explicit_note.clone()])
             .build()
             .unwrap();
         assert!(!default_auth_args.is_reproducible());
@@ -854,6 +856,22 @@ mod tests {
             .build()
             .unwrap();
         assert!(!inferred_note.is_reproducible());
+
+        #[allow(deprecated)]
+        let empty_auth_arg = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note.clone()])
+            .auth_arg(Word::empty())
+            .build()
+            .unwrap();
+        assert!(!empty_auth_arg.is_reproducible());
+
+        let ignores_invalid_notes = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note])
+            .auth_args(&auth_args)
+            .ignore_invalid_input_notes()
+            .build()
+            .unwrap();
+        assert!(!ignores_invalid_notes.is_reproducible());
     }
 
     #[test]

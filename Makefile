@@ -35,9 +35,9 @@ AGGLAYER_ACCOUNTS_DIR?=$(CURDIR)/data
 # through. `start-test-node.sh` binds it when it is started with `MIDEN_ACCOUNT_ALLOWLIST=1`.
 MIDEN_NODE_ADMIN_URL?=http://127.0.0.1:50100
 
-# Funding service of the test node, which the account allowlist tests pay their unregistered
-# accounts through. `start-test-node.sh` starts it when it is started with
-# `MIDEN_ACCOUNT_ALLOWLIST=1`.
+# Funding service of the test node, which the tests request funds from and the account allowlist
+# tests pay their unregistered accounts through. `start-test-node.sh` starts it on a fee-charging
+# chain.
 MIDEN_FUNDING_SERVICE_URL?=http://127.0.0.1:50401
 
 # Sizes the SQL store scaling benchmark sweeps over. Kept small enough to run on every PR, and

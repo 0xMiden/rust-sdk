@@ -363,7 +363,7 @@ jobs:
       - name: Add Rust Cache
         uses: WarpBuilds/rust-cache@9d0cc3090d9c87de74ea67617b246e978735b1a1 # v2.9.1
         with:
-          shared-key: rust-integration-${{ runner.arch }}
+          shared-key: rust-release-${{ runner.arch }}
           prefix-key: ${{ env.RUST_CACHE_KEY }}
           save-if: false
       - name: Fetch test node binaries
@@ -385,7 +385,7 @@ jobs:
       - name: Start Guardian
         run: ./scripts/start-guardian.sh --background
       - name: Run Guardian execution tests
-        run: cargo test -p miden-guarded-client --test guardian_execution -- --ignored
+        run: cargo test --release -p miden-guarded-client --test guardian_execution -- --ignored
       - name: Stop Guardian and test node
         if: always()
         run: |

@@ -18,7 +18,7 @@ while IFS= read -r -d '' path; do
   esac
 
   case "$path" in
-    crates/guarded-client/*|scripts/start-guardian.sh|scripts/stop-guardian.sh)
+    crates/guarded-client/*|crates/rust-client/*|crates/sqlite-store/*|crates/testing/test-node-genesis/*|data/*|scripts/start-guardian.sh|scripts/stop-guardian.sh|scripts/start-test-node.sh|scripts/stop-test-node.sh)
       guardian=true
       ;;
   esac

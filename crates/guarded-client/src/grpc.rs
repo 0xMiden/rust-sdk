@@ -156,10 +156,12 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
     }
 
     /// Submits a proposal for the transaction with `summary`, which `request` reproduces, and signs
-    /// it as its proposer. `nonce` is the account nonce after the transaction.
+    /// it as its proposer. `nonce` is the account nonce after the transaction, and
+    /// `base_commitment` the commitment of the account state that the summary is built on.
     pub(crate) async fn push_delta_proposal(
         &self,
         nonce: u64,
+        base_commitment: Word,
         summary: &TransactionSummary,
         request: &TransactionRequest,
     ) -> Result<(), GuardedClientError> {
@@ -186,6 +188,7 @@ impl<AUTH: TransactionAuthenticator> GrpcGuardianClient<AUTH> {
                 "bytes": STANDARD.encode(&request_bytes),
             },
             "metadata": { "proposal_type": PROPOSAL_TYPE },
+            "base_commitment": base_commitment.to_hex(),
         });
         let message = PushDeltaProposalRequest {
             account_id: self.account_id.to_hex(),

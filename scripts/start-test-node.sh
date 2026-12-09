@@ -15,9 +15,12 @@
 #   MIDEN_NUM_FUNDER_WALLETS     number of funder wallets a fee-charging genesis declares
 #   MIDEN_BATCH_BUILDER_WALLET   account that receives the batch builder's fees
 #   MIDEN_ACCOUNT_ALLOWLIST      1 enforces the account allowlist, binds the administration
-#                                API the tests create invitation codes through, and starts the
-#                                funding service that pays each account which registers.
+#                                API the tests create invitation codes through, and has the
+#                                funding service pay each account which registers.
 #                                0 (default) allows unrestricted account creation
+#
+# On a fee-charging chain the script also starts the funding service, which the tests request
+# funds from.
 
 set -euo pipefail
 

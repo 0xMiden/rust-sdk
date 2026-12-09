@@ -79,6 +79,8 @@ assert_selection "other integration code" "$integration_only" "bin/miden-cli/src
 assert_selection "benchmark script" "$benchmark_only" "scripts/test-miden-bench-smoke.sh"
 assert_selection "Guardian script" "$guardian_only" "scripts/start-guardian.sh"
 assert_selection "guarded client" "$guardian_and_integration" "crates/guarded-client/src/lib.rs"
+assert_selection "shared client code" "$all_systems" "crates/rust-client/src/lib.rs"
+assert_selection "test node script" "$all_systems" "scripts/start-test-node.sh"
 assert_selection \
   "benchmark then integration" \
   "$benchmark_and_integration" \
@@ -203,7 +205,7 @@ assert_quoted_filename_selects_systems() (
     cd "$test_repo"
     GITHUB_OUTPUT="$output_file" "$ENTRYPOINT" pull_request "$base_sha" "$head_sha"
   )
-  if ! diff -u <(printf '%s\n' "$all_but_guardian") "$output_file"; then
+  if ! diff -u <(printf '%s\n' "$all_systems") "$output_file"; then
     echo "a quoted filename under shared client code did not select all systems" >&2
     exit 1
   fi

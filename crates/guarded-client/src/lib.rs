@@ -163,9 +163,13 @@ where
         check_bound_block(&request, &summary)?;
         check_declared_blocks(&request)?;
 
-        // A proposal names the nonce that the account has after the transaction.
-        let nonce = self.account().await?.nonce().as_canonical_u64() + 1;
-        self.guardian.push_delta_proposal(nonce, &summary, &request).await?;
+        // A proposal names the nonce that the account has after the transaction, and the state that
+        // the summary is built on.
+        let account = self.account().await?;
+        let nonce = account.nonce().as_canonical_u64() + 1;
+        self.guardian
+            .push_delta_proposal(nonce, account.to_commitment(), &summary, &request)
+            .await?;
 
         Ok(summary)
     }

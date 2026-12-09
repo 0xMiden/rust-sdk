@@ -15,8 +15,9 @@
 
 set -euo pipefail
 
-# The Guardian source. Guardian supports the protocol of `next` only on this fork for now.
-GUARDIAN_REPO="https://github.com/sofiazcoaga/guardian.git"
+# The Guardian source. Guardian supports the protocol of `next` only in OpenZeppelin/guardian#625
+# for now.
+GUARDIAN_REPO="https://github.com/OpenZeppelin/guardian.git"
 GUARDIAN_REV="4552c146f9142fbe949798bb62355a4b916809dc"
 
 MODE="foreground"

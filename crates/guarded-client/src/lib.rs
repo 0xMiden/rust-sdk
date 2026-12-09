@@ -280,9 +280,9 @@ where
     /// example Guardian. The client accepts the Guardian state only if its commitment is the
     /// on-chain commitment at the sync height.
     ///
-    /// The store keeps the sync with the node also when a Guardian step fails, so a later sync
-    /// can retry the failed step. For example, the Guardian state can be ahead of the chain at the
-    /// sync height ([`miden_client::ClientError::AccountCommitmentMismatch`]).
+    /// The store keeps the sync with the node also when a Guardian step fails, so a later sync can
+    /// retry the failed step. For example, the Guardian state can be ahead of the chain at the sync
+    /// height ([`miden_client::ClientError::AccountCommitmentMismatch`]).
     ///
     /// # Errors
     ///

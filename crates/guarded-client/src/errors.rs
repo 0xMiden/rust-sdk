@@ -57,9 +57,9 @@ pub enum GuardedClientError {
     /// The transaction changes the Guardian of the account. Guardian does not execute it.
     #[error("the transaction changes the Guardian of the account, so the client must prove it")]
     GuardianSwitchExecutesLocally,
-    /// The connection to Guardian failed.
-    #[error("failed to connect to Guardian")]
-    Connection(#[source] tonic::transport::Error),
+    /// The HTTP request to Guardian failed.
+    #[error("failed to reach Guardian")]
+    Connection(#[source] reqwest::Error),
     /// Guardian refused the request.
     #[error("Guardian refused the request ({code}): {message}")]
     Refused {

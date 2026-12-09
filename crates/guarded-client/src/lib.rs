@@ -30,21 +30,15 @@ use miden_standards::account::interface::{
     AccountComponentInterfaceExt,
 };
 use miden_tx::auth::TransactionAuthenticator;
-use tokio::time::Instant;
 
 mod builder;
 mod errors;
-mod grpc;
+mod http;
 
 pub use builder::GuardedClientBuilder;
 pub use errors::GuardedClientError;
-use grpc::GrpcGuardianClient;
+use http::HttpGuardianClient;
 pub use miden_client;
-
-#[allow(clippy::all, clippy::pedantic, dead_code)]
-mod generated {
-    tonic::include_proto!("guardian");
-}
 
 /// The maximum number of blocks that a request for Guardian can declare.
 const MAX_DECLARED_BLOCKS: usize = 16;
@@ -95,7 +89,7 @@ pub struct GuardianExecution {
 pub struct GuardedClient<AUTH> {
     client: Client<AUTH>,
     account_id: AccountId,
-    guardian: GrpcGuardianClient<AUTH>,
+    guardian: HttpGuardianClient<AUTH>,
 }
 
 impl<AUTH> GuardedClient<AUTH>
@@ -111,7 +105,7 @@ where
     pub(crate) async fn new(
         client: Client<AUTH>,
         account_id: AccountId,
-        guardian: GrpcGuardianClient<AUTH>,
+        guardian: HttpGuardianClient<AUTH>,
     ) -> Result<Self, GuardedClientError> {
         let account = client
             .get_account(account_id)
@@ -237,7 +231,8 @@ where
         proposal_id: Word,
         timeout: Duration,
     ) -> Result<GuardianExecution, GuardedClientError> {
-        let deadline = Instant::now() + timeout;
+        let deadline =
+            now_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
         let mut delay = INITIAL_POLL_DELAY;
 
         loop {
@@ -249,11 +244,11 @@ where
                 return Err(GuardedClientError::ExecutionFailed(failure));
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = Duration::from_millis(deadline.saturating_sub(now_ms()));
             if remaining.is_zero() {
                 return Err(GuardedClientError::WaitTimedOut);
             }
-            tokio::time::sleep(delay.min(remaining)).await;
+            sleep(delay.min(remaining)).await;
             delay = (delay * 2).min(MAX_POLL_DELAY);
         }
     }
@@ -332,11 +327,27 @@ where
 pub async fn guardian_key(
     guardian_endpoint: String,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
-    grpc::get_pubkey(guardian_endpoint).await
+    http::get_pubkey(guardian_endpoint).await
 }
 
 // HELPERS
 // ================================================================================================
+
+/// Returns the wall-clock time in milliseconds. `std::time::Instant` is not available in the
+/// browser.
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sleep(duration: Duration) {
+    gloo_timers::future::sleep(duration).await;
+}
 
 /// Checks that the auth component of the account is `AuthGuardedMultisig`, and that `cosigner` is
 /// one of its approvers.

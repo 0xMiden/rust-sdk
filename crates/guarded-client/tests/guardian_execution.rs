@@ -42,7 +42,7 @@ use tempfile::TempDir;
 /// Endpoints as `(environment variable, default)`. The defaults match `make start-node-background`
 /// and `scripts/start-guardian.sh`.
 const NODE_RPC_URL: (&str, &str) = ("TEST_MIDEN_RPC_URL", "http://127.0.0.1:57291");
-const GUARDIAN_URL: (&str, &str) = ("TEST_GUARDIAN_URL", "http://127.0.0.1:50051");
+const GUARDIAN_URL: (&str, &str) = ("TEST_GUARDIAN_URL", "http://127.0.0.1:3000");
 const FUNDING_SERVICE_URL: (&str, &str) = ("MIDEN_FUNDING_SERVICE_URL", "http://127.0.0.1:50401");
 const RPC_TIMEOUT_MS: u64 = 10_000;
 /// Amount of the native fee asset, in base units, that the account receives.

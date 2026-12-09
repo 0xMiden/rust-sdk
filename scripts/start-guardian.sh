@@ -8,8 +8,8 @@
 #   --background     return once Guardian serves, leaving it running (used by CI)
 #   --install-only   build the server binary and exit (used by CI to fill the cache)
 #
-# Guardian serves gRPC on its default port 127.0.0.1:50051 and HTTP on 127.0.0.1:3000, which it
-# does not let configure. It keeps its state on the filesystem, and starts empty on each run.
+# Guardian serves its HTTP API, which the tests use, on 127.0.0.1:3000 and gRPC on 127.0.0.1:50051.
+# The ports are fixed. It keeps its state on the filesystem, and starts empty on each run.
 #
 # Building the server needs `protoc` and the protobuf well-known types (`libprotobuf-dev` on
 # Debian).
@@ -35,7 +35,6 @@ DATA="$CACHE/data"
 LOG="$DATA/server.log"
 PID_FILE="$CACHE/pid"
 
-GRPC_PORT=50051
 HTTP_PORT=3000
 NODE_RPC="http://127.0.0.1:57291"
 PROVER="http://127.0.0.1:50071"
@@ -61,7 +60,7 @@ fi
 rm -rf "$DATA"
 mkdir -p "$DATA/storage" "$DATA/metadata" "$DATA/keystore"
 
-echo "==> starting Guardian (gRPC on 127.0.0.1:$GRPC_PORT)"
+echo "==> starting Guardian (HTTP on 127.0.0.1:$HTTP_PORT)"
 GUARDIAN_NETWORK_TYPE=MidenLocal \
 GUARDIAN_MIDEN_RPC_ENDPOINT="$NODE_RPC" \
 GUARDIAN_TX_PROVER_URL="$PROVER" \
@@ -77,7 +76,7 @@ echo "$!" > "$PID_FILE"
 # `GET /status` answers once Guardian serves.
 for _ in $(seq 1 60); do
     if curl -sfo /dev/null "http://127.0.0.1:$HTTP_PORT/status"; then
-        echo "==> Guardian is up (gRPC on http://127.0.0.1:$GRPC_PORT); logs in $LOG"
+        echo "==> Guardian is up (HTTP on http://127.0.0.1:$HTTP_PORT); logs in $LOG"
         if [ "$MODE" = "background" ]; then
             exit 0
         fi

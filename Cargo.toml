@@ -75,6 +75,7 @@ base64             = { version = "0.22" }
 chrono             = { version = "0.4" }
 clap               = { version = "4.5" }
 comfy-table        = { version = "7.1" }
+gloo-timers        = { features = ["futures"], version = "0.3" }
 hex                = { version = "0.4" }
 miette             = { features = ["fancy"], version = "7.6" }
 predicates         = { version = "3.0" }

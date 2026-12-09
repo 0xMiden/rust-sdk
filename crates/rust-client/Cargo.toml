@@ -112,7 +112,7 @@ uuid         = { features = ["js", "serde", "v4"], optional = true, workspace = 
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom             = { features = ["wasm_js"], version = "0.3" }
-gloo-timers           = { features = ["futures"], version = "0.3" }
+gloo-timers           = { workspace = true }
 tokio                 = { default-features = false, features = ["sync"], version = "1.48" }
 tonic-web-wasm-client = { default-features = false, version = "0.9" }
 

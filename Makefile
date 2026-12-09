@@ -205,6 +205,7 @@ build-wasm: ## Build the client library for wasm32 with no_std (no default featu
 	cargo build --package miden-client --target wasm32-unknown-unknown --no-default-features --locked
 	cargo build --package miden-client-proto --target wasm32-unknown-unknown --no-default-features --locked
 	cargo build --package miden-web3signer-authenticator --target wasm32-unknown-unknown --no-default-features --locked
+	cargo build --package miden-guarded-client --target wasm32-unknown-unknown --locked
 
 # --- Check ---------------------------------------------------------------------------------------
 

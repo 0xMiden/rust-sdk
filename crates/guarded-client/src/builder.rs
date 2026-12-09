@@ -10,7 +10,7 @@ use miden_protocol::account::auth::PublicKeyCommitment;
 use miden_protocol::account::{Account, AccountId};
 use miden_tx::auth::TransactionAuthenticator;
 
-use crate::grpc::GrpcGuardianClient;
+use crate::http::HttpGuardianClient;
 use crate::{GuardedClient, GuardedClientError, check_account, cosigner_commitments};
 
 /// Builds a [`GuardedClient`].
@@ -202,7 +202,7 @@ where
     async fn build(
         self,
         account_id: AccountId,
-    ) -> Result<(Client<AUTH>, GrpcGuardianClient<AUTH>), GuardedClientError> {
+    ) -> Result<(Client<AUTH>, HttpGuardianClient<AUTH>), GuardedClientError> {
         let guardian_endpoint =
             self.guardian_endpoint.ok_or(GuardedClientError::MissingSetting("guardian"))?;
         let cosigner = self.cosigner.ok_or(GuardedClientError::MissingSetting("cosigner"))?;
@@ -217,7 +217,7 @@ where
         }
 
         let guardian =
-            GrpcGuardianClient::new(guardian_endpoint, account_id, cosigner, authenticator)?;
+            HttpGuardianClient::new(&guardian_endpoint, account_id, cosigner, authenticator)?;
         Ok((client, guardian))
     }
 }

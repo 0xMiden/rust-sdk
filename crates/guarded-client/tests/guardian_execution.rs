@@ -30,6 +30,7 @@ use miden_client::account::{
 };
 use miden_client::asset::{Asset, FungibleAsset};
 use miden_client::auth::{AuthSchemeId, AuthSecretKey};
+use miden_client::builder::ClientBuilder;
 use miden_client::keystore::{FilesystemKeyStore, Keystore};
 use miden_client::note::{Note, NoteType, P2idNote};
 use miden_client::rpc::domain::account::GetAccountRequest;
@@ -41,7 +42,7 @@ use miden_client::transaction::{
     TransactionRequestBuilder,
     TransactionStatus,
 };
-use miden_client::{Deserializable, Word};
+use miden_client::{Client, Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
 use miden_guarded_client::{
     AbandonStatus,
@@ -83,6 +84,7 @@ async fn guardian_executes_a_signed_proposal() {
         funding_note,
         // The store and keystore directories. They stay alive until the test ends.
         _dirs,
+        ..
     } = setup().await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -109,6 +111,7 @@ async fn guardian_executes_a_proposal_with_an_output_note() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
     let fee_asset = native_asset(&funding_note);
 
@@ -149,6 +152,7 @@ async fn cosigners_converge_after_a_proposal_from_each() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -182,6 +186,7 @@ async fn a_cosigner_submits_a_transaction_signed_by_guardian() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
 
     // The proposer executes, proves and submits the transaction itself. Guardian only signs it.
@@ -205,6 +210,7 @@ async fn guardian_executes_a_proposal_of_an_ecdsa_account() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup_with(AuthSchemeId::EcdsaK256Keccak).await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -229,6 +235,7 @@ async fn an_ecdsa_cosigner_submits_a_transaction_signed_by_guardian() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup_with(AuthSchemeId::EcdsaK256Keccak).await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -251,6 +258,7 @@ async fn a_wallet_shaped_account_transacts_from_either_key() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup_wallet_account().await;
 
     // The hot key submits a transaction itself, as the wallet does.
@@ -286,6 +294,7 @@ async fn guardian_lists_pending_proposals_and_the_history() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
 
     let status = guardian_status(url(GUARDIAN_URL)).await.unwrap();
@@ -321,6 +330,7 @@ async fn guardian_refuses_to_abandon_a_transaction_that_landed() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -384,12 +394,90 @@ async fn a_failed_submission_frees_the_account_in_guardian() {
 
 #[tokio::test]
 #[ignore = "needs a local test node and a Guardian server"]
+async fn a_key_finds_its_account_and_opens_it_on_a_new_client() {
+    find_and_open_on_a_new_client(AuthSchemeId::Falcon512Poseidon2).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn an_ecdsa_key_finds_its_account_and_opens_it_on_a_new_client() {
+    find_and_open_on_a_new_client(AuthSchemeId::EcdsaK256Keccak).await;
+}
+
+/// The proposer submits a transaction, and a new client with the key of the requester finds the
+/// account in Guardian, opens it and syncs it to the on-chain state, as a wallet that recovers its
+/// account from a key does.
+async fn find_and_open_on_a_new_client(scheme: AuthSchemeId) {
+    let Cosigners {
+        mut proposer, funding_note, keys, _dirs, ..
+    } = setup_with(scheme).await;
+    let account_id = proposer.account_id();
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let transaction_id =
+        Box::pin(proposer.submit_new_transaction(account_id, request)).await.unwrap();
+    wait_for_transaction(&mut proposer, transaction_id).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = keys[1].public_key().to_commitment();
+    let client = plain_client(dir.path(), &keys[1], account_id).await;
+    let found = GuardedClient::find_accounts(&client, &url(GUARDIAN_URL), key).await.unwrap();
+    assert_eq!(found, vec![account_id]);
+
+    let mut recovered =
+        GuardedClient::open(client, &url(GUARDIAN_URL), key, account_id).await.unwrap();
+    sync_once_guardian_has_the_state(&mut recovered).await;
+    assert_synced(&recovered, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn an_account_guarded_by_another_guardian_key_is_not_opened() {
+    let key = AuthSecretKey::new_falcon512_poseidon2();
+    let scheme = AuthSchemeId::Falcon512Poseidon2;
+    let approvers =
+        ApproverSet::new(vec![Approver::new(key.public_key().to_commitment(), scheme)], 1).unwrap();
+    let other_guardian = AuthSecretKey::new_falcon512_poseidon2().public_key().to_commitment();
+    let auth = AuthGuardedMultisig::new(
+        AuthGuardedMultisigConfig::new(
+            approvers,
+            GuardianConfig::new(Approver::new(other_guardian, scheme)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let account = AccountBuilder::new(rand::random())
+        .account_type(AccountType::Private)
+        .with_component(auth)
+        .with_component(BasicWallet)
+        .build_with_schema_commitment()
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = plain_client(dir.path(), &key, account.id()).await;
+    client.add_account(&account, false).await.unwrap();
+    let error = GuardedClient::open(
+        client,
+        &url(GUARDIAN_URL),
+        key.public_key().to_commitment(),
+        account.id(),
+    )
+    .await
+    .err()
+    .unwrap();
+
+    assert!(matches!(error, GuardedClientError::GuardianKeyMismatch), "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
 async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
     let Cosigners {
         mut proposer,
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -427,6 +515,7 @@ async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
         mut requester,
         funding_note,
         _dirs,
+        ..
     } = setup().await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
@@ -533,6 +622,8 @@ struct Cosigners {
     requester: GuardedClient<FilesystemKeyStore>,
     /// A P2ID note on the chain with the native fee asset.
     funding_note: Note,
+    /// The keys of the proposer and of the requester.
+    keys: [AuthSecretKey; 2],
     _dirs: [TempDir; 2],
 }
 
@@ -589,6 +680,7 @@ async fn setup_account(
         proposer,
         requester,
         funding_note,
+        keys: [key_1, key_2],
         _dirs: dirs,
     }
 }
@@ -641,6 +733,26 @@ async fn consume_note_request(
 
 // HELPERS
 // ================================================================================================
+
+/// Returns a client in `dir` that holds `key` for the account with `account_id`, and that tracks no
+/// account.
+async fn plain_client(
+    dir: &Path,
+    key: &AuthSecretKey,
+    account_id: AccountId,
+) -> Client<FilesystemKeyStore> {
+    let store = SqliteStore::new(dir.join("store.sqlite3")).await.unwrap();
+    let keystore = Arc::new(FilesystemKeyStore::new(dir.join("keystore")).unwrap());
+    keystore.add_key(key, account_id).await.unwrap();
+
+    ClientBuilder::new()
+        .rpc(Arc::new(node_rpc()))
+        .store(Arc::new(store))
+        .authenticator(keystore)
+        .build()
+        .await
+        .unwrap()
+}
 
 /// Returns a builder for a client in `dir` that signs with `key`, the cosigner key of the account.
 async fn builder(

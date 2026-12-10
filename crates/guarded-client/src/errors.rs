@@ -54,6 +54,10 @@ pub enum GuardedClientError {
     /// The transaction summary is for another account.
     #[error("the transaction summary is for account {0}, not for the account of the client")]
     SummaryAccountMismatch(AccountId),
+    /// The account stores another Guardian key than the one of the Guardian that the client talks
+    /// to.
+    #[error("the account is guarded by another Guardian key than the one of this Guardian")]
+    GuardianKeyMismatch,
     /// The transaction changes the Guardian of the account. Guardian does not execute it.
     #[error("the transaction changes the Guardian of the account, so the client must prove it")]
     GuardianSwitchExecutesLocally,

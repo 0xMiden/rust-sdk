@@ -235,7 +235,10 @@ where
     /// Guardian at `guardian_endpoint`. The authenticator of `client` must hold the `cosigner` key.
     /// If the store does not hold the account, the client imports the state that Guardian holds.
     ///
-    /// The client does not sync. Call [`Self::sync_state`] before the first proposal.
+    /// The client checks that the account is guarded by the Guardian at `guardian_endpoint`, but
+    /// not that its state is the on-chain state. Call [`Self::sync_state`] before the first
+    /// proposal: sync locks an imported private account whose state is not the on-chain state, and
+    /// an account that stays locked means that Guardian holds another state.
     ///
     /// # Errors
     ///
@@ -247,6 +250,8 @@ where
     ///   not `AuthGuardedMultisig`.
     /// - Returns [`GuardedClientError::CosignerNotApprover`] if the cosigner key is not an approver
     ///   of the account.
+    /// - Returns [`GuardedClientError::GuardianKeyMismatch`] if the account stores another Guardian
+    ///   key than the one of the Guardian at `guardian_endpoint`.
     pub async fn open(
         mut client: Client<AUTH>,
         guardian_endpoint: &str,
@@ -254,17 +259,40 @@ where
         account_id: AccountId,
     ) -> Result<Self, GuardedClientError> {
         let guardian = guardian_client(&client, guardian_endpoint, account_id, cosigner).await?;
-        let account = if let Some(account) = client.get_account(account_id).await? {
-            account
-        } else {
-            let account = guardian.get_state().await?;
-            check_account(&account, cosigner)?;
-            client.add_account(&account, false).await?;
-            account
+        let stored = client.get_account(account_id).await?;
+        let imported = stored.is_none();
+        let account = match stored {
+            Some(account) => account,
+            None => guardian.get_state().await?,
         };
         check_account(&account, cosigner)?;
+        check_guardian_key(&account, guardian_endpoint).await?;
+        if imported {
+            client.add_account(&account, false).await?;
+        }
 
         Ok(Self { client, account_id, guardian })
+    }
+
+    /// Returns the accounts whose approvers include the key with commitment `key`, as the Guardian
+    /// at `guardian_endpoint` holds them. The authenticator of `client` signs the request with the
+    /// key. Open an account with [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::MissingSetting`] if `client` has no authenticator.
+    /// - Returns [`GuardedClientError::CosignerKeyNotHeld`] if the authenticator does not hold the
+    ///   key.
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+    pub async fn find_accounts(
+        client: &Client<AUTH>,
+        guardian_endpoint: &str,
+        key: PublicKeyCommitment,
+    ) -> Result<Vec<AccountId>, GuardedClientError> {
+        let authenticator = client
+            .authenticator()
+            .ok_or(GuardedClientError::MissingSetting("authenticator"))?;
+        http::lookup_accounts(guardian_endpoint, authenticator.as_ref(), key).await
     }
 
     // TRANSACTIONS
@@ -681,6 +709,24 @@ fn signature_advice(key: Word, message: Word, signature: &Signature) -> (Word, V
     elements.extend_from_slice(key.as_elements());
     elements.extend_from_slice(message.as_elements());
     (Hasher::hash_elements(&elements), signature.to_encoded_signature(message))
+}
+
+/// Checks that `account` stores the key of the Guardian at `guardian_endpoint`, for the scheme of
+/// its Guardian key.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::GuardianKeyMismatch`] if the keys differ.
+async fn check_guardian_key(
+    account: &Account,
+    guardian_endpoint: &str,
+) -> Result<(), GuardedClientError> {
+    let stored = guardian_commitment(account)?;
+    let served = http::get_pubkey(guardian_endpoint.to_owned(), guardian_scheme(account)?).await?;
+    if Word::from(served) != stored {
+        return Err(GuardedClientError::GuardianKeyMismatch);
+    }
+    Ok(())
 }
 
 /// Returns the commitment of the Guardian key that `account` stores.

@@ -491,6 +491,50 @@ pub(crate) async fn get_pubkey(
     Ok(PublicKeyCommitment::from(parse_word(&pubkey.commitment)?))
 }
 
+/// Returns the accounts whose approvers include the key with commitment `key`, as the Guardian at
+/// `endpoint` holds them. `authenticator` signs the request with the key.
+pub(crate) async fn lookup_accounts<AUTH: TransactionAuthenticator>(
+    endpoint: &str,
+    authenticator: &AUTH,
+    key: PublicKeyCommitment,
+) -> Result<Vec<AccountId>, GuardedClientError> {
+    let timestamp_ms = crate::now_ms();
+    let signature = authenticator
+        .get_signature(key, &SigningInputs::Blind(lookup_word(timestamp_ms, key.into())))
+        .await
+        .map_err(GuardedClientError::Signing)?;
+    let public_key = authenticator
+        .get_public_key(key)
+        .await
+        .map(|public_key| public_key.as_ref().clone())
+        .ok_or(GuardedClientError::CosignerKeyNotHeld)?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-pubkey", header_value(public_key_hex(&public_key)?)?);
+    headers.insert("x-signature", header_value(signature_hex(&signature))?);
+    headers.insert("x-timestamp", header_value(timestamp_ms.to_string())?);
+    let response = http_client()?
+        .get(format!("{}/state/lookup", endpoint.trim_end_matches('/')))
+        .query(&[("key_commitment", Word::from(key).to_hex())])
+        .headers(headers)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(GuardedClientError::Connection)?;
+    if !response.status().is_success() {
+        return Err(refused(response).await);
+    }
+
+    let lookup: LookupResponse = response.json().await.map_err(|err| invalid(&err.to_string()))?;
+    lookup
+        .accounts
+        .into_iter()
+        .map(|account| {
+            AccountId::from_hex(&account.account_id).map_err(|err| invalid(&err.to_string()))
+        })
+        .collect()
+}
+
 /// Returns the status of the Guardian at `endpoint`. The request carries no signature.
 pub(crate) async fn get_status(endpoint: String) -> Result<GuardianStatus, GuardedClientError> {
     let url = format!("{}/status", endpoint.trim_end_matches('/'));
@@ -568,6 +612,19 @@ fn payload_word(bytes: &[u8]) -> Word {
             reduced_felt(u64::from_le_bytes(chunk_bytes))
         })
         .collect();
+    Rpo256::hash_elements(&elements)
+}
+
+/// Domain of the signed message of an account lookup, which binds no account.
+const LOOKUP_DOMAIN: &[u8] = b"guardian.lookup.v1";
+
+/// Returns the word that signs an account lookup: `hash(DOMAIN_TAG, timestamp, KEY)`, where the
+/// domain tag is the hash of [`LOOKUP_DOMAIN`] as 8-byte little-endian chunks.
+fn lookup_word(timestamp_ms: u64, key: Word) -> Word {
+    let mut elements = Vec::with_capacity(9);
+    elements.extend_from_slice(payload_word(LOOKUP_DOMAIN).as_elements());
+    elements.push(reduced_felt(timestamp_ms));
+    elements.extend_from_slice(key.as_elements());
     Rpo256::hash_elements(&elements)
 }
 
@@ -698,6 +755,16 @@ struct PubkeyResponse {
 #[derive(Deserialize)]
 struct StateResponse {
     state_json: Value,
+}
+
+#[derive(Deserialize)]
+struct LookupResponse {
+    accounts: Vec<LookupAccount>,
+}
+
+#[derive(Deserialize)]
+struct LookupAccount {
+    account_id: String,
 }
 
 #[derive(Deserialize)]
@@ -920,7 +987,18 @@ mod tests {
     use miden_protocol::account::auth::{AuthScheme, PublicKeyCommitment};
     use serde_json::json;
 
-    use super::{EXECUTE_TAG, Felt, Word, auth_config, canonical_json, payload_word};
+    use super::{
+        EXECUTE_TAG,
+        Felt,
+        LOOKUP_DOMAIN,
+        Rpo256,
+        Word,
+        auth_config,
+        canonical_json,
+        lookup_word,
+        payload_word,
+        reduced_felt,
+    };
 
     #[test]
     fn canonical_json_sorts_nested_keys_and_is_compact() {
@@ -977,5 +1055,17 @@ mod tests {
                 "guardian_scheme": "falcon",
             } })
         );
+    }
+
+    #[test]
+    fn lookup_word_hashes_the_domain_tag_the_timestamp_and_the_key() {
+        let key = Word::from([5u32, 6, 7, 8]);
+        let tag = payload_word(LOOKUP_DOMAIN);
+        let mut elements = tag.as_elements().to_vec();
+        elements.push(reduced_felt(1_700_000_000_000));
+        elements.extend_from_slice(key.as_elements());
+
+        assert_eq!(lookup_word(1_700_000_000_000, key), Rpo256::hash_elements(&elements));
+        assert_ne!(tag, Word::empty());
     }
 }

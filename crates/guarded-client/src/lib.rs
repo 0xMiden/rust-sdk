@@ -25,6 +25,7 @@ use miden_protocol::account::{
     StorageSlotName,
     StorageSlotPatch,
 };
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as EcdsaPublicKey;
 use miden_protocol::{Felt, Hasher, Word};
 use miden_standards::account::auth::AuthGuardedMultisig;
 use miden_standards::account::interface::{
@@ -186,6 +187,16 @@ pub struct GuardianExecution {
 // GUARDED CLIENT
 // ================================================================================================
 
+/// A proposal that Guardian holds, signed by the cosigner.
+struct Proposal {
+    summary: TransactionSummary,
+    signature: Signature,
+    /// The account nonce after the transaction.
+    nonce: u64,
+    /// The commitment of the account state that the transaction executes against.
+    base_commitment: Word,
+}
+
 /// A client for one guarded multisig account.
 ///
 /// It signs the Guardian requests with the cosigner key that the client authenticator holds.
@@ -235,10 +246,9 @@ where
     /// Guardian at `guardian_endpoint`. The authenticator of `client` must hold the `cosigner` key.
     /// If the store does not hold the account, the client imports the state that Guardian holds.
     ///
-    /// The client checks that the account is guarded by the Guardian at `guardian_endpoint`, but
-    /// not that its state is the on-chain state. Call [`Self::sync_state`] before the first
-    /// proposal: sync locks an imported private account whose state is not the on-chain state, and
-    /// an account that stays locked means that Guardian holds another state.
+    /// The client does not sync. Call [`Self::sync_state`] before the first proposal. Sync locks an
+    /// imported account whose state is not the on-chain state, and an account that stays locked
+    /// means that Guardian holds another state.
     ///
     /// # Errors
     ///
@@ -250,8 +260,6 @@ where
     ///   not `AuthGuardedMultisig`.
     /// - Returns [`GuardedClientError::CosignerNotApprover`] if the cosigner key is not an approver
     ///   of the account.
-    /// - Returns [`GuardedClientError::GuardianKeyMismatch`] if the account stores another Guardian
-    ///   key than the one of the Guardian at `guardian_endpoint`.
     pub async fn open(
         mut client: Client<AUTH>,
         guardian_endpoint: &str,
@@ -266,7 +274,6 @@ where
             None => guardian.get_state().await?,
         };
         check_account(&account, cosigner)?;
-        check_guardian_key(&account, guardian_endpoint).await?;
         if imported {
             client.add_account(&account, false).await?;
         }
@@ -324,16 +331,11 @@ where
         &self,
         request: TransactionRequest,
     ) -> Result<TransactionSummary, GuardedClientError> {
-        let (summary, _) = self.propose(&request).await?;
-        Ok(summary)
+        Ok(self.propose(&request).await?.summary)
     }
 
-    /// Submits a Guardian proposal for `request`, and returns its summary with the signature of the
-    /// cosigner over it.
-    async fn propose(
-        &self,
-        request: &TransactionRequest,
-    ) -> Result<(TransactionSummary, Signature), GuardedClientError> {
+    /// Submits a Guardian proposal for `request`, signed with the cosigner key.
+    async fn propose(&self, request: &TransactionRequest) -> Result<Proposal, GuardedClientError> {
         if !request.is_reproducible() {
             return Err(GuardedClientError::RequestNotReproducible);
         }
@@ -349,13 +351,15 @@ where
         // A proposal names the nonce that the account has after the transaction, and the state that
         // the summary is built on.
         let account = self.account().await?;
-        let nonce = account.nonce().as_canonical_u64() + 1;
-        let signature = self.guardian.sign_summary(&summary).await?;
-        self.guardian
-            .push_delta_proposal(nonce, account.to_commitment(), &summary, &signature, request)
-            .await?;
+        let proposal = Proposal {
+            signature: self.guardian.sign_summary(&summary).await?,
+            summary,
+            nonce: account.nonce().as_canonical_u64() + 1,
+            base_commitment: account.to_commitment(),
+        };
+        self.guardian.push_delta_proposal(&proposal, request).await?;
 
-        Ok((summary, signature))
+        Ok(proposal)
     }
 
     /// Returns the summary of the proposal with ID `proposal_id`.
@@ -375,14 +379,18 @@ where
     /// Guardian signature. The account must need no more approvals than the signature of the
     /// cosigner. A transaction of another account goes through the client unchanged.
     ///
-    /// If the client fails to execute, prove or submit a transaction that Guardian signed, it asks
-    /// Guardian to abandon the transaction, so that the account takes the next one without waiting
-    /// for Guardian to give up on it.
+    /// Guardian holds a transaction that it signed as pending, and refuses the next transaction of
+    /// the account until the transaction lands or Guardian gives up on it. If the transaction
+    /// cannot land, because the client fails to execute or prove it or the node rejects it, the
+    /// client asks Guardian to abandon it, so that the account takes the next transaction sooner.
+    /// The request is best effort: its outcome does not change the returned error.
     ///
     /// # Errors
     ///
     /// - Returns the errors of [`Self::propose_transaction`] for the guarded account.
     /// - Returns [`GuardedClientError::Refused`] if Guardian refuses to sign the transaction.
+    /// - Returns [`GuardedClientError::GuardianKeyMismatch`] if Guardian signs with another key than
+    ///   the Guardian key that the account stores.
     /// - Returns [`GuardedClientError::Client`] if the client cannot execute, prove or submit the
     ///   transaction.
     pub async fn submit_new_transaction(
@@ -394,33 +402,41 @@ where
             return Ok(self.client.submit_new_transaction(account_id, request).await?);
         }
 
-        let (summary, signature) = self.propose(&request).await?;
-        let message = summary.to_commitment();
-        let mut advice = vec![signature_advice(self.guardian.cosigner(), message, &signature)];
-
-        // The nonce of the transaction that Guardian acknowledged, which it holds as pending.
-        let mut acknowledged = None;
-        if !changes_guardian(&summary) {
-            let account = self.account().await?;
-            let nonce = account.nonce().as_canonical_u64() + 1;
-            let ack = self.guardian.push_delta(nonce, account.to_commitment(), &summary).await?;
-            advice.push(signature_advice(guardian_commitment(&account)?, message, &ack));
-            acknowledged = Some(nonce);
+        let proposal = self.propose(&request).await?;
+        let message = proposal.summary.to_commitment();
+        request.advice_map_mut().extend([signature_advice(
+            self.guardian.cosigner(),
+            message,
+            &proposal.signature,
+        )]);
+        if changes_guardian(&proposal.summary) {
+            return Ok(self.client.submit_new_transaction(self.account_id, request).await?);
         }
 
-        request.advice_map_mut().extend(advice);
-        match self.client.submit_new_transaction(self.account_id, request).await {
-            Ok(transaction_id) => Ok(transaction_id),
-            Err(err) => {
-                // Guardian holds the transaction as pending and refuses the next one of the account
-                // until it gives up on it. Abandoning frees the account sooner. Guardian refuses to
-                // abandon a transaction that reached the node and landed.
-                if let Some(nonce) = acknowledged {
-                    let _ = self.guardian.abandon_candidate(nonce, Some(message)).await;
-                }
-                Err(err.into())
-            },
+        let ack = self
+            .guardian
+            .push_delta(proposal.nonce, proposal.base_commitment, &proposal.summary)
+            .await?;
+        let result = self.submit_acknowledged(request, message, &ack).await;
+        if result.as_ref().is_err_and(cannot_land) {
+            let _ = self.guardian.abandon_candidate(proposal.nonce, message).await;
         }
+        result
+    }
+
+    /// Adds the Guardian signature `ack` over `message` to `request`, and submits it.
+    async fn submit_acknowledged(
+        &mut self,
+        mut request: TransactionRequest,
+        message: Word,
+        ack: &Signature,
+    ) -> Result<TransactionId, GuardedClientError> {
+        let guardian = guardian_commitment(&self.account().await?)?;
+        if signer_commitment(message, ack) != Some(guardian) {
+            return Err(GuardedClientError::GuardianKeyMismatch);
+        }
+        request.advice_map_mut().extend([signature_advice(guardian, message, ack)]);
+        Ok(self.client.submit_new_transaction(self.account_id, request).await?)
     }
 
     /// Asks Guardian to execute, prove and submit the proposal with `summary`, after the cosigners
@@ -473,10 +489,9 @@ where
         self.guardian.get_delta_proposals().await
     }
 
-    /// Asks Guardian to abandon the transaction of the account at `nonce`, which was submitted and
-    /// will not land, so that the account takes the next transaction. With `proposal_id`, Guardian
-    /// abandons the transaction only if it is that proposal. Poll [`Self::abandon_status`] for the
-    /// result.
+    /// Asks Guardian to abandon the transaction of the proposal with ID `proposal_id`, which it
+    /// holds at `nonce` and which will not land, so that the account takes the next transaction.
+    /// Poll [`Self::abandon_status`] for the result.
     ///
     /// # Errors
     ///
@@ -485,7 +500,7 @@ where
     pub async fn abandon_transaction(
         &self,
         nonce: u64,
-        proposal_id: Option<Word>,
+        proposal_id: Word,
     ) -> Result<AbandonRequest, GuardedClientError> {
         self.guardian.abandon_candidate(nonce, proposal_id).await
     }
@@ -711,22 +726,35 @@ fn signature_advice(key: Word, message: Word, signature: &Signature) -> (Word, V
     (Hasher::hash_elements(&elements), signature.to_encoded_signature(message))
 }
 
-/// Checks that `account` stores the key of the Guardian at `guardian_endpoint`, for the scheme of
-/// its Guardian key.
-///
-/// # Errors
-///
-/// - Returns [`GuardedClientError::GuardianKeyMismatch`] if the keys differ.
-async fn check_guardian_key(
-    account: &Account,
-    guardian_endpoint: &str,
-) -> Result<(), GuardedClientError> {
-    let stored = guardian_commitment(account)?;
-    let served = http::get_pubkey(guardian_endpoint.to_owned(), guardian_scheme(account)?).await?;
-    if Word::from(served) != stored {
-        return Err(GuardedClientError::GuardianKeyMismatch);
+/// Returns the commitment of the key that signed `message` with `signature`, or `None` if the
+/// signature is invalid. A Falcon signature carries its public key, and an ECDSA signature lets the
+/// key be recovered.
+fn signer_commitment(message: Word, signature: &Signature) -> Option<Word> {
+    match signature {
+        Signature::Falcon512Poseidon2(signature) => {
+            let public_key = signature.public_key();
+            public_key.verify(message, signature).then(|| public_key.to_commitment())
+        },
+        Signature::EcdsaK256Keccak(signature) => EcdsaPublicKey::recover_from(message, signature)
+            .ok()
+            .map(|key| key.to_commitment()),
     }
-    Ok(())
+}
+
+/// Returns `true` if the transaction that failed with `err` cannot land: the client failed to
+/// execute or prove it, or the node rejected it. A submission with an unknown outcome, or a failure
+/// after the node accepted the transaction, may still land.
+fn cannot_land(err: &GuardedClientError) -> bool {
+    matches!(
+        err,
+        GuardedClientError::GuardianKeyMismatch
+            | GuardedClientError::Client(
+                ClientError::TransactionExecutorError(_)
+                    | ClientError::TransactionProvingError(_)
+                    | ClientError::TransactionRequestError(_)
+                    | ClientError::RpcError(_)
+            )
+    )
 }
 
 /// Returns the commitment of the Guardian key that `account` stores.
@@ -737,7 +765,7 @@ fn guardian_commitment(account: &Account) -> Result<Word, GuardedClientError> {
             AuthGuardedMultisig::guardian_public_key_slot(),
             StorageMapKey::new(Word::empty()),
         )
-        .map_err(|err| GuardedClientError::InvalidResponse(err.to_string()))
+        .map_err(|_| GuardedClientError::AccountNotGuarded(account.id()))
 }
 
 // GUARDIAN KEY
@@ -967,7 +995,7 @@ mod tests {
         AccountStoragePatch,
         AccountType,
     };
-    use miden_client::auth::AuthSchemeId;
+    use miden_client::auth::{AuthSchemeId, AuthSecretKey};
     use miden_protocol::account::{AccountDelta, AccountVaultDelta, StorageMapPatchEntries};
     use miden_protocol::block::BlockNumber;
     use miden_protocol::transaction::{InputNotes, RawOutputNotes, TransactionSummaryUserParams};
@@ -1071,6 +1099,20 @@ mod tests {
         let approvers = [commitment(1), commitment(2)];
 
         assert_eq!(cosigner_commitments(&guarded_account(&approvers)), approvers);
+    }
+
+    #[test]
+    fn signer_commitment_recovers_the_key_of_a_valid_signature() {
+        let message = Word::from([1u32, 2, 3, 4]);
+        for key in
+            [AuthSecretKey::new_falcon512_poseidon2(), AuthSecretKey::new_ecdsa_k256_keccak()]
+        {
+            let signature = key.sign(message);
+            let commitment = Word::from(key.public_key().to_commitment());
+
+            assert_eq!(signer_commitment(message, &signature), Some(commitment));
+            assert_ne!(signer_commitment(Word::empty(), &signature), Some(commitment));
+        }
     }
 
     #[test]

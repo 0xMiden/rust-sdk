@@ -34,6 +34,7 @@ use crate::{
     GuardianStatus,
     HistoryPage,
     PendingProposal,
+    Proposal,
     sleep,
 };
 
@@ -48,7 +49,7 @@ const REPLAY_CODE: &str = "authentication_replay";
 const DELTA_NOT_FOUND_CODE: &str = "delta_not_found";
 
 const MAX_RETRIES: usize = 4;
-/// Delay before a retry when Guardian sends no `Retry-After` value.
+/// Delay before a retry.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,17 +151,18 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         Ok(account)
     }
 
-    /// Submits a proposal for the transaction with `summary`, which `request` reproduces, and signs
-    /// it as its proposer. `nonce` is the account nonce after the transaction, and
-    /// `base_commitment` the commitment of the account state that the summary is built on.
+    /// Submits `proposal`, which `request` reproduces, with the cosigner as its proposer.
     pub(crate) async fn push_delta_proposal(
         &self,
-        nonce: u64,
-        base_commitment: Word,
-        summary: &TransactionSummary,
-        signature: &Signature,
+        proposal: &Proposal,
         request: &TransactionRequest,
     ) -> Result<(), GuardedClientError> {
+        let Proposal {
+            summary,
+            signature,
+            nonce,
+            base_commitment,
+        } = proposal;
         let public_key = self.cosigner_public_key().await?;
         let request_bytes = request.to_bytes();
         let delta_payload = json!({
@@ -369,17 +371,18 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         }
     }
 
-    /// Asks Guardian to abandon the transaction it holds at `nonce`, which never landed. With
-    /// `proposal_id`, Guardian abandons the transaction only if it is that proposal.
+    /// Asks Guardian to abandon the transaction of the proposal with ID `proposal_id`, which it
+    /// holds at `nonce` and which never landed.
     pub(crate) async fn abandon_candidate(
         &self,
         nonce: u64,
-        proposal_id: Option<Word>,
+        proposal_id: Word,
     ) -> Result<AbandonRequest, GuardedClientError> {
-        let mut body = json!({ "account_id": self.account_id.to_hex(), "nonce": nonce });
-        if let Some(proposal_id) = proposal_id {
-            body["proposal_id"] = Value::String(proposal_id.to_hex());
-        }
+        let body = json!({
+            "account_id": self.account_id.to_hex(),
+            "nonce": nonce,
+            "proposal_id": proposal_id.to_hex(),
+        });
         let response: AbandonResponse =
             self.call(Method::POST, "/delta/candidate/abandon", &body, &[]).await?;
         Ok(AbandonRequest {
@@ -391,9 +394,10 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
     /// Signs `payload` and sends it to `path`: as the query of a `GET`, or as the JSON body of a
     /// `POST`.
     ///
-    /// A retryable refusal is sent again, up to [`MAX_RETRIES`] times. Every attempt is signed
-    /// again, because a replay refusal needs a new timestamp: another client that uses the same key
-    /// can move the timestamp floor.
+    /// A replay refusal, or a request that could not connect, is sent again up to [`MAX_RETRIES`]
+    /// times. Every attempt is signed again, because a replay refusal needs a new timestamp:
+    /// another client that uses the same key can move the timestamp floor. Other refusals go to the
+    /// caller, even retryable ones, because sending a write again can repeat it.
     async fn call<R: DeserializeOwned>(
         &self,
         method: Method,
@@ -425,11 +429,11 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
                 Err(err) => GuardedClientError::Connection(err),
             };
 
-            let Some(delay) = retry_delay(&error).filter(|_| retries < MAX_RETRIES) else {
+            if retries == MAX_RETRIES || !is_safe_to_retry(&error) {
                 return Err(error);
-            };
+            }
             retries += 1;
-            sleep(delay).await;
+            sleep(RETRY_INTERVAL).await;
         }
     }
 
@@ -894,18 +898,13 @@ async fn refused(response: reqwest::Response) -> GuardedClientError {
     }
 }
 
-/// Returns the delay before the request is sent again, or `None` if a retry cannot succeed.
-///
-/// A replay refusal needs only a new timestamp. Other retryable refusals wait for the delay that
-/// Guardian asks for. A request that could not connect never reached Guardian.
-fn retry_delay(error: &GuardedClientError) -> Option<Duration> {
+/// Returns `true` if sending the request again can succeed and cannot repeat it: a replay refusal
+/// needs only a new timestamp, and a request that could not connect never reached Guardian.
+fn is_safe_to_retry(error: &GuardedClientError) -> bool {
     match error {
-        GuardedClientError::Refused { code, .. } if code == REPLAY_CODE => Some(RETRY_INTERVAL),
-        GuardedClientError::Refused { retryable: true, retry_after_secs, .. } => {
-            Some(retry_after_secs.map_or(RETRY_INTERVAL, Duration::from_secs))
-        },
-        GuardedClientError::Connection(err) if is_connect_error(err) => Some(RETRY_INTERVAL),
-        _ => None,
+        GuardedClientError::Refused { code, .. } => code == REPLAY_CODE,
+        GuardedClientError::Connection(err) => is_connect_error(err),
+        _ => false,
     }
 }
 

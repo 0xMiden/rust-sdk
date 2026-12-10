@@ -343,11 +343,11 @@ async fn guardian_refuses_to_abandon_a_transaction_that_landed() {
     requester.sync_state().await.unwrap();
     assert!(requester.current_execution().await.unwrap().is_none());
 
-    let error = requester.abandon_transaction(1, None).await.unwrap_err();
+    let error = requester.abandon_transaction(1, summary.to_commitment()).await.unwrap_err();
     assert_eq!(error.refusal_code(), Some(refusal_codes::CANDIDATE_LANDED), "{error:?}");
 
-    let commitment = requester.client().get_account(requester.account_id()).await.unwrap().unwrap();
-    let status = requester.abandon_status(1, commitment.to_commitment()).await.unwrap();
+    let account = requester.client().get_account(requester.account_id()).await.unwrap().unwrap();
+    let status = requester.abandon_status(1, account.to_commitment()).await.unwrap();
     assert_eq!(status, AbandonStatus::Landed);
 }
 
@@ -428,45 +428,6 @@ async fn find_and_open_on_a_new_client(scheme: AuthSchemeId) {
         GuardedClient::open(client, &url(GUARDIAN_URL), key, account_id).await.unwrap();
     sync_once_guardian_has_the_state(&mut recovered).await;
     assert_synced(&recovered, 1).await;
-}
-
-#[tokio::test]
-#[ignore = "needs a local test node and a Guardian server"]
-async fn an_account_guarded_by_another_guardian_key_is_not_opened() {
-    let key = AuthSecretKey::new_falcon512_poseidon2();
-    let scheme = AuthSchemeId::Falcon512Poseidon2;
-    let approvers =
-        ApproverSet::new(vec![Approver::new(key.public_key().to_commitment(), scheme)], 1).unwrap();
-    let other_guardian = AuthSecretKey::new_falcon512_poseidon2().public_key().to_commitment();
-    let auth = AuthGuardedMultisig::new(
-        AuthGuardedMultisigConfig::new(
-            approvers,
-            GuardianConfig::new(Approver::new(other_guardian, scheme)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let account = AccountBuilder::new(rand::random())
-        .account_type(AccountType::Private)
-        .with_component(auth)
-        .with_component(BasicWallet)
-        .build_with_schema_commitment()
-        .unwrap();
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut client = plain_client(dir.path(), &key, account.id()).await;
-    client.add_account(&account, false).await.unwrap();
-    let error = GuardedClient::open(
-        client,
-        &url(GUARDIAN_URL),
-        key.public_key().to_commitment(),
-        account.id(),
-    )
-    .await
-    .err()
-    .unwrap();
-
-    assert!(matches!(error, GuardedClientError::GuardianKeyMismatch), "{error:?}");
 }
 
 #[tokio::test]

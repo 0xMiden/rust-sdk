@@ -20,9 +20,9 @@ pub fn default_threshold(account: &Account) -> Result<u32, GuardedClientError> {
     threshold(account, config)
 }
 
-/// Returns the number of approvals that a transaction of `account` needs when it calls the
-/// procedure with root `procedure`: the threshold of the procedure, or the default threshold if the
-/// procedure has none.
+/// Returns the threshold of the procedure with root `procedure` of `account`, or the default
+/// threshold if the procedure has none. A transaction needs the highest threshold of the procedures
+/// it calls.
 ///
 /// # Errors
 ///

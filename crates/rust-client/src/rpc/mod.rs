@@ -711,10 +711,10 @@ pub trait NodeRpcClient: Send + Sync {
     /// Sets the RPC limits internally to be used by the client.
     async fn set_rpc_limits(&self, limits: RpcLimits);
 
-    /// Fetches the RPC status without requiring Accept header validation.
+    /// Fetches the RPC status without the genesis commitment of the client.
     ///
-    /// This is useful for diagnostics when version negotiation fails, as it allows retrieving node
-    /// information even when there's a version mismatch.
+    /// This is useful for diagnostics when Accept header negotiation fails, as it allows retrieving
+    /// node information even when the client's genesis commitment does not match the node's.
     async fn get_status_unversioned(&self) -> Result<RpcStatusInfo, RpcError>;
 
     /// Fetches the status of a specific network note ID.

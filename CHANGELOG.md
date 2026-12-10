@@ -8,9 +8,12 @@
 * [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which returns `false` when the request has no explicit auth args or has an input note without an explicit authentication ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
 * [FEATURE][rust] Added the `miden-guarded-client` crate. `GuardedClient` manages one guarded multisig account: it submits signed transactions itself or asks Guardian to execute them, waits for the execution, and updates a locked private account with the Guardian state on sync. `GuardedClientBuilder` takes the client settings of `ClientBuilder`, the Guardian endpoint and the cosigner key, and registers a new account in Guardian or opens an existing one ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
 
+## 0.19.1 (2026-12-10)
+
 ### Fixes
 
 * [FIX][store] Updated `rusqlite` to `0.43`.
+* [FIX][rust] `GrpcClient::get_status_unversioned` works on `wasm32` targets. The status request has the `Accept` header of the other requests without the genesis commitment, because the node rejects the default `Accept` header of the fetch transport ([#2863](https://github.com/0xMiden/rust-sdk/pull/2863)).
 
 ## 0.19.0 (2026-12-02)
 

@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::GuardedClientError;
 use crate::{
+    AbandonRequest,
     ExecutionFailure,
     GuardianExecution,
     GuardianExecutionState,
@@ -43,6 +44,8 @@ const EXECUTE_TAG: &[u8] = b"guardian.ExecuteDeltaProposal\0";
 /// Refusal code of a request whose timestamp is not above the last one Guardian accepted from the
 /// same signer.
 const REPLAY_CODE: &str = "authentication_replay";
+/// Refusal code of a delta request when Guardian holds no transaction at the nonce.
+const DELTA_NOT_FOUND_CODE: &str = "delta_not_found";
 
 const MAX_RETRIES: usize = 4;
 /// Delay before a retry when Guardian sends no `Retry-After` value.
@@ -335,6 +338,56 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         parse_execution(proposal_id, envelope)
     }
 
+    /// Returns the Guardian execution of the account in progress, or `None` if there is none.
+    pub(crate) async fn get_current_execution(
+        &self,
+    ) -> Result<Option<GuardianExecution>, GuardedClientError> {
+        let query = json!({ "account_id": self.account_id.to_hex() });
+        let response: CurrentExecutionResponse =
+            self.call(Method::GET, "/delta/execution/current", &query, &[]).await?;
+        response
+            .execution
+            .map(|envelope| {
+                let proposal_id = parse_word(&envelope.proposal_id)?;
+                parse_execution(proposal_id, envelope)
+            })
+            .transpose()
+    }
+
+    /// Returns the transaction that Guardian holds at `nonce`, or `None` if it holds none.
+    pub(crate) async fn get_delta_record(
+        &self,
+        nonce: u64,
+    ) -> Result<Option<DeltaRecord>, GuardedClientError> {
+        let query = json!({ "account_id": self.account_id.to_hex(), "nonce": nonce });
+        match self.call(Method::GET, "/delta", &query, &[]).await {
+            Ok(record) => Ok(Some(record)),
+            Err(GuardedClientError::Refused { code, .. }) if code == DELTA_NOT_FOUND_CODE => {
+                Ok(None)
+            },
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Asks Guardian to abandon the transaction it holds at `nonce`, which never landed. With
+    /// `proposal_id`, Guardian abandons the transaction only if it is that proposal.
+    pub(crate) async fn abandon_candidate(
+        &self,
+        nonce: u64,
+        proposal_id: Option<Word>,
+    ) -> Result<AbandonRequest, GuardedClientError> {
+        let mut body = json!({ "account_id": self.account_id.to_hex(), "nonce": nonce });
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = Value::String(proposal_id.to_hex());
+        }
+        let response: AbandonResponse =
+            self.call(Method::POST, "/delta/candidate/abandon", &body, &[]).await?;
+        Ok(AbandonRequest {
+            state: response.state,
+            commitment: parse_word(&response.commitment)?,
+        })
+    }
+
     /// Signs `payload` and sends it to `path`: as the query of a `GET`, or as the JSON body of a
     /// `POST`.
     ///
@@ -484,13 +537,17 @@ fn sorted_keys(value: &Value) -> Value {
 }
 
 /// Returns the fields of the JSON object `payload` as query parameters. Every field must be a
-/// string.
-fn query_pairs(payload: &Value) -> Result<Vec<(&str, &str)>, GuardedClientError> {
+/// string or a number. Guardian signs a number as JSON, so it stays a number in `payload`.
+fn query_pairs(payload: &Value) -> Result<Vec<(&str, String)>, GuardedClientError> {
     let object = payload.as_object().ok_or_else(|| invalid("the query is not an object"))?;
     object
         .iter()
         .map(|(key, value)| {
-            let value = value.as_str().ok_or_else(|| invalid("a query field is not a string"))?;
+            let value = match value {
+                Value::String(value) => value.clone(),
+                Value::Number(value) => value.to_string(),
+                _ => return Err(invalid("a query field is not a string or a number")),
+            };
             Ok((key.as_str(), value))
         })
         .collect()
@@ -644,6 +701,32 @@ struct StateResponse {
 }
 
 #[derive(Deserialize)]
+struct CurrentExecutionResponse {
+    execution: Option<ExecutionEnvelope>,
+}
+
+#[derive(Deserialize)]
+struct AbandonResponse {
+    state: String,
+    commitment: String,
+}
+
+/// A transaction that Guardian holds, with the fields that tell how an abandon request ended.
+#[derive(Deserialize)]
+pub(crate) struct DeltaRecord {
+    #[serde(default)]
+    pub(crate) new_commitment: Option<String>,
+    pub(crate) status: DeltaRecordStatus,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeltaRecordStatus {
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ProposalsResponse {
     proposals: Vec<ProposalObject>,
 }
@@ -703,6 +786,8 @@ struct ProposalPayload {
 
 #[derive(Deserialize)]
 struct ExecutionEnvelope {
+    #[serde(default)]
+    proposal_id: String,
     state: String,
     #[serde(default)]
     error: Option<ExecutionErrorBody>,

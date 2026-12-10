@@ -127,6 +127,8 @@ pub mod refusal_codes {
     pub const EXECUTION_CONFLICT: &str = "GUARDIAN_EXECUTION_CONFLICT";
     /// Guardian is busy and asks the client to retry later.
     pub const EXECUTION_BUSY: &str = "GUARDIAN_EXECUTION_BUSY";
+    /// The transaction to abandon already landed.
+    pub const CANDIDATE_LANDED: &str = "GUARDIAN_CANDIDATE_LANDED";
     /// The account is paused in Guardian.
     pub const ACCOUNT_PAUSED: &str = "GUARDIAN_ACCOUNT_PAUSED";
     /// Guardian does not know the account.

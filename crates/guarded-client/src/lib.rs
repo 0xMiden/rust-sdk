@@ -135,6 +135,31 @@ pub struct HistoryAsset {
     pub amount: Option<String>,
 }
 
+/// How a request to abandon a transaction ended. See [`GuardedClient::abandon_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbandonStatus {
+    /// Guardian is still checking that the transaction did not land.
+    Waiting,
+    /// The transaction landed after all.
+    Landed,
+    /// Guardian abandoned the transaction, and the account is free for the next one.
+    Abandoned,
+    /// Guardian released the account, but the transaction can still land.
+    Retained,
+    /// Guardian holds no transaction or a state that the request does not explain.
+    Unexpected,
+}
+
+/// Guardian's answer to a request to abandon a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbandonRequest {
+    /// The state of the request, as Guardian names it.
+    pub state: String,
+    /// The account commitment after the transaction to abandon. Pass it to
+    /// [`GuardedClient::abandon_status`].
+    pub commitment: Word,
+}
+
 /// The status of a Guardian server.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GuardianStatus {
@@ -322,6 +347,10 @@ where
     /// Guardian signature. The account must need no more approvals than the signature of the
     /// cosigner. A transaction of another account goes through the client unchanged.
     ///
+    /// If the client fails to execute, prove or submit a transaction that Guardian signed, it asks
+    /// Guardian to abandon the transaction, so that the account takes the next one without waiting
+    /// for Guardian to give up on it.
+    ///
     /// # Errors
     ///
     /// - Returns the errors of [`Self::propose_transaction`] for the guarded account.
@@ -341,15 +370,29 @@ where
         let message = summary.to_commitment();
         let mut advice = vec![signature_advice(self.guardian.cosigner(), message, &signature)];
 
+        // The nonce of the transaction that Guardian acknowledged, which it holds as pending.
+        let mut acknowledged = None;
         if !changes_guardian(&summary) {
             let account = self.account().await?;
             let nonce = account.nonce().as_canonical_u64() + 1;
             let ack = self.guardian.push_delta(nonce, account.to_commitment(), &summary).await?;
             advice.push(signature_advice(guardian_commitment(&account)?, message, &ack));
+            acknowledged = Some(nonce);
         }
 
         request.advice_map_mut().extend(advice);
-        Ok(self.client.submit_new_transaction(self.account_id, request).await?)
+        match self.client.submit_new_transaction(self.account_id, request).await {
+            Ok(transaction_id) => Ok(transaction_id),
+            Err(err) => {
+                // Guardian holds the transaction as pending and refuses the next one of the account
+                // until it gives up on it. Abandoning frees the account sooner. Guardian refuses to
+                // abandon a transaction that reached the node and landed.
+                if let Some(nonce) = acknowledged {
+                    let _ = self.guardian.abandon_candidate(nonce, Some(message)).await;
+                }
+                Err(err.into())
+            },
+        }
     }
 
     /// Asks Guardian to execute, prove and submit the proposal with `summary`, after the cosigners
@@ -400,6 +443,47 @@ where
     /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
     pub async fn pending_proposals(&self) -> Result<Vec<PendingProposal>, GuardedClientError> {
         self.guardian.get_delta_proposals().await
+    }
+
+    /// Asks Guardian to abandon the transaction of the account at `nonce`, which was submitted and
+    /// will not land, so that the account takes the next transaction. With `proposal_id`, Guardian
+    /// abandons the transaction only if it is that proposal. Poll [`Self::abandon_status`] for the
+    /// result.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::Refused`] with [`refusal_codes::CANDIDATE_LANDED`] if the
+    ///   transaction already landed, or with another code if Guardian refuses the request.
+    pub async fn abandon_transaction(
+        &self,
+        nonce: u64,
+        proposal_id: Option<Word>,
+    ) -> Result<AbandonRequest, GuardedClientError> {
+        self.guardian.abandon_candidate(nonce, proposal_id).await
+    }
+
+    /// Returns how the request to abandon the transaction at `nonce`, whose account commitment is
+    /// `commitment`, ended.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+    pub async fn abandon_status(
+        &self,
+        nonce: u64,
+        commitment: Word,
+    ) -> Result<AbandonStatus, GuardedClientError> {
+        let record = self.guardian.get_delta_record(nonce).await?;
+        Ok(abandon_status_of(record.as_ref(), commitment))
+    }
+
+    /// Returns the Guardian execution of the account in progress, or `None` if there is none.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+    pub async fn current_execution(&self) -> Result<Option<GuardianExecution>, GuardedClientError> {
+        self.guardian.get_current_execution().await
     }
 
     /// Returns the latest Guardian execution of the proposal with ID `proposal_id`.
@@ -632,6 +716,29 @@ pub async fn guardian_status(
 // HELPERS
 // ================================================================================================
 
+/// Returns how a request to abandon the transaction with account commitment `commitment` ended,
+/// given the transaction that Guardian holds at its nonce.
+fn abandon_status_of(record: Option<&http::DeltaRecord>, commitment: Word) -> AbandonStatus {
+    let Some(record) = record else {
+        return AbandonStatus::Unexpected;
+    };
+    let same_transaction = record
+        .new_commitment
+        .as_deref()
+        .is_some_and(|new_commitment| new_commitment.eq_ignore_ascii_case(&commitment.to_hex()));
+    match (same_transaction, record.status.status.as_str()) {
+        (_, "candidate") => AbandonStatus::Waiting,
+        // Another transaction took the nonce.
+        (false, "canonical") => AbandonStatus::Abandoned,
+        (true, "canonical") => AbandonStatus::Landed,
+        (true, "retained") => AbandonStatus::Retained,
+        (true, "discarded") if record.status.reason.as_deref() == Some("client_abandoned") => {
+            AbandonStatus::Abandoned
+        },
+        _ => AbandonStatus::Unexpected,
+    }
+}
+
 /// Returns the wall-clock time in milliseconds. `std::time::Instant` is not available in the
 /// browser.
 fn now_ms() -> u64 {
@@ -821,6 +928,39 @@ mod tests {
     use miden_protocol::{Felt, ZERO};
 
     use super::*;
+
+    fn record(new_commitment: Word, status: &str, reason: Option<&str>) -> http::DeltaRecord {
+        http::DeltaRecord {
+            new_commitment: Some(new_commitment.to_hex()),
+            status: http::DeltaRecordStatus {
+                status: status.to_owned(),
+                reason: reason.map(str::to_owned),
+            },
+        }
+    }
+
+    #[test]
+    fn abandon_status_follows_the_transaction_at_the_nonce() {
+        let abandoned = Word::from([1u32, 0, 0, 0]);
+        let other = Word::from([2u32, 0, 0, 0]);
+        let status = |record: http::DeltaRecord| abandon_status_of(Some(&record), abandoned);
+
+        assert_eq!(status(record(abandoned, "candidate", None)), AbandonStatus::Waiting);
+        assert_eq!(status(record(abandoned, "canonical", None)), AbandonStatus::Landed);
+        assert_eq!(status(record(abandoned, "retained", None)), AbandonStatus::Retained);
+        assert_eq!(
+            status(record(abandoned, "discarded", Some("client_abandoned"))),
+            AbandonStatus::Abandoned
+        );
+        assert_eq!(
+            status(record(abandoned, "discarded", Some("expired"))),
+            AbandonStatus::Unexpected
+        );
+        assert_eq!(status(record(other, "canonical", None)), AbandonStatus::Abandoned);
+        assert_eq!(status(record(other, "candidate", None)), AbandonStatus::Waiting);
+        assert_eq!(status(record(other, "retained", None)), AbandonStatus::Unexpected);
+        assert_eq!(abandon_status_of(None, abandoned), AbandonStatus::Unexpected);
+    }
 
     fn commitment(index: u32) -> PublicKeyCommitment {
         PublicKeyCommitment::from(Word::from([index, 0, 0, 0]))

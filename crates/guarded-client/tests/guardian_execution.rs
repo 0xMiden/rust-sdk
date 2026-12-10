@@ -44,11 +44,13 @@ use miden_client::transaction::{
 use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
 use miden_guarded_client::{
+    AbandonStatus,
     GuardedClient,
     GuardedClientBuilder,
     GuardedClientError,
     guardian_status,
     procedure_root,
+    refusal_codes,
 };
 use tempfile::TempDir;
 
@@ -63,6 +65,9 @@ const FUNDING_AMOUNT: u64 = 10_000_000;
 /// Guardian refuses a proposal whose approval does not expire.
 const APPROVAL_EXPIRATION_DELTA: u32 = 1_000;
 const EXECUTION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Time for Guardian to abandon a transaction after the client asks it to. Its quarantine takes
+/// well under a minute.
+const ABANDON_TIMEOUT: Duration = Duration::from_secs(90);
 /// Time for the funding service to prove its transaction and for the node to commit it.
 const FUNDING_NOTE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -306,6 +311,75 @@ async fn guardian_lists_pending_proposals_and_the_history() {
     assert!(entry.input_notes.iter().any(|note| note.note_id == funding_note.id().to_hex()));
     let pending = requester.pending_proposals().await.unwrap();
     assert!(pending.iter().all(|proposal| proposal.proposal_id != proposal_id));
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn guardian_refuses_to_abandon_a_transaction_that_landed() {
+    let Cosigners {
+        proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+    requester.sync_state().await.unwrap();
+    assert!(requester.current_execution().await.unwrap().is_none());
+
+    let error = requester.abandon_transaction(1, None).await.unwrap_err();
+    assert_eq!(error.refusal_code(), Some(refusal_codes::CANDIDATE_LANDED), "{error:?}");
+
+    let commitment = requester.client().get_account(requester.account_id()).await.unwrap().unwrap();
+    let status = requester.abandon_status(1, commitment.to_commitment()).await.unwrap();
+    assert_eq!(status, AbandonStatus::Landed);
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn a_failed_submission_frees_the_account_in_guardian() {
+    let Cosigners { mut proposer, funding_note, _dirs, .. } = setup().await;
+
+    // The transaction expires one block after its reference block, before the client proves and
+    // submits it, after Guardian signed it.
+    let request = consume_note_request(&proposer, &funding_note)
+        .await
+        .expiration_delta(1)
+        .build()
+        .unwrap();
+    Box::pin(proposer.submit_new_transaction(proposer.account_id(), request))
+        .await
+        .unwrap_err();
+
+    // The client abandoned the transaction in Guardian, so Guardian takes the next one within its
+    // abandon quarantine. Without the abandon, the account stays pending for minutes.
+    let deadline = Instant::now() + ABANDON_TIMEOUT;
+    loop {
+        proposer.sync_state().await.unwrap();
+        let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+        match Box::pin(proposer.submit_new_transaction(proposer.account_id(), request)).await {
+            Ok(transaction_id) => {
+                wait_for_transaction(&mut proposer, transaction_id).await;
+                break;
+            },
+            Err(error) => {
+                assert_eq!(
+                    error.refusal_code(),
+                    Some(refusal_codes::CONFLICT_PENDING_DELTA),
+                    "{error:?}"
+                );
+                assert!(Instant::now() < deadline, "the account stays pending: {error:?}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            },
+        }
+    }
+    assert_synced(&proposer, 1).await;
 }
 
 #[tokio::test]

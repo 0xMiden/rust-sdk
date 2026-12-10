@@ -6,7 +6,7 @@
 //!
 //! - Self-executed: the client proves and submits a request that carries every signature.
 //! - Guardian-executed: Guardian executes, proves and submits a proposal that the cosigners signed.
-//!   The client never proves it. After Guardian commits the transaction, [`GuardedClient::sync`]
+//!   The client never proves it. After Guardian commits the transaction, [`GuardedClient::sync_state`]
 //!   updates the account and the output notes.
 
 use std::ops::{Deref, DerefMut};
@@ -102,7 +102,7 @@ where
     /// returns a guarded client for it. The authenticator of `client` must hold the `cosigner` key.
     /// The account does not go on chain until its first transaction.
     ///
-    /// The client does not sync. Call [`Self::sync`] before the first proposal.
+    /// The client does not sync. Call [`Self::sync_state`] before the first proposal.
     ///
     /// # Errors
     ///
@@ -134,7 +134,7 @@ where
     /// Guardian at `guardian_endpoint`. The authenticator of `client` must hold the `cosigner` key.
     /// If the store does not hold the account, the client imports the state that Guardian holds.
     ///
-    /// The client does not sync. Call [`Self::sync`] before the first proposal.
+    /// The client does not sync. Call [`Self::sync_state`] before the first proposal.
     ///
     /// # Errors
     ///
@@ -237,24 +237,30 @@ where
         self.guardian.get_delta_proposal(proposal_id).await
     }
 
-    /// Executes, proves and submits `request` with the client, signed by the cosigner and by
-    /// Guardian.
+    /// Executes, proves and submits `request` against the account with `account_id`, like
+    /// [`Client::submit_new_transaction`].
     ///
-    /// The client proposes the transaction in Guardian with the signature of the cosigner, and
-    /// Guardian signs the transaction when the client submits its summary. A transaction that only
-    /// changes the Guardian key needs no Guardian signature. The account must need no more
-    /// approvals than the signature of the cosigner.
+    /// A transaction of the guarded account is signed by the cosigner and by Guardian: the client
+    /// proposes it in Guardian with the signature of the cosigner, and Guardian signs it when the
+    /// client submits its summary. A transaction that only changes the Guardian key needs no
+    /// Guardian signature. The account must need no more approvals than the signature of the
+    /// cosigner. A transaction of another account goes through the client unchanged.
     ///
     /// # Errors
     ///
-    /// - Returns the errors of [`Self::propose_transaction`].
+    /// - Returns the errors of [`Self::propose_transaction`] for the guarded account.
     /// - Returns [`GuardedClientError::Refused`] if Guardian refuses to sign the transaction.
     /// - Returns [`GuardedClientError::Client`] if the client cannot execute, prove or submit the
     ///   transaction.
-    pub async fn submit_transaction(
+    pub async fn submit_new_transaction(
         &mut self,
+        account_id: AccountId,
         mut request: TransactionRequest,
     ) -> Result<TransactionId, GuardedClientError> {
+        if account_id != self.account_id {
+            return Ok(self.client.submit_new_transaction(account_id, request).await?);
+        }
+
         let (summary, signature) = self.propose(&request).await?;
         let message = summary.to_commitment();
         let mut advice = vec![signature_advice(self.guardian.cosigner(), message, &signature)];
@@ -278,7 +284,7 @@ where
     /// - Returns [`GuardedClientError::SummaryAccountMismatch`] if `summary` is for another
     ///   account.
     /// - Returns [`GuardedClientError::GuardianSwitchExecutesLocally`] if the transaction changes
-    ///   the Guardian of the account. Use [`Self::submit_transaction`] for it.
+    ///   the Guardian of the account. Use [`Self::submit_new_transaction`] for it.
     /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the execution.
     pub async fn request_guardian_execution(
         &mut self,
@@ -341,8 +347,8 @@ where
     // SYNC
     // --------------------------------------------------------------------------------------------
 
-    /// Syncs the client with the network, and then updates a locked account with the state that
-    /// Guardian holds.
+    /// Syncs the client with the network like [`Client::sync_state`], and then updates a locked
+    /// guarded account with the state that Guardian holds.
     ///
     /// Sync locks a private account when another party commits a transaction of the account, for
     /// example Guardian. The client accepts the Guardian state only if its commitment is the
@@ -357,9 +363,28 @@ where
     /// - Returns [`GuardedClientError::Client`] if the sync with the node fails.
     /// - Returns the Guardian error if fetching the Guardian state fails, after the sync with the
     ///   node. The store keeps the sync with the node, so a later sync retries the Guardian step.
-    pub async fn sync(&mut self) -> Result<SyncSummary, GuardedClientError> {
-        let mut sync = self.client.sync_state().await?;
+    pub async fn sync_state(&mut self) -> Result<SyncSummary, GuardedClientError> {
+        let sync = self.client.sync_state().await?;
+        self.update_locked_account(sync).await
+    }
 
+    /// Syncs the chain state like [`Client::sync_chain`], without the note transport, and then
+    /// updates a locked guarded account like [`Self::sync_state`].
+    ///
+    /// # Errors
+    ///
+    /// - Returns the errors of [`Self::sync_state`].
+    pub async fn sync_chain(&mut self) -> Result<SyncSummary, GuardedClientError> {
+        let sync = self.client.sync_chain().await?;
+        self.update_locked_account(sync).await
+    }
+
+    /// Takes the Guardian state if `sync` left the guarded account locked. While Guardian does not
+    /// hold the on-chain state, the account stays locked and in [`SyncSummary::locked_accounts`].
+    async fn update_locked_account(
+        &mut self,
+        mut sync: SyncSummary,
+    ) -> Result<SyncSummary, GuardedClientError> {
         let (_, status) = self
             .client
             .get_account_header(self.account_id)
@@ -400,8 +425,10 @@ where
 
     /// Returns the underlying client, for the operations that the guarded client does not wrap.
     ///
-    /// Sync with [`Self::sync`] rather than [`Client::sync_state`], so that a locked guarded
-    /// account gets its new state.
+    /// [`Self::sync_state`], [`Self::sync_chain`] and [`Self::submit_new_transaction`] take the
+    /// place of the client methods of the same name. Calling those on the returned client skips
+    /// Guardian: a locked guarded account does not get its new state, and a transaction of the
+    /// guarded account lacks the Guardian signature.
     pub fn client_mut(&mut self) -> &mut Client<AUTH> {
         &mut self.client
     }

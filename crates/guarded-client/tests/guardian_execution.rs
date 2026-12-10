@@ -83,9 +83,9 @@ async fn guardian_executes_a_signed_proposal() {
 
     // Neither client executed the transaction, so sync gets the new state from Guardian.
     let expected_nonce = 1;
-    proposer.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
     assert_synced(&proposer, expected_nonce).await;
-    requester.sync().await.unwrap();
+    requester.sync_state().await.unwrap();
     assert_synced(&requester, expected_nonce).await;
 }
 
@@ -123,9 +123,9 @@ async fn guardian_executes_a_proposal_with_an_output_note() {
     requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
 
     let expected_nonce = 1;
-    proposer.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
     assert_synced(&proposer, expected_nonce).await;
-    requester.sync().await.unwrap();
+    requester.sync_state().await.unwrap();
     assert_synced(&requester, expected_nonce).await;
 }
 
@@ -147,7 +147,7 @@ async fn cosigners_converge_after_a_proposal_from_each() {
 
     // The cosigners swap roles. The requester proposes the next transaction from the state that its
     // sync gets from Guardian, and the proposer asks Guardian to execute it.
-    requester.sync().await.unwrap();
+    requester.sync_state().await.unwrap();
     let second_note = request_funds(requester.account_id()).await;
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
@@ -156,9 +156,9 @@ async fn cosigners_converge_after_a_proposal_from_each() {
     proposer.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
 
     let expected_nonce = 2;
-    proposer.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
     assert_synced(&proposer, expected_nonce).await;
-    requester.sync().await.unwrap();
+    requester.sync_state().await.unwrap();
     assert_synced(&requester, expected_nonce).await;
 }
 
@@ -174,7 +174,9 @@ async fn a_cosigner_submits_a_transaction_signed_by_guardian() {
 
     // The proposer executes, proves and submits the transaction itself. Guardian only signs it.
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
-    let transaction_id = proposer.submit_transaction(request).await.unwrap();
+    let transaction_id = Box::pin(proposer.submit_new_transaction(proposer.account_id(), request))
+        .await
+        .unwrap();
     wait_for_transaction(&mut proposer, transaction_id).await;
 
     let expected_nonce = 1;
@@ -201,7 +203,7 @@ async fn guardian_executes_a_proposal_of_an_ecdsa_account() {
         .await
         .unwrap();
 
-    proposer.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
     assert_synced(&proposer, 1).await;
     sync_once_guardian_has_the_state(&mut requester).await;
     assert_synced(&requester, 1).await;
@@ -218,7 +220,9 @@ async fn an_ecdsa_cosigner_submits_a_transaction_signed_by_guardian() {
     } = setup_with(AuthSchemeId::EcdsaK256Keccak).await;
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
-    let transaction_id = proposer.submit_transaction(request).await.unwrap();
+    let transaction_id = Box::pin(proposer.submit_new_transaction(proposer.account_id(), request))
+        .await
+        .unwrap();
     wait_for_transaction(&mut proposer, transaction_id).await;
 
     assert_synced(&proposer, 1).await;
@@ -245,7 +249,7 @@ async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
         .unwrap();
 
     // The requester proposes and executes a second transaction while the proposer does not sync.
-    requester.sync().await.unwrap();
+    requester.sync_state().await.unwrap();
     let second_note = request_funds(requester.account_id()).await;
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
@@ -257,9 +261,9 @@ async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
 
     // One sync of the proposer catches up on both transactions.
     let expected_nonce = 2;
-    proposer.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
     assert_synced(&proposer, expected_nonce).await;
-    requester.sync().await.unwrap();
+    requester.sync_state().await.unwrap();
     assert_synced(&requester, expected_nonce).await;
 }
 
@@ -293,7 +297,7 @@ async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
     );
 
     // After a sync the proposer builds on the current state, and Guardian accepts the proposal.
-    proposer.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
     assert_synced(&proposer, 1).await;
     let request = consume_note_request(&proposer, &second_note).await.build().unwrap();
     proposer.propose_transaction(request).await.unwrap();
@@ -318,7 +322,13 @@ async fn a_request_without_explicit_auth_args_is_not_proposed() {
 /// the account locked.
 async fn sync_once_guardian_has_the_state(client: &mut GuardedClient<FilesystemKeyStore>) {
     let deadline = Instant::now() + EXECUTION_TIMEOUT;
-    while client.sync().await.unwrap().locked_accounts.contains(&client.account_id()) {
+    while client
+        .sync_state()
+        .await
+        .unwrap()
+        .locked_accounts
+        .contains(&client.account_id())
+    {
         assert!(Instant::now() < deadline, "the account stays locked");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -331,7 +341,7 @@ async fn wait_for_transaction(
 ) {
     let deadline = Instant::now() + EXECUTION_TIMEOUT;
     loop {
-        client.sync().await.unwrap();
+        client.sync_state().await.unwrap();
         let transactions = client
             .get_transactions(TransactionFilter::Ids(vec![transaction_id]))
             .await
@@ -402,8 +412,8 @@ async fn setup_with(scheme: AuthSchemeId) -> Cosigners {
         .open(account_id)
         .await
         .unwrap();
-    proposer.sync().await.unwrap();
-    requester.sync().await.unwrap();
+    proposer.sync_state().await.unwrap();
+    requester.sync_state().await.unwrap();
 
     let funding_note = request_funds(account_id).await;
     Cosigners {

@@ -142,7 +142,7 @@ where
     /// Registers `account` in Guardian, stores it, and returns a client for it. The account does
     /// not go on chain until its first transaction.
     ///
-    /// The client does not sync. Call [`GuardedClient::sync`] before the first proposal.
+    /// The client does not sync. Call [`GuardedClient::sync_state`] before the first proposal.
     ///
     /// # Errors
     ///
@@ -163,7 +163,7 @@ where
     /// Returns a client for the account with `account_id`. If the store does not hold the account,
     /// the client imports the account state that Guardian holds.
     ///
-    /// The client does not sync. Call [`GuardedClient::sync`] before the first proposal.
+    /// The client does not sync. Call [`GuardedClient::sync_state`] before the first proposal.
     ///
     /// # Errors
     ///

@@ -12,9 +12,9 @@
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
-use miden_client::Client;
 use miden_client::sync::SyncSummary;
 use miden_client::transaction::{TransactionId, TransactionRequest, TransactionSummary};
+use miden_client::{Client, ClientError};
 use miden_protocol::account::auth::{AuthScheme, PublicKeyCommitment, Signature};
 use miden_protocol::account::{
     Account,
@@ -346,30 +346,39 @@ where
     ///
     /// Sync locks a private account when another party commits a transaction of the account, for
     /// example Guardian. The client accepts the Guardian state only if its commitment is the
-    /// on-chain commitment at the sync height.
+    /// on-chain commitment.
     ///
-    /// The store keeps the sync with the node also when a Guardian step fails, so a later sync can
-    /// retry the failed step. For example, the Guardian state can be ahead of the chain at the sync
-    /// height ([`miden_client::ClientError::AccountCommitmentMismatch`]).
+    /// Guardian holds the new state a few seconds after the node commits a transaction that another
+    /// client submitted. A sync in between leaves the account locked, as [`Client::sync_state`]
+    /// does, and lists it in [`SyncSummary::locked_accounts`]. A later sync takes the state.
     ///
     /// # Errors
     ///
-    /// - Returns [`GuardedClientError::Client`] if the sync with the node fails, or if the Guardian
-    ///   state does not match the on-chain commitment of the account.
+    /// - Returns [`GuardedClientError::Client`] if the sync with the node fails.
     /// - Returns the Guardian error if fetching the Guardian state fails, after the sync with the
-    ///   node.
+    ///   node. The store keeps the sync with the node, so a later sync retries the Guardian step.
     pub async fn sync(&mut self) -> Result<SyncSummary, GuardedClientError> {
-        let sync = self.client.sync_state().await?;
+        let mut sync = self.client.sync_state().await?;
 
         let (_, status) = self
             .client
             .get_account_header(self.account_id)
             .await?
             .ok_or(GuardedClientError::AccountNotTracked(self.account_id))?;
-        if status.is_locked() {
-            self.take_guardian_state().await?;
+        if !status.is_locked() {
+            return Ok(sync);
         }
 
+        let unlocked = match self.take_guardian_state().await {
+            Ok(()) => true,
+            // Guardian does not hold the on-chain state yet.
+            Err(GuardedClientError::Client(ClientError::AccountCommitmentMismatch(_))) => false,
+            Err(err) => return Err(err),
+        };
+        sync.locked_accounts.retain(|account_id| *account_id != self.account_id);
+        if !unlocked {
+            sync.locked_accounts.push(self.account_id);
+        }
         Ok(sync)
     }
 

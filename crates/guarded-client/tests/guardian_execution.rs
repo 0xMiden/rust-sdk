@@ -40,7 +40,7 @@ use miden_client::transaction::{
     TransactionRequestBuilder,
     TransactionStatus,
 };
-use miden_client::{ClientError, Deserializable, Word};
+use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
 use miden_guarded_client::{GuardedClient, GuardedClientBuilder, GuardedClientError};
 use tempfile::TempDir;
@@ -313,21 +313,14 @@ async fn a_request_without_explicit_auth_args_is_not_proposed() {
     assert!(matches!(error, GuardedClientError::RequestNotReproducible), "{error:?}");
 }
 
-/// Syncs `client` until it can take the Guardian state of the account. After another cosigner
-/// submits a transaction, Guardian makes it canonical a few seconds after the node commits it, and
-/// a sync in between finds the Guardian state behind the chain.
+/// Syncs `client` until the account is not locked. After another client submits a transaction,
+/// Guardian holds the new state a few seconds after the node commits it. A sync in between leaves
+/// the account locked.
 async fn sync_once_guardian_has_the_state(client: &mut GuardedClient<FilesystemKeyStore>) {
     let deadline = Instant::now() + EXECUTION_TIMEOUT;
-    loop {
-        match client.sync().await {
-            Ok(_) => return,
-            Err(GuardedClientError::Client(ClientError::AccountCommitmentMismatch(_)))
-                if Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            },
-            Err(error) => panic!("sync failed: {error:?}"),
-        }
+    while client.sync().await.unwrap().locked_accounts.contains(&client.account_id()) {
+        assert!(Instant::now() < deadline, "the account stays locked");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 

@@ -36,7 +36,7 @@ use miden_client::rpc::{Endpoint, GrpcClient, NodeRpcClient};
 use miden_client::transaction::{InputNote, TransactionRequestBuilder};
 use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
-use miden_guarded_client::{GuardedClient, GuardedClientBuilder};
+use miden_guarded_client::{GuardedClient, GuardedClientBuilder, GuardedClientError};
 use tempfile::TempDir;
 
 /// Endpoints as `(environment variable, default)`. The defaults match `make start-node-background`
@@ -154,6 +154,90 @@ async fn cosigners_converge_after_a_proposal_from_each() {
     assert_synced(&proposer, expected_nonce).await;
     requester.sync().await.unwrap();
     assert_synced(&requester, expected_nonce).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+
+    // The requester proposes and executes a second transaction while the proposer does not sync.
+    requester.sync().await.unwrap();
+    let second_note = request_funds(requester.account_id()).await;
+    let request = consume_note_request(&requester, &second_note).await.build().unwrap();
+    let summary = requester.propose_transaction(request).await.unwrap();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+
+    // One sync of the proposer applies both transactions: the first from the summary it proposed,
+    // the second from the summary that Guardian holds.
+    let expected_nonce = 2;
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+
+    // The proposer has not synced, so it builds the next proposal on the state before the first
+    // transaction.
+    let second_note = request_funds(proposer.account_id()).await;
+    let request = consume_note_request(&proposer, &second_note).await.build().unwrap();
+    let error = proposer.propose_transaction(request).await.unwrap_err();
+    assert!(matches!(error, GuardedClientError::Refused { .. }), "{error:?}");
+
+    // After a sync the proposer builds on the current state, and Guardian accepts the proposal.
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, 1).await;
+    let request = consume_note_request(&proposer, &second_note).await.build().unwrap();
+    proposer.propose_transaction(request).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn a_request_without_explicit_auth_args_is_not_proposed() {
+    let Cosigners { proposer, funding_note, _dirs, .. } = setup().await;
+
+    let request = TransactionRequestBuilder::new()
+        .explicit_input_notes([(InputNote::unauthenticated(funding_note), None)])
+        .build()
+        .unwrap();
+    let error = proposer.propose_transaction(request).await.unwrap_err();
+
+    assert!(matches!(error, GuardedClientError::RequestNotReproducible), "{error:?}");
 }
 
 /// Checks that the account of `client` has `expected_nonce` and the state commitment on the chain.

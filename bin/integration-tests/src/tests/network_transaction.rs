@@ -483,7 +483,7 @@ pub async fn test_counter_contract_ntx(client_config: ClientConfig) -> Result<()
             native_account.id(),
             network_account.id(),
             source_manager.clone(),
-            &mut client.rng(),
+            client.rng(),
         )?;
         network_notes.push(network_note);
     }
@@ -530,12 +530,8 @@ pub async fn test_recall_note_before_ntx_consumes_it(client_config: ClientConfig
 
     let wallet = client.insert_wallet(AccountType::Public).await?;
 
-    let network_note = get_network_note(
-        wallet.id(),
-        network_account.id(),
-        client.source_manager(),
-        &mut client.rng(),
-    )?;
+    let network_note =
+        get_network_note(wallet.id(), network_account.id(), client.source_manager(), client.rng())?;
     // Prepare both transactions
     let tx_request = TransactionRequestBuilder::new()
         .own_output_notes(vec![network_note.clone()])
@@ -600,7 +596,7 @@ pub async fn test_note_reader_finds_note_consumed_by_ntx(
         sender_account.id(),
         network_account_id,
         client.source_manager(),
-        &mut client.rng(),
+        client.rng(),
     )?;
     // Captured before `network_note` is moved into the request below, so the consumed note can be
     // matched later by its stable details commitment.
@@ -669,7 +665,7 @@ pub async fn test_network_note_consumed_by_ntx(client_config: ClientConfig) -> R
         sender_account.id(),
         network_account_id,
         client.source_manager(),
-        &mut client.rng(),
+        client.rng(),
     )?;
     // Captured before `network_note` is moved into the request below, so the consumed note can be
     // matched later by its stable details commitment.
@@ -1007,7 +1003,7 @@ pub async fn test_watch_network_account(client_config: ClientConfig) -> Result<(
             native_account.id(),
             network_account_id,
             source_manager.clone(),
-            &mut client_1.rng(),
+            client_1.rng(),
         )?;
         network_notes.push(network_note);
     }

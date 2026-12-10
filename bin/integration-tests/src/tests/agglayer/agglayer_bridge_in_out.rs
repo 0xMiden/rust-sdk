@@ -4,12 +4,12 @@
 //!
 //! Setup & config:
 //! 1. Import the pre-deployed bridge and agglayer faucet accounts
-//! 2. Register faucet in bridge via CONFIG_AGG_BRIDGE note
+//! 2. Register faucet in bridge via `CONFIG_AGG_BRIDGE` note
 //! 3. Create and deploy destination account (basic wallet)
 //!
 //! Bridge-in (x2):
 //! 4. Generate CLAIM proof data by calling foundry test for the destination account
-//! 5. Submit UPDATE_GER note -> consumed by bridge as network transaction
+//! 5. Submit `UPDATE_GER` note -> consumed by bridge as network transaction
 //! 6. Submit CLAIM note -> consumed by bridge as network transaction, which produces MINT note
 //! 7. MINT note consumed by agglayer faucet, which produces P2ID note
 //! 8. Destination account consumes the resulting P2ID note
@@ -59,6 +59,7 @@ const TEST_L1_DESTINATION: &str = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
 /// Everything but the destination account is pre-deployed and imported (see [`AgglayerConfig`]).
 /// The destination is created fresh on every run, so a claim always targets an account that has
 /// never claimed before.
+#[allow(clippy::too_many_lines)]
 pub async fn test_agglayer_bridge_in_out(client_config: ClientConfig) -> Result<()> {
     let agglayer_config = AgglayerConfig::from_env()?;
     let _agglayer_accounts = agglayer_config.claim()?;
@@ -157,9 +158,9 @@ pub async fn test_agglayer_bridge_in_out(client_config: ClientConfig) -> Result<
         // Submit CLAIM note: done by the user (or could also be a claim manager entity)
         let miden_claim_amount = leaf_data
             .amount
-            .scale_to_asset_amount(scale as u32)
+            .scale_to_asset_amount(u32::from(scale))
             .expect("amount should scale successfully");
-        println!("[bridge_in_out] Round {round}: miden claim amount: {:?}", miden_claim_amount);
+        println!("[bridge_in_out] Round {round}: miden claim amount: {miden_claim_amount:?}");
 
         let claim_inputs = ClaimNoteStorage {
             proof_data,
@@ -199,7 +200,7 @@ pub async fn test_agglayer_bridge_in_out(client_config: ClientConfig) -> Result<
             .account_reader(destination_account.id())
             .get_balance(agglayer_faucet_id)
             .await?;
-        println!("[bridge_in_out] Round {round}: destination balance: {}", dest_balance);
+        println!("[bridge_in_out] Round {round}: destination balance: {dest_balance}");
         assert!(
             dest_balance > AssetAmount::ZERO,
             "destination should have positive balance after bridge-in round {round}"
@@ -232,7 +233,7 @@ pub async fn test_agglayer_bridge_in_out(client_config: ClientConfig) -> Result<
         destination_account.id(),
         user.rng(),
     )?;
-    println!("[bridge_in_out] B2AGG note created with amount: {}", BRIDGE_OUT_AMOUNT);
+    println!("[bridge_in_out] B2AGG note created with amount: {BRIDGE_OUT_AMOUNT}");
 
     let b2agg_output_tx =
         TransactionRequestBuilder::new().own_output_notes(vec![b2agg_note]).build()?;

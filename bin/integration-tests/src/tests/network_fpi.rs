@@ -118,7 +118,7 @@ pub async fn test_network_fpi(client_config: ClientConfig) -> Result<()> {
         target_network_account.id(),
         &network_fpi_note_script,
         client2.source_manager(),
-        &mut client2.rng(),
+        client2.rng(),
     )?;
 
     let tx_request = TransactionRequestBuilder::new().own_output_notes([network_note]).build()?;

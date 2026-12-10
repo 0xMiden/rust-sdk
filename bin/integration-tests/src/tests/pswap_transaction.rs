@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use miden_client::account::AccountType;
 use miden_client::asset::{AssetAmount, FungibleAsset};
 use miden_client::note::{Note, NoteType, PswapNote};
-use miden_client::testing::common::*;
+use miden_client::testing::common::MINT_AMOUNT;
 use miden_client::transaction::{PswapTransactionData, TransactionRequestBuilder};
 use tracing::info;
 

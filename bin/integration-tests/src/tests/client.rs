@@ -44,7 +44,15 @@ use miden_client::store::{
     TransactionFilter,
 };
 use miden_client::testing::account_id::AccountIdBuilder;
-use miden_client::testing::common::*;
+use miden_client::testing::common::{
+    ACCOUNT_ID_REGULAR,
+    AccountSetup,
+    Keystore,
+    MINT_AMOUNT,
+    TRANSFER_AMOUNT,
+    auth_component,
+    create_test_store_path,
+};
 use miden_client::transaction::{
     DiscardCause,
     PaymentNoteDescription,
@@ -530,7 +538,7 @@ pub async fn test_sync_notes_chunks_when_exceeding_limits(
     let mut tags: BTreeSet<NoteTag> = (0..limits.note_tags_limit).map(NoteTag::new).collect();
     tags.insert(real_tag);
     let blocks = grpc.sync_notes(BlockNumber::from(0u32), sync_height, &tags).await?;
-    assert!(tags.len() as u32 > limits.note_tags_limit);
+    assert!(tags.len() > limits.note_tags_limit as usize);
     assert!(
         blocks.iter().any(|b| b.notes.contains_key(&minted_note.id())),
         "expected the minted note in the sync_notes response",
@@ -574,7 +582,7 @@ pub async fn test_sync_transactions_chunks_when_exceeding_limits(
     let txs = grpc
         .sync_transactions(BlockNumber::from(0u32), sync_height, account_ids.clone())
         .await?;
-    assert!(account_ids.len() as u32 > limits.account_ids_limit);
+    assert!(account_ids.len() > limits.account_ids_limit as usize);
     assert!(
         txs.iter().any(|t| t.transaction_header.id() == tx_id),
         "expected the executed transaction in the sync_transactions response",
@@ -585,6 +593,7 @@ pub async fn test_sync_transactions_chunks_when_exceeding_limits(
 
 /// This test runs 3 mint transactions that get included in different blocks so that once we sync we
 /// can check that each transaction gets marked as committed in the corresponding block.
+#[allow(clippy::too_many_lines)]
 pub async fn test_multiple_transactions_can_be_committed_in_different_blocks_without_sync(
     client_config: ClientConfig,
 ) -> Result<()> {
@@ -768,7 +777,10 @@ pub async fn test_consume_multiple_expected_notes(client_config: ClientConfig) -
     // Filter notes by ownership
     let expected_notes = all_expected_notes.into_iter();
     let client_notes: Vec<_> = client.get_input_notes(NoteFilter::All).await.unwrap();
-    let client_notes_ids: Vec<_> = client_notes.iter().filter_map(|note| note.id()).collect();
+    let client_notes_ids: Vec<_> = client_notes
+        .iter()
+        .filter_map(miden_client::store::InputNoteRecord::id)
+        .collect();
 
     let (client_owned_notes, unauth_owned_notes): (Vec<_>, Vec<_>) =
         expected_notes.partition(|note| client_notes_ids.contains(&note.id()));
@@ -1273,8 +1285,9 @@ pub async fn test_expired_transaction_fails(client_config: ClientConfig) -> Resu
     Ok(())
 }
 
-/// Tests that RPC methods that are not directly related to the client logic (like GetBlockByNumber)
-/// work correctly
+/// Tests that RPC methods that are not directly related to the client logic (like
+/// `GetBlockByNumber`) work correctly
+#[allow(clippy::too_many_lines)]
 pub async fn test_unused_rpc_api(client_config: ClientConfig) -> Result<()> {
     let mut client = client_config.into_client().await?;
 
@@ -1546,6 +1559,7 @@ pub async fn test_output_only_note(client_config: ClientConfig) -> Result<()> {
 /// - Requesting with one specific key returns `PartialMap` covering just that key.
 /// - Requesting several keys, one of them absent from the map, returns a single `PartialMap`
 ///   covering all of them, proving the absent one holds no value.
+#[allow(clippy::too_many_lines)]
 pub async fn test_get_account_storage_map_key_filtering(client_config: ClientConfig) -> Result<()> {
     let mut client = client_config.into_client().await?;
     client.wait_for_node().await;
@@ -1643,7 +1657,7 @@ pub async fn test_get_account_storage_map_key_filtering(client_config: ClientCon
             let value = partial_smt.get_value(&map_key_1.hash().as_word())?;
             assert_eq!(value, map_value_1, "value should match the requested key's value");
         },
-        other => anyhow::bail!("expected PartialMap, got {:?}", other),
+        other => anyhow::bail!("expected PartialMap, got {other:?}"),
     }
 
     // Request both keys plus one that is absent from the map. All three must be covered by a single
@@ -1683,7 +1697,7 @@ pub async fn test_get_account_storage_map_key_filtering(client_config: ClientCon
                 "a key absent from the map must be proven absent"
             );
         },
-        other => anyhow::bail!("expected PartialMap, got {:?}", other),
+        other => anyhow::bail!("expected PartialMap, got {other:?}"),
     }
 
     Ok(())

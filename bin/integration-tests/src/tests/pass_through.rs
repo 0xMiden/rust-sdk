@@ -39,6 +39,7 @@ use crate::fee_funding::fee_faucet_id;
 // PASS-THROUGH TRANSACTIONS (change sender from Alice -> Pass-through account)
 // ================================================================================================
 
+#[allow(clippy::too_many_lines)]
 pub async fn test_pass_through(client_config: ClientConfig) -> Result<()> {
     const ASSET_AMOUNT: u64 = 1;
     let mut client = client_config.clone().into_client().await?;

@@ -4,7 +4,7 @@ use miden_client::account::AccountType;
 use miden_client::asset::{Asset, AssetAmount, FungibleAsset};
 use miden_client::note::NoteType;
 use miden_client::store::TransactionFilter;
-use miden_client::testing::common::*;
+use miden_client::testing::common::{MINT_AMOUNT, TRANSFER_AMOUNT};
 use miden_client::transaction::{
     PaymentNoteDescription,
     TransactionRequestBuilder,
@@ -146,6 +146,7 @@ pub async fn test_batch_builder_submits_two_p2id_on_one_account(
 /// Asserts both transactions commit, A's balance is `MINT_AMOUNT - TRANSFER_AMOUNT`, B's balance is
 /// `MINT_AMOUNT + TRANSFER_AMOUNT`, and both accounts' nonces advanced by exactly 1 during the
 /// batch.
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub async fn test_batch_builder_multiple_accounts(client_config: ClientConfig) -> Result<()> {
     let mut client = client_config.into_client().await?;
     client.wait_for_node().await;
@@ -284,6 +285,7 @@ pub async fn test_batch_builder_multiple_accounts(client_config: ClientConfig) -
 ///
 /// Asserts A advances by 2 nonces and B by 1, A's balance reflects two outbound notes, and B's
 /// reflects one outbound note (all output notes remain pending consumption).
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub async fn test_batch_builder_interleaved_pushes(client_config: ClientConfig) -> Result<()> {
     let mut client = client_config.into_client().await?;
     client.wait_for_node().await;

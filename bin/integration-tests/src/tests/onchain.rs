@@ -25,7 +25,7 @@ use miden_client::note::{
 use miden_client::rpc::{AcceptHeaderError, RpcError};
 use miden_client::store::{InputNoteState, NoteFilter, TransactionFilter};
 use miden_client::sync::NoteTagSource;
-use miden_client::testing::common::*;
+use miden_client::testing::common::{AccountSetup, MINT_AMOUNT, TRANSFER_AMOUNT, auth_component};
 use miden_client::transaction::{
     InputNote,
     PaymentNoteDescription,
@@ -168,6 +168,7 @@ pub async fn test_onchain_notes_flow(client_config: ClientConfig) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn test_onchain_accounts(client_config: ClientConfig) -> Result<()> {
     let mut client_1 = client_config.clone().into_client().await?;
     let mut client_2 = client_config.clone().into_client().await?;
@@ -530,6 +531,7 @@ pub async fn test_incorrect_genesis(client_config: ClientConfig) -> Result<()> {
 /// The test mints 3 notes, then submits 3 consume transactions as a single proven batch so they
 /// land in the same block. After syncing, it verifies that `InputNoteReader` returns the notes in
 /// submission order.
+#[allow(clippy::too_many_lines)]
 pub async fn test_consumed_note_ordering(client_config: ClientConfig) -> Result<()> {
     let mut client = client_config.clone().into_client().await?;
     client.wait_for_node().await;
@@ -658,7 +660,10 @@ pub async fn test_consumed_note_ordering(client_config: ClientConfig) -> Result<
     }
 
     // The three consumed notes must appear in submission order.
-    let reader_note_ids: Vec<_> = reader_notes.iter().filter_map(|n| n.id()).collect();
+    let reader_note_ids: Vec<_> = reader_notes
+        .iter()
+        .filter_map(miden_client::store::InputNoteRecord::id)
+        .collect();
     let positions: Vec<_> = minted_notes
         .iter()
         .map(|note| {

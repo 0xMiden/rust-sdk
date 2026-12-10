@@ -4,9 +4,9 @@
 //! account also needs the native asset, because the client executes a deploy before it asks the
 //! node whether the account is allowlisted, and on a fee-charging chain the execution fails when
 //! the vault cannot pay the fee. The tests pay such an account with a direct request to the same
-//! service, which `scripts/start-test-node.sh` starts when it is started with
-//! `MIDEN_ACCOUNT_ALLOWLIST=1`. The account then receives the same public note a registration
-//! gives, so every account in these tests deploys the same way.
+//! service, which `scripts/start-test-node.sh` starts on a fee-charging chain. The account then
+//! receives the same public note a registration gives, so every account in these tests deploys the
+//! same way.
 
 use anyhow::{Context, Result, ensure};
 use miden_client::account::Account;
@@ -29,7 +29,7 @@ pub const FUNDING_AMOUNT: u64 = 10_000_000;
 /// Fails when [`FUNDING_SERVICE_ENV`] is unset or the service refuses the request.
 pub async fn request_funds(account: &Account) -> Result<()> {
     let service_url = std::env::var(FUNDING_SERVICE_ENV).with_context(|| {
-        format!("{FUNDING_SERVICE_ENV} is not set. Start the node with MIDEN_ACCOUNT_ALLOWLIST=1")
+        format!("{FUNDING_SERVICE_ENV} is not set. Start the node on a fee-charging chain")
     })?;
     let url = format!("{}/request-funds", service_url.trim_end_matches('/'));
 

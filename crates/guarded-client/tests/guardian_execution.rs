@@ -185,8 +185,7 @@ async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
         .await
         .unwrap();
 
-    // One sync of the proposer applies both transactions: the first from the summary it proposed,
-    // the second from the summary that Guardian holds.
+    // One sync of the proposer catches up on both transactions.
     let expected_nonce = 2;
     proposer.sync().await.unwrap();
     assert_synced(&proposer, expected_nonce).await;
@@ -217,7 +216,11 @@ async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
     let second_note = request_funds(proposer.account_id()).await;
     let request = consume_note_request(&proposer, &second_note).await.build().unwrap();
     let error = proposer.propose_transaction(request).await.unwrap_err();
-    assert!(matches!(error, GuardedClientError::Refused { .. }), "{error:?}");
+    // Guardian does not know the state that the proposal names as its base.
+    assert!(
+        matches!(&error, GuardedClientError::Refused { code, .. } if code == "commitment_mismatch"),
+        "{error:?}"
+    );
 
     // After a sync the proposer builds on the current state, and Guardian accepts the proposal.
     proposer.sync().await.unwrap();

@@ -38,7 +38,6 @@ const MAX_RETRIES: usize = 4;
 /// Delay before a retry when Guardian sends no `Retry-After` value.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-#[cfg(not(target_arch = "wasm32"))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const FALCON_SCHEME: &str = "falcon";
@@ -264,11 +263,9 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             } else {
                 request.json(payload)
             };
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                request = request.timeout(REQUEST_TIMEOUT);
-            }
-            let request = request.headers(self.auth_headers(&signed_payload).await?);
+            let request = request
+                .timeout(REQUEST_TIMEOUT)
+                .headers(self.auth_headers(&signed_payload).await?);
 
             let error = match request.send().await {
                 Ok(response) if response.status().is_success() => {
@@ -326,10 +323,10 @@ pub(crate) async fn get_pubkey(
     endpoint: String,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
     let url = format!("{}/pubkey", endpoint.trim_end_matches('/'));
-    let request = http_client()?.get(url).query(&[("scheme", FALCON_SCHEME)]);
-    #[cfg(not(target_arch = "wasm32"))]
-    let request = request.timeout(REQUEST_TIMEOUT);
-
+    let request = http_client()?
+        .get(url)
+        .query(&[("scheme", FALCON_SCHEME)])
+        .timeout(REQUEST_TIMEOUT);
     let response = request.send().await.map_err(GuardedClientError::Connection)?;
     if !response.status().is_success() {
         return Err(refused(response).await);

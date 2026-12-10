@@ -32,15 +32,18 @@ use miden_standards::account::interface::{
     AccountComponentInterfaceExt,
 };
 use miden_tx::auth::TransactionAuthenticator;
+use serde::Deserialize;
 
 mod builder;
 mod errors;
 mod http;
+mod multisig;
 
 pub use builder::GuardedClientBuilder;
-pub use errors::GuardedClientError;
+pub use errors::{GuardedClientError, refusal_codes};
 use http::HttpGuardianClient;
 pub use miden_client;
+pub use multisig::{default_threshold, procedure_root, procedure_threshold};
 
 /// The maximum number of blocks that a request for Guardian can declare.
 const MAX_DECLARED_BLOCKS: usize = 16;
@@ -72,6 +75,79 @@ pub struct ExecutionFailure {
     pub message: String,
     /// The details that Guardian attaches to some codes, as JSON.
     pub meta_json: Option<String>,
+}
+
+/// A proposal of the account that Guardian has not executed or submitted yet.
+#[derive(Clone, Debug)]
+pub struct PendingProposal {
+    /// The commitment of the transaction summary.
+    pub proposal_id: Word,
+    /// The account nonce after the transaction.
+    pub nonce: u64,
+    pub summary: TransactionSummary,
+    /// The commitments of the cosigner keys that signed the proposal.
+    pub signers: Vec<Word>,
+}
+
+/// One page of the canonical transactions of the account, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HistoryPage {
+    #[serde(rename = "items")]
+    pub entries: Vec<HistoryEntry>,
+    /// The cursor of the next page, or `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// A canonical transaction of the account.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HistoryEntry {
+    /// The account nonce after the transaction.
+    pub nonce: u64,
+    /// When the transaction became canonical, in RFC 3339.
+    pub timestamp: String,
+    /// The account commitment after the transaction, if Guardian recorded it.
+    pub new_commitment: Option<String>,
+    pub input_notes: Vec<HistoryNote>,
+    pub output_notes: Vec<HistoryNote>,
+}
+
+/// A note that a transaction consumed or created, as Guardian decodes it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HistoryNote {
+    pub note_id: String,
+    /// `public` or `private`.
+    pub note_type: String,
+    pub assets: Vec<HistoryAsset>,
+    #[serde(default)]
+    pub sender: Option<String>,
+    #[serde(default)]
+    pub recipient: Option<String>,
+}
+
+/// An asset of a [`HistoryNote`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HistoryAsset {
+    pub asset_id: String,
+    /// `fungible` or `non_fungible`.
+    pub kind: String,
+    /// The amount of a fungible asset, in base units.
+    #[serde(default)]
+    pub amount: Option<String>,
+}
+
+/// The status of a Guardian server.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GuardianStatus {
+    pub status: String,
+    pub version: String,
+    pub environment: String,
+    pub execution: GuardianExecutionStatus,
+}
+
+/// Whether a Guardian server executes proposals.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GuardianExecutionStatus {
+    pub enabled: bool,
 }
 
 /// A Guardian execution of a signed proposal.
@@ -301,6 +377,31 @@ where
         self.guardian.execute_delta_proposal(summary.to_commitment()).await
     }
 
+    /// Returns one page of the canonical transactions of the account, newest first. `limit` caps
+    /// the page size, and `cursor` is the [`HistoryPage::next_cursor`] of the previous page.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request, for example an
+    ///   invalid limit or cursor.
+    pub async fn transaction_history(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage, GuardedClientError> {
+        self.guardian.get_delta_history(limit, cursor).await
+    }
+
+    /// Returns the proposals of the account that Guardian has not executed or submitted yet, with
+    /// the cosigners that signed each.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+    pub async fn pending_proposals(&self) -> Result<Vec<PendingProposal>, GuardedClientError> {
+        self.guardian.get_delta_proposals().await
+    }
+
     /// Returns the latest Guardian execution of the proposal with ID `proposal_id`.
     pub async fn execution_status(
         &self,
@@ -418,6 +519,11 @@ where
     // READS
     // --------------------------------------------------------------------------------------------
 
+    /// Returns the commitment of the cosigner key that signs for the client.
+    pub fn cosigner(&self) -> PublicKeyCommitment {
+        PublicKeyCommitment::from(self.guardian.cosigner())
+    }
+
     /// Returns the ID of the account.
     pub fn account_id(&self) -> AccountId {
         self.account_id
@@ -514,6 +620,13 @@ pub async fn guardian_key(
     scheme: AuthScheme,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
     http::get_pubkey(guardian_endpoint, scheme).await
+}
+
+/// Returns the status of the Guardian at `guardian_endpoint`.
+pub async fn guardian_status(
+    guardian_endpoint: String,
+) -> Result<GuardianStatus, GuardedClientError> {
+    http::get_status(guardian_endpoint).await
 }
 
 // HELPERS

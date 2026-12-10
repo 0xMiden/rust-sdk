@@ -43,7 +43,13 @@ use miden_client::transaction::{
 };
 use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
-use miden_guarded_client::{GuardedClient, GuardedClientBuilder, GuardedClientError};
+use miden_guarded_client::{
+    GuardedClient,
+    GuardedClientBuilder,
+    GuardedClientError,
+    guardian_status,
+    procedure_root,
+};
 use tempfile::TempDir;
 
 /// Endpoints as `(environment variable, default)`. The defaults match `make start-node-background`
@@ -269,6 +275,41 @@ async fn a_wallet_shaped_account_transacts_from_either_key() {
 
 #[tokio::test]
 #[ignore = "needs a local test node and a Guardian server"]
+async fn guardian_lists_pending_proposals_and_the_history() {
+    let Cosigners {
+        proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+
+    let status = guardian_status(url(GUARDIAN_URL)).await.unwrap();
+    assert!(status.execution.enabled, "{status:?}");
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    let proposal_id = summary.to_commitment();
+
+    // The proposal is pending, signed by the proposer.
+    let pending = requester.pending_proposals().await.unwrap();
+    let proposal = pending.iter().find(|proposal| proposal.proposal_id == proposal_id).unwrap();
+    assert_eq!(proposal.nonce, 1);
+    assert_eq!(proposal.signers, vec![Word::from(proposer.cosigner())]);
+
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+    requester.sync_state().await.unwrap();
+
+    // The executed transaction is in the history, and no longer pending.
+    let history = requester.transaction_history(Some(10), None).await.unwrap();
+    let entry = history.entries.iter().find(|entry| entry.nonce == 1).unwrap();
+    assert!(entry.input_notes.iter().any(|note| note.note_id == funding_note.id().to_hex()));
+    let pending = requester.pending_proposals().await.unwrap();
+    assert!(pending.iter().all(|proposal| proposal.proposal_id != proposal_id));
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
 async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
     let Cosigners {
         mut proposer,
@@ -435,14 +476,7 @@ async fn setup_with(scheme: AuthSchemeId) -> Cosigners {
 /// [`setup`] with an account shaped like the ones the wallet creates: ECDSA hot and cold keys with
 /// a threshold of 1, and two signatures to change the Guardian or a procedure threshold.
 async fn setup_wallet_account() -> Cosigners {
-    let code = AuthGuardedMultisig::code();
-    let root = |name: &str| {
-        let export = code
-            .exports()
-            .find(|export| export.path.to_string().rsplit("::").next() == Some(name))
-            .unwrap_or_else(|| panic!("the guarded multisig has no procedure {name}"));
-        code.get_procedure_root_by_path(&*export.path).unwrap()
-    };
+    let root = |name: &str| procedure_root(name).unwrap();
     let proc_thresholds =
         vec![(root("update_guardian_public_key"), 2), (root("set_procedure_threshold"), 2)];
     setup_account(AuthSchemeId::EcdsaK256Keccak, proc_thresholds).await

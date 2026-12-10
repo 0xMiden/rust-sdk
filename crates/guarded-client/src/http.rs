@@ -26,7 +26,15 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::errors::GuardedClientError;
-use crate::{ExecutionFailure, GuardianExecution, GuardianExecutionState, sleep};
+use crate::{
+    ExecutionFailure,
+    GuardianExecution,
+    GuardianExecutionState,
+    GuardianStatus,
+    HistoryPage,
+    PendingProposal,
+    sleep,
+};
 
 /// Prefix of the signed payload of an execution request, so that its signature never authenticates
 /// another request with the same body.
@@ -247,6 +255,56 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         Ok(summary)
     }
 
+    /// Returns one page of the canonical transactions of the account, newest first. `limit` caps
+    /// the page size, and `cursor` is the `next_cursor` of the previous page.
+    pub(crate) async fn get_delta_history(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage, GuardedClientError> {
+        let mut query = json!({ "account_id": self.account_id.to_hex() });
+        // Guardian reads both as strings, and leaves an absent one out of the signed query.
+        if let Some(limit) = limit {
+            query["limit"] = Value::String(limit.to_string());
+        }
+        if let Some(cursor) = cursor {
+            query["cursor"] = Value::String(cursor.to_owned());
+        }
+        self.call(Method::GET, "/delta/history", &query, &[]).await
+    }
+
+    /// Returns the proposals of the account that Guardian has not executed or submitted yet.
+    pub(crate) async fn get_delta_proposals(
+        &self,
+    ) -> Result<Vec<PendingProposal>, GuardedClientError> {
+        let query = json!({ "account_id": self.account_id.to_hex() });
+        let response: ProposalsResponse =
+            self.call(Method::GET, "/delta/proposal", &query, &[]).await?;
+
+        response
+            .proposals
+            .into_iter()
+            .map(|proposal| {
+                let payload: ProposalPayload = serde_json::from_value(proposal.delta_payload)
+                    .map_err(|err| invalid(&err.to_string()))?;
+                let summary: TransactionSummary = decode_encoded(payload.tx_summary)?;
+                let signers = match proposal.status {
+                    Some(ProposalStatus::Pending { cosigner_sigs }) => cosigner_sigs
+                        .into_iter()
+                        .map(|signature| parse_word(&signature.signer_id))
+                        .collect::<Result<_, _>>()?,
+                    _ => Vec::new(),
+                };
+                Ok(PendingProposal {
+                    proposal_id: summary.to_commitment(),
+                    nonce: proposal.nonce,
+                    summary,
+                    signers,
+                })
+            })
+            .collect()
+    }
+
     /// Asks Guardian to execute the proposal with ID `proposal_id`.
     pub(crate) async fn execute_delta_proposal(
         &self,
@@ -378,6 +436,21 @@ pub(crate) async fn get_pubkey(
     }
     let pubkey: PubkeyResponse = response.json().await.map_err(|err| invalid(&err.to_string()))?;
     Ok(PublicKeyCommitment::from(parse_word(&pubkey.commitment)?))
+}
+
+/// Returns the status of the Guardian at `endpoint`. The request carries no signature.
+pub(crate) async fn get_status(endpoint: String) -> Result<GuardianStatus, GuardedClientError> {
+    let url = format!("{}/status", endpoint.trim_end_matches('/'));
+    let response = http_client()?
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(GuardedClientError::Connection)?;
+    if !response.status().is_success() {
+        return Err(refused(response).await);
+    }
+    response.json().await.map_err(|err| invalid(&err.to_string()))
 }
 
 fn http_client() -> Result<reqwest::Client, GuardedClientError> {
@@ -568,6 +641,35 @@ struct PubkeyResponse {
 #[derive(Deserialize)]
 struct StateResponse {
     state_json: Value,
+}
+
+#[derive(Deserialize)]
+struct ProposalsResponse {
+    proposals: Vec<ProposalObject>,
+}
+
+#[derive(Deserialize)]
+struct ProposalObject {
+    nonce: u64,
+    delta_payload: Value,
+    #[serde(default)]
+    status: Option<ProposalStatus>,
+}
+
+/// The status of a proposal. Only a pending proposal carries signatures.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ProposalStatus {
+    Pending {
+        cosigner_sigs: Vec<CosignerSignature>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct CosignerSignature {
+    signer_id: String,
 }
 
 /// A delta that Guardian accepted, with its signature over the summary.

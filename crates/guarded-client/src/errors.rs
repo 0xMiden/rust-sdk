@@ -78,3 +78,61 @@ pub enum GuardedClientError {
     #[error("the Guardian execution did not end before the timeout")]
     WaitTimedOut,
 }
+
+impl GuardedClientError {
+    /// Returns the code of a Guardian refusal, which [`refusal_codes`] lists in part.
+    pub fn refusal_code(&self) -> Option<&str> {
+        match self {
+            Self::Refused { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if the request did not reach Guardian or Guardian was unavailable, so that
+    /// retrying it later can succeed.
+    pub fn is_network(&self) -> bool {
+        match self {
+            Self::Connection(_) => true,
+            Self::Refused { code, .. } => matches!(
+                code.as_str(),
+                "502"
+                    | "503"
+                    | "504"
+                    | refusal_codes::NETWORK_ERROR
+                    | refusal_codes::RPC_UNAVAILABLE
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// Codes of the Guardian refusals that a caller acts on.
+pub mod refusal_codes {
+    /// The request names a state that Guardian does not hold, for example a proposal built on a
+    /// state before the latest transaction.
+    pub const COMMITMENT_MISMATCH: &str = "commitment_mismatch";
+    /// Another transaction of the account is pending in Guardian.
+    pub const CONFLICT_PENDING_DELTA: &str = "conflict_pending_delta";
+    /// Another proposal of the account is pending in Guardian.
+    pub const CONFLICT_PENDING_PROPOSAL: &str = "conflict_pending_proposal";
+    /// Guardian holds no transaction at the requested nonce.
+    pub const DELTA_NOT_FOUND: &str = "delta_not_found";
+    /// Guardian holds no proposal with the requested ID.
+    pub const PROPOSAL_NOT_FOUND: &str = "proposal_not_found";
+    /// The cosigner already signed the proposal.
+    pub const PROPOSAL_ALREADY_SIGNED: &str = "proposal_already_signed";
+    /// The proposal does not hold the signatures of enough cosigners to execute.
+    pub const PROPOSAL_NOT_READY: &str = "GUARDIAN_PROPOSAL_NOT_READY";
+    /// Guardian is executing another proposal of the account.
+    pub const EXECUTION_CONFLICT: &str = "GUARDIAN_EXECUTION_CONFLICT";
+    /// Guardian is busy and asks the client to retry later.
+    pub const EXECUTION_BUSY: &str = "GUARDIAN_EXECUTION_BUSY";
+    /// The account is paused in Guardian.
+    pub const ACCOUNT_PAUSED: &str = "GUARDIAN_ACCOUNT_PAUSED";
+    /// Guardian does not know the account.
+    pub const ACCOUNT_NOT_FOUND: &str = "account_not_found";
+    /// Guardian could not reach the network.
+    pub const NETWORK_ERROR: &str = "network_error";
+    /// Guardian could not reach the node.
+    pub const RPC_UNAVAILABLE: &str = "rpc_unavailable";
+}

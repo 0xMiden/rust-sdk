@@ -10,8 +10,7 @@ use miden_protocol::account::auth::PublicKeyCommitment;
 use miden_protocol::account::{Account, AccountId};
 use miden_tx::auth::TransactionAuthenticator;
 
-use crate::http::HttpGuardianClient;
-use crate::{GuardedClient, GuardedClientError, check_account, cosigner_commitments};
+use crate::{GuardedClient, GuardedClientError};
 
 /// Builds a [`GuardedClient`].
 ///
@@ -157,14 +156,8 @@ where
         self,
         account: Account,
     ) -> Result<GuardedClient<AUTH>, GuardedClientError> {
-        let (mut client, guardian) = self.build(account.id()).await?;
-        check_account(&account, guardian.cosigner())?;
-        // Guardian registers the account before the store keeps it. If the registration fails, the
-        // store stays empty. If the store fails, `open` imports the account from Guardian.
-        guardian.configure(&account, &cosigner_commitments(&account)).await?;
-        client.add_account(&account, false).await?;
-
-        GuardedClient::new(client, account.id(), guardian).await
+        let (client, endpoint, cosigner) = self.build().await?;
+        GuardedClient::register(client, &endpoint, cosigner, account).await
     }
 
     /// Returns a client for the account with `account_id`. If the store does not hold the account,
@@ -188,36 +181,17 @@ where
         self,
         account_id: AccountId,
     ) -> Result<GuardedClient<AUTH>, GuardedClientError> {
-        let (mut client, guardian) = self.build(account_id).await?;
-        if client.get_account(account_id).await?.is_none() {
-            let account = guardian.get_state().await?;
-            check_account(&account, guardian.cosigner())?;
-            client.add_account(&account, false).await?;
-        }
-
-        GuardedClient::new(client, account_id, guardian).await
+        let (client, endpoint, cosigner) = self.build().await?;
+        GuardedClient::open(client, &endpoint, cosigner, account_id).await
     }
 
-    /// Builds the client, and the Guardian client that signs with the cosigner key.
+    /// Builds the client, and returns it with the Guardian endpoint and the cosigner key.
     async fn build(
         self,
-        account_id: AccountId,
-    ) -> Result<(Client<AUTH>, HttpGuardianClient<AUTH>), GuardedClientError> {
-        let guardian_endpoint =
+    ) -> Result<(Client<AUTH>, String, PublicKeyCommitment), GuardedClientError> {
+        let endpoint =
             self.guardian_endpoint.ok_or(GuardedClientError::MissingSetting("guardian"))?;
         let cosigner = self.cosigner.ok_or(GuardedClientError::MissingSetting("cosigner"))?;
-
-        let client = self.client.build().await?;
-        let authenticator = client
-            .authenticator()
-            .cloned()
-            .ok_or(GuardedClientError::MissingSetting("authenticator"))?;
-        if authenticator.get_public_key(cosigner).await.is_none() {
-            return Err(GuardedClientError::CosignerKeyNotHeld);
-        }
-
-        let guardian =
-            HttpGuardianClient::new(&guardian_endpoint, account_id, cosigner, authenticator)?;
-        Ok((client, guardian))
+        Ok((self.client.build().await?, endpoint, cosigner))
     }
 }

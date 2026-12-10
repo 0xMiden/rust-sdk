@@ -87,11 +87,6 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         })
     }
 
-    /// Returns the commitment of the cosigner key that signs the requests.
-    pub(crate) fn cosigner(&self) -> PublicKeyCommitment {
-        self.cosigner
-    }
-
     /// Registers the account in Guardian with `account` as its initial state, and `cosigners` as
     /// the approvers in the order of the account storage.
     pub(crate) async fn configure(

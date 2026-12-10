@@ -9,6 +9,7 @@
 //!   The client never proves it. After Guardian commits the transaction, [`GuardedClient::sync`]
 //!   updates the account and the output notes.
 
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use miden_client::Client;
@@ -96,22 +97,68 @@ impl<AUTH> GuardedClient<AUTH>
 where
     AUTH: TransactionAuthenticator + Sync + 'static,
 {
-    /// Creates a client for `account_id`, which `client` tracks.
+    /// Registers `account` in the Guardian at `guardian_endpoint`, stores it in `client`, and
+    /// returns a guarded client for it. The authenticator of `client` must hold the `cosigner` key.
+    /// The account does not go on chain until its first transaction.
+    ///
+    /// The client does not sync. Call [`Self::sync`] before the first proposal.
     ///
     /// # Errors
     ///
-    /// - Returns [`GuardedClientError::AccountNotTracked`] if `client` does not track the account.
-    /// - Returns the errors of [`check_account`].
-    pub(crate) async fn new(
-        client: Client<AUTH>,
-        account_id: AccountId,
-        guardian: HttpGuardianClient<AUTH>,
+    /// - Returns the errors of [`Self::open`].
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the registration.
+    pub async fn register(
+        mut client: Client<AUTH>,
+        guardian_endpoint: &str,
+        cosigner: PublicKeyCommitment,
+        account: Account,
     ) -> Result<Self, GuardedClientError> {
-        let account = client
-            .get_account(account_id)
-            .await?
-            .ok_or(GuardedClientError::AccountNotTracked(account_id))?;
-        check_account(&account, guardian.cosigner())?;
+        let guardian = guardian_client(&client, guardian_endpoint, account.id(), cosigner).await?;
+        check_account(&account, cosigner)?;
+        // Guardian registers the account before the store keeps it. If the registration fails, the
+        // store stays empty. If the store fails, `open` imports the account from Guardian.
+        guardian.configure(&account, &cosigner_commitments(&account)).await?;
+        client.add_account(&account, false).await?;
+
+        Ok(Self {
+            client,
+            account_id: account.id(),
+            guardian,
+        })
+    }
+
+    /// Returns a guarded client for the account with `account_id` on `client`, guarded by the
+    /// Guardian at `guardian_endpoint`. The authenticator of `client` must hold the `cosigner` key.
+    /// If the store does not hold the account, the client imports the state that Guardian holds.
+    ///
+    /// The client does not sync. Call [`Self::sync`] before the first proposal.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`GuardedClientError::MissingSetting`] if `client` has no authenticator.
+    /// - Returns [`GuardedClientError::CosignerKeyNotHeld`] if the authenticator does not hold the
+    ///   cosigner key.
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the state request.
+    /// - Returns [`GuardedClientError::AccountNotGuarded`] if the auth component of the account is
+    ///   not `AuthGuardedMultisig`.
+    /// - Returns [`GuardedClientError::CosignerNotApprover`] if the cosigner key is not an approver
+    ///   of the account.
+    pub async fn open(
+        mut client: Client<AUTH>,
+        guardian_endpoint: &str,
+        cosigner: PublicKeyCommitment,
+        account_id: AccountId,
+    ) -> Result<Self, GuardedClientError> {
+        let guardian = guardian_client(&client, guardian_endpoint, account_id, cosigner).await?;
+        let account = if let Some(account) = client.get_account(account_id).await? {
+            account
+        } else {
+            let account = guardian.get_state().await?;
+            check_account(&account, cosigner)?;
+            client.add_account(&account, false).await?;
+            account
+        };
+        check_account(&account, cosigner)?;
 
         Ok(Self { client, account_id, guardian })
     }
@@ -304,8 +351,20 @@ where
         self.account_id
     }
 
-    /// Returns the client for reads. The methods of this type make the changes to the account, so
-    /// that every transaction goes through Guardian.
+    /// Returns the underlying client, for the operations that the guarded client does not wrap.
+    ///
+    /// Sync with [`Self::sync`] rather than [`Client::sync_state`], so that a locked guarded
+    /// account gets its new state.
+    pub fn client_mut(&mut self) -> &mut Client<AUTH> {
+        &mut self.client
+    }
+
+    /// Returns the underlying client and drops the Guardian settings.
+    pub fn into_client(self) -> Client<AUTH> {
+        self.client
+    }
+
+    /// Returns the underlying client.
     pub fn client(&self) -> &Client<AUTH> {
         &self.client
     }
@@ -317,6 +376,38 @@ where
             .await?
             .ok_or(GuardedClientError::AccountNotTracked(self.account_id))
     }
+}
+
+impl<AUTH> Deref for GuardedClient<AUTH> {
+    type Target = Client<AUTH>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl<AUTH> DerefMut for GuardedClient<AUTH> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
+/// Returns the Guardian client of the account with `account_id`, which signs with the `cosigner`
+/// key that the authenticator of `client` holds.
+async fn guardian_client<AUTH: TransactionAuthenticator>(
+    client: &Client<AUTH>,
+    guardian_endpoint: &str,
+    account_id: AccountId,
+    cosigner: PublicKeyCommitment,
+) -> Result<HttpGuardianClient<AUTH>, GuardedClientError> {
+    let authenticator = client
+        .authenticator()
+        .cloned()
+        .ok_or(GuardedClientError::MissingSetting("authenticator"))?;
+    if authenticator.get_public_key(cosigner).await.is_none() {
+        return Err(GuardedClientError::CosignerKeyNotHeld);
+    }
+    HttpGuardianClient::new(guardian_endpoint, account_id, cosigner, authenticator)
 }
 
 // GUARDIAN KEY

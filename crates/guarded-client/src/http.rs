@@ -10,8 +10,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use miden_client::transaction::{TransactionRequest, TransactionSummary};
-use miden_protocol::account::auth::{PublicKey, PublicKeyCommitment, Signature};
+use miden_protocol::account::auth::{AuthScheme, PublicKey, PublicKeyCommitment, Signature};
 use miden_protocol::account::{Account, AccountId};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::Signature as EcdsaSignature;
 use miden_protocol::crypto::dsa::falcon512_poseidon2::Signature as FalconSignature;
 use miden_protocol::crypto::hash::rpo::Rpo256;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
@@ -42,6 +43,7 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const FALCON_SCHEME: &str = "falcon";
+const ECDSA_SCHEME: &str = "ecdsa";
 
 /// Label of every proposal. Guardian uses it only for display.
 const PROPOSAL_TYPE: &str = "custom_transaction";
@@ -98,13 +100,12 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
     pub(crate) async fn configure(
         &self,
         account: &Account,
-        cosigners: &[PublicKeyCommitment],
+        cosigners: &[(PublicKeyCommitment, AuthScheme)],
+        guardian_scheme: AuthScheme,
     ) -> Result<(), GuardedClientError> {
-        let cosigner_commitments: Vec<String> =
-            cosigners.iter().map(|cosigner| Word::from(*cosigner).to_hex()).collect();
         let body = json!({
             "account_id": self.account_id.to_hex(),
-            "auth": { "MidenFalconRpo": { "cosigner_commitments": cosigner_commitments } },
+            "auth": auth_config(cosigners, guardian_scheme)?,
             "initial_state": {
                 "data": STANDARD.encode(account.to_bytes()),
                 "account_id": self.account_id.to_hex(),
@@ -149,12 +150,13 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         signature: &Signature,
         request: &TransactionRequest,
     ) -> Result<(), GuardedClientError> {
+        let public_key = self.cosigner_public_key().await?;
         let request_bytes = request.to_bytes();
         let delta_payload = json!({
             "tx_summary": { "data": STANDARD.encode(summary.to_bytes()) },
             "signatures": [{
                 "signer_id": Word::from(self.cosigner).to_hex(),
-                "signature": proposal_signature(signature)?,
+                "signature": proposal_signature(signature, &public_key)?,
             }],
             "transaction_request": {
                 "format_version": ENVELOPE_FORMAT_VERSION,
@@ -212,16 +214,16 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         });
         let delta: AckedDelta = self.call(Method::POST, "/delta", &body, &[]).await?;
 
-        match delta.ack_scheme.as_str() {
-            FALCON_SCHEME => {
-                let bytes = hex::decode(delta.ack_sig.trim_start_matches("0x"))
-                    .map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))?;
-                let signature = FalconSignature::read_from_bytes(&bytes)
-                    .map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))?;
-                Ok(Signature::from(signature))
+        let bytes = hex::decode(delta.ack_sig.trim_start_matches("0x"))
+            .map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))?;
+        let signature = match delta.ack_scheme.as_str() {
+            FALCON_SCHEME => FalconSignature::read_from_bytes(&bytes).map(Signature::from),
+            ECDSA_SCHEME => EcdsaSignature::read_from_bytes(&bytes).map(Signature::EcdsaK256Keccak),
+            other => {
+                return Err(invalid(&format!("unsupported Guardian signature scheme {other}")));
             },
-            other => Err(invalid(&format!("unsupported Guardian signature scheme {other}"))),
-        }
+        };
+        signature.map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))
     }
 
     /// Returns the summary of the proposal with ID `proposal_id`.
@@ -330,17 +332,22 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             .get_signature(self.cosigner, &SigningInputs::Blind(signed_word))
             .await
             .map_err(GuardedClientError::Signing)?;
-        let public_key = self
-            .authenticator
-            .get_public_key(self.cosigner)
-            .await
-            .ok_or(GuardedClientError::CosignerKeyNotHeld)?;
+        let public_key = self.cosigner_public_key().await?;
 
         let mut headers = HeaderMap::new();
         headers.insert("x-pubkey", header_value(public_key_hex(&public_key)?)?);
-        headers.insert("x-signature", header_value(signature_hex(&signature)?)?);
+        headers.insert("x-signature", header_value(signature_hex(&signature))?);
         headers.insert("x-timestamp", header_value(timestamp_ms.to_string())?);
         Ok(headers)
+    }
+
+    /// Returns the cosigner public key that the authenticator holds.
+    async fn cosigner_public_key(&self) -> Result<PublicKey, GuardedClientError> {
+        self.authenticator
+            .get_public_key(self.cosigner)
+            .await
+            .map(|key| key.as_ref().clone())
+            .ok_or(GuardedClientError::CosignerKeyNotHeld)
     }
 
     /// Returns a timestamp greater than the last one this client signed.
@@ -358,11 +365,12 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
 /// carries no signature.
 pub(crate) async fn get_pubkey(
     endpoint: String,
+    scheme: AuthScheme,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
     let url = format!("{}/pubkey", endpoint.trim_end_matches('/'));
     let request = http_client()?
         .get(url)
-        .query(&[("scheme", FALCON_SCHEME)])
+        .query(&[("scheme", scheme_name(scheme)?)])
         .timeout(REQUEST_TIMEOUT);
     let response = request.send().await.map_err(GuardedClientError::Connection)?;
     if !response.status().is_success() {
@@ -451,28 +459,79 @@ fn reduced_felt(value: u64) -> Felt {
 fn public_key_hex(public_key: &PublicKey) -> Result<String, GuardedClientError> {
     match public_key {
         PublicKey::Falcon512Poseidon2(key) => Ok(to_hex(&key.to_bytes())),
+        PublicKey::EcdsaK256Keccak(key) => Ok(to_hex(&key.to_bytes())),
         _ => Err(GuardedClientError::UnsupportedKeyScheme),
     }
 }
 
 /// Encodes the inner signature of `signature`, the format that Guardian reads from `x-signature`.
-fn signature_hex(signature: &Signature) -> Result<String, GuardedClientError> {
+fn signature_hex(signature: &Signature) -> String {
     match signature {
-        Signature::Falcon512Poseidon2(signature) => Ok(to_hex(&signature.to_bytes())),
-        Signature::EcdsaK256Keccak(_) => Err(GuardedClientError::UnsupportedKeyScheme),
+        Signature::Falcon512Poseidon2(signature) => to_hex(&signature.to_bytes()),
+        Signature::EcdsaK256Keccak(signature) => to_hex(&signature.to_bytes()),
     }
 }
 
-/// Encodes `signature` as the approval of a proposal. Guardian reads the Falcon signature as hex
-/// without a prefix.
-fn proposal_signature(signature: &Signature) -> Result<Value, GuardedClientError> {
+/// Encodes `signature` as the approval of a proposal by the key `public_key`. Guardian reads the
+/// signature as hex without a prefix, and needs the public key of an ECDSA signature.
+fn proposal_signature(
+    signature: &Signature,
+    public_key: &PublicKey,
+) -> Result<Value, GuardedClientError> {
     match signature {
         Signature::Falcon512Poseidon2(signature) => Ok(json!({
             "scheme": FALCON_SCHEME,
             "signature": hex::encode(signature.to_bytes()),
         })),
-        Signature::EcdsaK256Keccak(_) => Err(GuardedClientError::UnsupportedKeyScheme),
+        Signature::EcdsaK256Keccak(signature) => Ok(json!({
+            "scheme": ECDSA_SCHEME,
+            "signature": hex::encode(signature.to_bytes()),
+            "public_key": public_key_hex(public_key)?,
+        })),
     }
+}
+
+/// Returns the name of `scheme` in the Guardian API.
+fn scheme_name(scheme: AuthScheme) -> Result<&'static str, GuardedClientError> {
+    match scheme {
+        AuthScheme::Falcon512Poseidon2 => Ok(FALCON_SCHEME),
+        AuthScheme::EcdsaK256Keccak => Ok(ECDSA_SCHEME),
+        _ => Err(GuardedClientError::UnsupportedKeyScheme),
+    }
+}
+
+/// Returns the auth configuration of an account with `cosigners` and a Guardian key of
+/// `guardian_scheme`. An account whose keys all share one scheme uses the configuration of that
+/// scheme, and any other account names the scheme of each key.
+fn auth_config(
+    cosigners: &[(PublicKeyCommitment, AuthScheme)],
+    guardian_scheme: AuthScheme,
+) -> Result<Value, GuardedClientError> {
+    let commitments: Vec<String> = cosigners
+        .iter()
+        .map(|(commitment, _)| Word::from(*commitment).to_hex())
+        .collect();
+    if cosigners.iter().all(|(_, scheme)| *scheme == guardian_scheme) {
+        let variant = match guardian_scheme {
+            AuthScheme::Falcon512Poseidon2 => "MidenFalconRpo",
+            AuthScheme::EcdsaK256Keccak => "MidenEcdsa",
+            _ => return Err(GuardedClientError::UnsupportedKeyScheme),
+        };
+        return Ok(json!({ variant: { "cosigner_commitments": commitments } }));
+    }
+
+    let cosigners = cosigners
+        .iter()
+        .map(|(commitment, scheme)| {
+            Ok(json!({
+                "commitment": Word::from(*commitment).to_hex(),
+                "scheme": scheme_name(*scheme)?,
+            }))
+        })
+        .collect::<Result<Vec<_>, GuardedClientError>>()?;
+    Ok(json!({
+        "Miden": { "cosigners": cosigners, "guardian_scheme": scheme_name(guardian_scheme)? },
+    }))
 }
 
 // RESPONSES
@@ -671,9 +730,10 @@ fn invalid(reason: &str) -> GuardedClientError {
 
 #[cfg(test)]
 mod tests {
+    use miden_protocol::account::auth::{AuthScheme, PublicKeyCommitment};
     use serde_json::json;
 
-    use super::{EXECUTE_TAG, Felt, canonical_json, payload_word};
+    use super::{EXECUTE_TAG, Felt, Word, auth_config, canonical_json, payload_word};
 
     #[test]
     fn canonical_json_sorts_nested_keys_and_is_compact() {
@@ -705,6 +765,30 @@ mod tests {
                 9755682680803901249,
                 2629457888911836854
             ]
+        );
+    }
+
+    #[test]
+    fn auth_config_names_one_scheme_or_the_scheme_of_each_key() {
+        let falcon = AuthScheme::Falcon512Poseidon2;
+        let ecdsa = AuthScheme::EcdsaK256Keccak;
+        let key = PublicKeyCommitment::from(Word::from([1u32, 0, 0, 0]));
+        let key_hex = Word::from(key).to_hex();
+
+        assert_eq!(
+            auth_config(&[(key, falcon)], falcon).unwrap(),
+            json!({ "MidenFalconRpo": { "cosigner_commitments": [key_hex] } })
+        );
+        assert_eq!(
+            auth_config(&[(key, ecdsa)], ecdsa).unwrap(),
+            json!({ "MidenEcdsa": { "cosigner_commitments": [key_hex] } })
+        );
+        assert_eq!(
+            auth_config(&[(key, ecdsa)], falcon).unwrap(),
+            json!({ "Miden": {
+                "cosigners": [{ "commitment": key_hex, "scheme": "ecdsa" }],
+                "guardian_scheme": "falcon",
+            } })
         );
     }
 }

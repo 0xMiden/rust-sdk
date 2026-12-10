@@ -40,7 +40,7 @@ use miden_client::transaction::{
     TransactionRequestBuilder,
     TransactionStatus,
 };
-use miden_client::{Deserializable, Word};
+use miden_client::{ClientError, Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
 use miden_guarded_client::{GuardedClient, GuardedClientBuilder, GuardedClientError};
 use tempfile::TempDir;
@@ -179,8 +179,51 @@ async fn a_cosigner_submits_a_transaction_signed_by_guardian() {
 
     let expected_nonce = 1;
     assert_synced(&proposer, expected_nonce).await;
-    requester.sync().await.unwrap();
+    sync_once_guardian_has_the_state(&mut requester).await;
     assert_synced(&requester, expected_nonce).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn guardian_executes_a_proposal_of_an_ecdsa_account() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup_with(AuthSchemeId::EcdsaK256Keccak).await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let summary = proposer.propose_transaction(request).await.unwrap();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+
+    proposer.sync().await.unwrap();
+    assert_synced(&proposer, 1).await;
+    sync_once_guardian_has_the_state(&mut requester).await;
+    assert_synced(&requester, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
+async fn an_ecdsa_cosigner_submits_a_transaction_signed_by_guardian() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup_with(AuthSchemeId::EcdsaK256Keccak).await;
+
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let transaction_id = proposer.submit_transaction(request).await.unwrap();
+    wait_for_transaction(&mut proposer, transaction_id).await;
+
+    assert_synced(&proposer, 1).await;
+    sync_once_guardian_has_the_state(&mut requester).await;
+    assert_synced(&requester, 1).await;
 }
 
 #[tokio::test]
@@ -270,6 +313,24 @@ async fn a_request_without_explicit_auth_args_is_not_proposed() {
     assert!(matches!(error, GuardedClientError::RequestNotReproducible), "{error:?}");
 }
 
+/// Syncs `client` until it can take the Guardian state of the account. After another cosigner
+/// submits a transaction, Guardian makes it canonical a few seconds after the node commits it, and
+/// a sync in between finds the Guardian state behind the chain.
+async fn sync_once_guardian_has_the_state(client: &mut GuardedClient<FilesystemKeyStore>) {
+    let deadline = Instant::now() + EXECUTION_TIMEOUT;
+    loop {
+        match client.sync().await {
+            Ok(_) => return,
+            Err(GuardedClientError::Client(ClientError::AccountCommitmentMismatch(_)))
+                if Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            },
+            Err(error) => panic!("sync failed: {error:?}"),
+        }
+    }
+}
+
 /// Syncs `client` until the node commits the transaction with `transaction_id`.
 async fn wait_for_transaction(
     client: &mut GuardedClient<FilesystemKeyStore>,
@@ -323,10 +384,19 @@ struct Cosigners {
 /// Creates the account, builds a `GuardedClient` for each cosigner, syncs both, and funds the
 /// account with a note on the chain.
 async fn setup() -> Cosigners {
+    setup_with(AuthSchemeId::Falcon512Poseidon2).await
+}
+
+/// [`setup`] with cosigner and Guardian keys of `scheme`.
+async fn setup_with(scheme: AuthSchemeId) -> Cosigners {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let key_1 = AuthSecretKey::new_falcon512_poseidon2();
-    let key_2 = AuthSecretKey::new_falcon512_poseidon2();
-    let account = guarded_account(&key_1, &key_2).await;
+    let new_key = || match scheme {
+        AuthSchemeId::EcdsaK256Keccak => AuthSecretKey::new_ecdsa_k256_keccak(),
+        _ => AuthSecretKey::new_falcon512_poseidon2(),
+    };
+    let key_1 = new_key();
+    let key_2 = new_key();
+    let account = guarded_account(&key_1, &key_2, scheme).await;
     let account_id = account.id();
 
     let mut proposer = builder(dirs[0].path(), &key_1, account_id)
@@ -353,14 +423,15 @@ async fn setup() -> Cosigners {
 
 /// Builds a private guarded multisig wallet with the two cosigner keys and a threshold of 1. The
 /// random seed gives a new account ID on each run.
-async fn guarded_account(key_1: &AuthSecretKey, key_2: &AuthSecretKey) -> Account {
-    let guardian_key = miden_guarded_client::guardian_key(url(GUARDIAN_URL)).await.unwrap();
-    let approver = |key: &AuthSecretKey| {
-        Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Poseidon2)
-    };
+async fn guarded_account(
+    key_1: &AuthSecretKey,
+    key_2: &AuthSecretKey,
+    scheme: AuthSchemeId,
+) -> Account {
+    let guardian_key = miden_guarded_client::guardian_key(url(GUARDIAN_URL), scheme).await.unwrap();
+    let approver = |key: &AuthSecretKey| Approver::new(key.public_key().to_commitment(), scheme);
     let approvers = ApproverSet::new(vec![approver(key_1), approver(key_2)], 1).unwrap();
-    let guardian =
-        GuardianConfig::new(Approver::new(guardian_key, AuthSchemeId::Falcon512Poseidon2));
+    let guardian = GuardianConfig::new(Approver::new(guardian_key, scheme));
     let auth =
         AuthGuardedMultisig::new(AuthGuardedMultisigConfig::new(approvers, guardian).unwrap())
             .unwrap();

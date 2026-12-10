@@ -15,13 +15,14 @@ use std::time::Duration;
 use miden_client::Client;
 use miden_client::sync::SyncSummary;
 use miden_client::transaction::{TransactionId, TransactionRequest, TransactionSummary};
-use miden_protocol::account::auth::{PublicKeyCommitment, Signature};
+use miden_protocol::account::auth::{AuthScheme, PublicKeyCommitment, Signature};
 use miden_protocol::account::{
     Account,
     AccountId,
     PartialAccount,
     StorageMapKey,
     StorageMapPatch,
+    StorageSlotName,
     StorageSlotPatch,
 };
 use miden_protocol::{Felt, Hasher, Word};
@@ -117,7 +118,9 @@ where
         check_account(&account, cosigner)?;
         // Guardian registers the account before the store keeps it. If the registration fails, the
         // store stays empty. If the store fails, `open` imports the account from Guardian.
-        guardian.configure(&account, &cosigner_commitments(&account)).await?;
+        guardian
+            .configure(&account, &cosigners(&account)?, guardian_scheme(&account)?)
+            .await?;
         client.add_account(&account, false).await?;
 
         Ok(Self {
@@ -472,8 +475,9 @@ fn guardian_commitment(account: &Account) -> Result<Word, GuardedClientError> {
 /// account stores it, so the account is built with it.
 pub async fn guardian_key(
     guardian_endpoint: String,
+    scheme: AuthScheme,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
-    http::get_pubkey(guardian_endpoint).await
+    http::get_pubkey(guardian_endpoint, scheme).await
 }
 
 // HELPERS
@@ -583,6 +587,46 @@ fn cosigner_commitments(account: &Account) -> Vec<PublicKeyCommitment> {
         .map_while(|item| item.ok().filter(|commitment| *commitment != Word::empty()))
         .map(PublicKeyCommitment::from)
         .collect()
+}
+
+/// Returns the approvers of `account` in the order of the account storage, each with the signature
+/// scheme of its key.
+fn cosigners(
+    account: &Account,
+) -> Result<Vec<(PublicKeyCommitment, AuthScheme)>, GuardedClientError> {
+    let slot = AuthGuardedMultisig::approver_scheme_ids_slot();
+    (0u32..)
+        .zip(cosigner_commitments(account))
+        .map(|(index, commitment)| {
+            let key = StorageMapKey::new(Word::from([index, 0, 0, 0]));
+            Ok((commitment, stored_scheme(account, slot, key)?))
+        })
+        .collect()
+}
+
+/// Returns the signature scheme of the Guardian key that `account` stores.
+fn guardian_scheme(account: &Account) -> Result<AuthScheme, GuardedClientError> {
+    stored_scheme(
+        account,
+        AuthGuardedMultisig::guardian_scheme_id_slot(),
+        StorageMapKey::new(Word::empty()),
+    )
+}
+
+/// Reads the scheme id that `account` stores at `key` of the map in `slot`.
+fn stored_scheme(
+    account: &Account,
+    slot: &StorageSlotName,
+    key: StorageMapKey,
+) -> Result<AuthScheme, GuardedClientError> {
+    let value = account
+        .storage()
+        .get_map_item(slot, key)
+        .map_err(|_| GuardedClientError::AccountNotGuarded(account.id()))?;
+    u8::try_from(value[0].as_canonical_u64())
+        .ok()
+        .and_then(|id| AuthScheme::try_from(id).ok())
+        .ok_or(GuardedClientError::UnsupportedKeyScheme)
 }
 
 /// Returns `true` if the transaction changes the Guardian key of the account.

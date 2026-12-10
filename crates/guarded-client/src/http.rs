@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use miden_client::transaction::{TransactionRequest, TransactionSummary};
 use miden_protocol::account::auth::{PublicKey, PublicKeyCommitment, Signature};
 use miden_protocol::account::{Account, AccountId};
+use miden_protocol::crypto::dsa::falcon512_poseidon2::Signature as FalconSignature;
 use miden_protocol::crypto::hash::rpo::Rpo256;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use miden_protocol::{Felt, Word};
@@ -87,6 +88,11 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         })
     }
 
+    /// Returns the commitment of the cosigner key that signs the requests.
+    pub(crate) fn cosigner(&self) -> Word {
+        Word::from(self.cosigner)
+    }
+
     /// Registers the account in Guardian with `account` as its initial state, and `cosigners` as
     /// the approvers in the order of the account storage.
     pub(crate) async fn configure(
@@ -140,23 +146,15 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         nonce: u64,
         base_commitment: Word,
         summary: &TransactionSummary,
+        signature: &Signature,
         request: &TransactionRequest,
     ) -> Result<(), GuardedClientError> {
-        let signature = self
-            .authenticator
-            .get_signature(
-                self.cosigner,
-                &SigningInputs::TransactionSummary(Box::new(summary.clone())),
-            )
-            .await
-            .map_err(GuardedClientError::Signing)?;
-
         let request_bytes = request.to_bytes();
         let delta_payload = json!({
             "tx_summary": { "data": STANDARD.encode(summary.to_bytes()) },
             "signatures": [{
                 "signer_id": Word::from(self.cosigner).to_hex(),
-                "signature": proposal_signature(&signature)?,
+                "signature": proposal_signature(signature)?,
             }],
             "transaction_request": {
                 "format_version": ENVELOPE_FORMAT_VERSION,
@@ -180,6 +178,50 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             return Err(invalid("the proposal ID is not the commitment of the summary"));
         }
         Ok(())
+    }
+
+    /// Signs `summary` with the cosigner key.
+    pub(crate) async fn sign_summary(
+        &self,
+        summary: &TransactionSummary,
+    ) -> Result<Signature, GuardedClientError> {
+        self.authenticator
+            .get_signature(
+                self.cosigner,
+                &SigningInputs::TransactionSummary(Box::new(summary.clone())),
+            )
+            .await
+            .map_err(GuardedClientError::Signing)
+    }
+
+    /// Submits the transaction with `summary`, which the client executes itself, and returns the
+    /// signature of Guardian over the summary. A proposal of the transaction must hold the
+    /// signatures of enough cosigners. `nonce` is the account nonce after the transaction, and
+    /// `prev_commitment` the commitment of the state that the transaction executes against.
+    pub(crate) async fn push_delta(
+        &self,
+        nonce: u64,
+        prev_commitment: Word,
+        summary: &TransactionSummary,
+    ) -> Result<Signature, GuardedClientError> {
+        let body = json!({
+            "account_id": self.account_id.to_hex(),
+            "nonce": nonce,
+            "prev_commitment": prev_commitment.to_hex(),
+            "delta_payload": { "data": STANDARD.encode(summary.to_bytes()) },
+        });
+        let delta: AckedDelta = self.call(Method::POST, "/delta", &body, &[]).await?;
+
+        match delta.ack_scheme.as_str() {
+            FALCON_SCHEME => {
+                let bytes = hex::decode(delta.ack_sig.trim_start_matches("0x"))
+                    .map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))?;
+                let signature = FalconSignature::read_from_bytes(&bytes)
+                    .map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))?;
+                Ok(Signature::from(signature))
+            },
+            other => Err(invalid(&format!("unsupported Guardian signature scheme {other}"))),
+        }
     }
 
     /// Returns the summary of the proposal with ID `proposal_id`.
@@ -467,6 +509,13 @@ struct PubkeyResponse {
 #[derive(Deserialize)]
 struct StateResponse {
     state_json: Value,
+}
+
+/// A delta that Guardian accepted, with its signature over the summary.
+#[derive(Deserialize)]
+struct AckedDelta {
+    ack_sig: String,
+    ack_scheme: String,
 }
 
 #[derive(Deserialize)]

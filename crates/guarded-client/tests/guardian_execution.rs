@@ -33,7 +33,13 @@ use miden_client::keystore::{FilesystemKeyStore, Keystore};
 use miden_client::note::{Note, NoteType, P2idNote};
 use miden_client::rpc::domain::account::GetAccountRequest;
 use miden_client::rpc::{Endpoint, GrpcClient, NodeRpcClient};
-use miden_client::transaction::{InputNote, TransactionRequestBuilder};
+use miden_client::store::TransactionFilter;
+use miden_client::transaction::{
+    InputNote,
+    TransactionId,
+    TransactionRequestBuilder,
+    TransactionStatus,
+};
 use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
 use miden_guarded_client::{GuardedClient, GuardedClientBuilder, GuardedClientError};
@@ -158,6 +164,27 @@ async fn cosigners_converge_after_a_proposal_from_each() {
 
 #[tokio::test]
 #[ignore = "needs a local test node and a Guardian server"]
+async fn a_cosigner_submits_a_transaction_signed_by_guardian() {
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup().await;
+
+    // The proposer executes, proves and submits the transaction itself. Guardian only signs it.
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let transaction_id = proposer.submit_transaction(request).await.unwrap();
+    wait_for_transaction(&mut proposer, transaction_id).await;
+
+    let expected_nonce = 1;
+    assert_synced(&proposer, expected_nonce).await;
+    requester.sync().await.unwrap();
+    assert_synced(&requester, expected_nonce).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
 async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
     let Cosigners {
         mut proposer,
@@ -241,6 +268,29 @@ async fn a_request_without_explicit_auth_args_is_not_proposed() {
     let error = proposer.propose_transaction(request).await.unwrap_err();
 
     assert!(matches!(error, GuardedClientError::RequestNotReproducible), "{error:?}");
+}
+
+/// Syncs `client` until the node commits the transaction with `transaction_id`.
+async fn wait_for_transaction(
+    client: &mut GuardedClient<FilesystemKeyStore>,
+    transaction_id: TransactionId,
+) {
+    let deadline = Instant::now() + EXECUTION_TIMEOUT;
+    loop {
+        client.sync().await.unwrap();
+        let transactions = client
+            .get_transactions(TransactionFilter::Ids(vec![transaction_id]))
+            .await
+            .unwrap();
+        if transactions
+            .iter()
+            .any(|transaction| matches!(transaction.status, TransactionStatus::Committed { .. }))
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the transaction is not committed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Checks that the account of `client` has `expected_nonce` and the state commitment on the chain.

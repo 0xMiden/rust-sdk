@@ -15,8 +15,7 @@ use std::time::Duration;
 use miden_client::Client;
 use miden_client::sync::SyncSummary;
 use miden_client::transaction::{TransactionId, TransactionRequest, TransactionSummary};
-use miden_protocol::Word;
-use miden_protocol::account::auth::PublicKeyCommitment;
+use miden_protocol::account::auth::{PublicKeyCommitment, Signature};
 use miden_protocol::account::{
     Account,
     AccountId,
@@ -25,6 +24,7 @@ use miden_protocol::account::{
     StorageMapPatch,
     StorageSlotPatch,
 };
+use miden_protocol::{Felt, Hasher, Word};
 use miden_standards::account::auth::AuthGuardedMultisig;
 use miden_standards::account::interface::{
     AccountComponentInterface,
@@ -192,6 +192,16 @@ where
         &self,
         request: TransactionRequest,
     ) -> Result<TransactionSummary, GuardedClientError> {
+        let (summary, _) = self.propose(&request).await?;
+        Ok(summary)
+    }
+
+    /// Submits a Guardian proposal for `request`, and returns its summary with the signature of the
+    /// cosigner over it.
+    async fn propose(
+        &self,
+        request: &TransactionRequest,
+    ) -> Result<(TransactionSummary, Signature), GuardedClientError> {
         if !request.is_reproducible() {
             return Err(GuardedClientError::RequestNotReproducible);
         }
@@ -201,18 +211,19 @@ where
             .await?
             .ok_or(GuardedClientError::NoSignaturesRequired)?;
         check_approval_expiration(&summary)?;
-        check_bound_block(&request, &summary)?;
-        check_declared_blocks(&request)?;
+        check_bound_block(request, &summary)?;
+        check_declared_blocks(request)?;
 
         // A proposal names the nonce that the account has after the transaction, and the state that
         // the summary is built on.
         let account = self.account().await?;
         let nonce = account.nonce().as_canonical_u64() + 1;
+        let signature = self.guardian.sign_summary(&summary).await?;
         self.guardian
-            .push_delta_proposal(nonce, account.to_commitment(), &summary, &request)
+            .push_delta_proposal(nonce, account.to_commitment(), &summary, &signature, request)
             .await?;
 
-        Ok(summary)
+        Ok((summary, signature))
     }
 
     /// Returns the summary of the proposal with ID `proposal_id`.
@@ -223,12 +234,36 @@ where
         self.guardian.get_delta_proposal(proposal_id).await
     }
 
-    /// Proves and submits `request` with the client. The request must carry every signature that
-    /// the auth procedure of the account needs.
+    /// Executes, proves and submits `request` with the client, signed by the cosigner and by
+    /// Guardian.
+    ///
+    /// The client proposes the transaction in Guardian with the signature of the cosigner, and
+    /// Guardian signs the transaction when the client submits its summary. A transaction that only
+    /// changes the Guardian key needs no Guardian signature. The account must need no more
+    /// approvals than the signature of the cosigner.
+    ///
+    /// # Errors
+    ///
+    /// - Returns the errors of [`Self::propose_transaction`].
+    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses to sign the transaction.
+    /// - Returns [`GuardedClientError::Client`] if the client cannot execute, prove or submit the
+    ///   transaction.
     pub async fn submit_transaction(
         &mut self,
-        request: TransactionRequest,
+        mut request: TransactionRequest,
     ) -> Result<TransactionId, GuardedClientError> {
+        let (summary, signature) = self.propose(&request).await?;
+        let message = summary.to_commitment();
+        let mut advice = vec![signature_advice(self.guardian.cosigner(), message, &signature)];
+
+        if !changes_guardian(&summary) {
+            let account = self.account().await?;
+            let nonce = account.nonce().as_canonical_u64() + 1;
+            let ack = self.guardian.push_delta(nonce, account.to_commitment(), &summary).await?;
+            advice.push(signature_advice(guardian_commitment(&account)?, message, &ack));
+        }
+
+        request.advice_map_mut().extend(advice);
         Ok(self.client.submit_new_transaction(self.account_id, request).await?)
     }
 
@@ -408,6 +443,26 @@ async fn guardian_client<AUTH: TransactionAuthenticator>(
         return Err(GuardedClientError::CosignerKeyNotHeld);
     }
     HttpGuardianClient::new(guardian_endpoint, account_id, cosigner, authenticator)
+}
+
+/// Returns the advice map entry under which the multisig auth procedure finds the signature of the
+/// key with commitment `key` over `message`.
+fn signature_advice(key: Word, message: Word, signature: &Signature) -> (Word, Vec<Felt>) {
+    let mut elements = Vec::with_capacity(8);
+    elements.extend_from_slice(key.as_elements());
+    elements.extend_from_slice(message.as_elements());
+    (Hasher::hash_elements(&elements), signature.to_encoded_signature(message))
+}
+
+/// Returns the commitment of the Guardian key that `account` stores.
+fn guardian_commitment(account: &Account) -> Result<Word, GuardedClientError> {
+    account
+        .storage()
+        .get_map_item(
+            AuthGuardedMultisig::guardian_public_key_slot(),
+            StorageMapKey::new(Word::empty()),
+        )
+        .map_err(|err| GuardedClientError::InvalidResponse(err.to_string()))
 }
 
 // GUARDIAN KEY

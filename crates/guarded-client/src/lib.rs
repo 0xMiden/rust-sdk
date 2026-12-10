@@ -15,36 +15,39 @@ use std::time::Duration;
 use miden_client::sync::SyncSummary;
 use miden_client::transaction::{TransactionId, TransactionRequest, TransactionSummary};
 use miden_client::{Client, ClientError};
-use miden_protocol::account::auth::{AuthScheme, PublicKeyCommitment, Signature};
-use miden_protocol::account::{
-    Account,
-    AccountId,
-    PartialAccount,
-    StorageMapKey,
-    StorageMapPatch,
-    StorageSlotName,
-    StorageSlotPatch,
-};
+use miden_protocol::account::auth::{PublicKeyCommitment, Signature};
+use miden_protocol::account::{Account, AccountId};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as EcdsaPublicKey;
 use miden_protocol::{Felt, Hasher, Word};
-use miden_standards::account::auth::AuthGuardedMultisig;
-use miden_standards::account::interface::{
-    AccountComponentInterface,
-    AccountComponentInterfaceExt,
-};
 use miden_tx::auth::TransactionAuthenticator;
-use serde::Deserialize;
 
 mod builder;
 mod errors;
 mod http;
 mod multisig;
+mod types;
 
 pub use builder::GuardedClientBuilder;
 pub use errors::{GuardedClientError, refusal_codes};
 use http::HttpGuardianClient;
+pub use http::{find_accounts, guardian_key, guardian_status};
 pub use miden_client;
+use multisig::{changes_guardian, check_account, cosigners, guardian_commitment, guardian_scheme};
 pub use multisig::{default_threshold, procedure_root, procedure_threshold};
+pub use types::{
+    AbandonRequest,
+    AbandonState,
+    AbandonStatus,
+    ExecutionFailure,
+    GuardianExecution,
+    GuardianExecutionState,
+    GuardianStatus,
+    HistoryAsset,
+    HistoryEntry,
+    HistoryNote,
+    HistoryPage,
+    PendingProposal,
+};
 
 /// The maximum number of blocks that a request for Guardian can declare.
 const MAX_DECLARED_BLOCKS: usize = 16;
@@ -54,135 +57,6 @@ const APPROVAL_EXPIRATION_USER_PARAM: usize = 0;
 
 const INITIAL_POLL_DELAY: Duration = Duration::from_secs(1);
 const MAX_POLL_DELAY: Duration = Duration::from_secs(10);
-
-// GUARDIAN EXECUTION
-// ================================================================================================
-
-/// The state of a Guardian execution.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GuardianExecutionState {
-    Pending,
-    Proving,
-    Submitted,
-    Committed,
-    Failed(ExecutionFailure),
-}
-
-/// Why a Guardian execution failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecutionFailure {
-    /// A `GUARDIAN_EXECUTION_*` code.
-    pub code: String,
-    pub message: String,
-    /// The details that Guardian attaches to some codes, as JSON.
-    pub meta_json: Option<String>,
-}
-
-/// A proposal of the account that Guardian has not executed or submitted yet.
-#[derive(Clone, Debug)]
-pub struct PendingProposal {
-    /// The commitment of the transaction summary.
-    pub proposal_id: Word,
-    /// The account nonce after the transaction.
-    pub nonce: u64,
-    pub summary: TransactionSummary,
-    /// The commitments of the cosigner keys that signed the proposal.
-    pub signers: Vec<Word>,
-}
-
-/// One page of the canonical transactions of the account, newest first.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct HistoryPage {
-    #[serde(rename = "items")]
-    pub entries: Vec<HistoryEntry>,
-    /// The cursor of the next page, or `None` on the last page.
-    pub next_cursor: Option<String>,
-}
-
-/// A canonical transaction of the account.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct HistoryEntry {
-    /// The account nonce after the transaction.
-    pub nonce: u64,
-    /// When the transaction became canonical, in RFC 3339.
-    pub timestamp: String,
-    /// The account commitment after the transaction, if Guardian recorded it.
-    pub new_commitment: Option<String>,
-    pub input_notes: Vec<HistoryNote>,
-    pub output_notes: Vec<HistoryNote>,
-}
-
-/// A note that a transaction consumed or created, as Guardian decodes it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct HistoryNote {
-    pub note_id: String,
-    /// `public` or `private`.
-    pub note_type: String,
-    pub assets: Vec<HistoryAsset>,
-    #[serde(default)]
-    pub sender: Option<String>,
-    #[serde(default)]
-    pub recipient: Option<String>,
-}
-
-/// An asset of a [`HistoryNote`].
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct HistoryAsset {
-    pub asset_id: String,
-    /// `fungible` or `non_fungible`.
-    pub kind: String,
-    /// The amount of a fungible asset, in base units.
-    #[serde(default)]
-    pub amount: Option<String>,
-}
-
-/// How a request to abandon a transaction ended. See [`GuardedClient::abandon_status`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AbandonStatus {
-    /// Guardian is still checking that the transaction did not land.
-    Waiting,
-    /// The transaction landed after all.
-    Landed,
-    /// Guardian abandoned the transaction, and the account is free for the next one.
-    Abandoned,
-    /// Guardian released the account, but the transaction can still land.
-    Retained,
-    /// Guardian holds no transaction or a state that the request does not explain.
-    Unexpected,
-}
-
-/// Guardian's answer to a request to abandon a transaction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AbandonRequest {
-    /// The state of the request, as Guardian names it.
-    pub state: String,
-    /// The account commitment after the transaction to abandon. Pass it to
-    /// [`GuardedClient::abandon_status`].
-    pub commitment: Word,
-}
-
-/// The status of a Guardian server.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct GuardianStatus {
-    pub status: String,
-    pub version: String,
-    pub environment: String,
-    pub execution: GuardianExecutionStatus,
-}
-
-/// Whether a Guardian server executes proposals.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct GuardianExecutionStatus {
-    pub enabled: bool,
-}
-
-/// A Guardian execution of a signed proposal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuardianExecution {
-    /// The commitment of the signed transaction summary.
-    pub proposal_id: Word,
-    pub state: GuardianExecutionState,
-}
 
 // GUARDED CLIENT
 // ================================================================================================
@@ -279,27 +153,6 @@ where
         }
 
         Ok(Self { client, account_id, guardian })
-    }
-
-    /// Returns the accounts whose approvers include the key with commitment `key`, as the Guardian
-    /// at `guardian_endpoint` holds them. The authenticator of `client` signs the request with the
-    /// key. Open an account with [`Self::open`].
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`GuardedClientError::MissingSetting`] if `client` has no authenticator.
-    /// - Returns [`GuardedClientError::CosignerKeyNotHeld`] if the authenticator does not hold the
-    ///   key.
-    /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
-    pub async fn find_accounts(
-        client: &Client<AUTH>,
-        guardian_endpoint: &str,
-        key: PublicKeyCommitment,
-    ) -> Result<Vec<AccountId>, GuardedClientError> {
-        let authenticator = client
-            .authenticator()
-            .ok_or(GuardedClientError::MissingSetting("authenticator"))?;
-        http::lookup_accounts(guardian_endpoint, authenticator.as_ref(), key).await
     }
 
     // TRANSACTIONS
@@ -450,7 +303,7 @@ where
     ///   the Guardian of the account. Use [`Self::submit_new_transaction`] for it.
     /// - Returns [`GuardedClientError::Refused`] if Guardian refuses the execution.
     pub async fn request_guardian_execution(
-        &mut self,
+        &self,
         summary: &TransactionSummary,
     ) -> Result<GuardianExecution, GuardedClientError> {
         let summary_account = summary.account_delta().id();
@@ -516,8 +369,7 @@ where
         nonce: u64,
         commitment: Word,
     ) -> Result<AbandonStatus, GuardedClientError> {
-        let record = self.guardian.get_delta_record(nonce).await?;
-        Ok(abandon_status_of(record.as_ref(), commitment))
+        self.guardian.get_abandon_status(nonce, commitment).await
     }
 
     /// Returns the Guardian execution of the account in progress, or `None` if there is none.
@@ -757,61 +609,8 @@ fn cannot_land(err: &GuardedClientError) -> bool {
     )
 }
 
-/// Returns the commitment of the Guardian key that `account` stores.
-fn guardian_commitment(account: &Account) -> Result<Word, GuardedClientError> {
-    account
-        .storage()
-        .get_map_item(
-            AuthGuardedMultisig::guardian_public_key_slot(),
-            StorageMapKey::new(Word::empty()),
-        )
-        .map_err(|_| GuardedClientError::AccountNotGuarded(account.id()))
-}
-
-// GUARDIAN KEY
-// ================================================================================================
-
-/// Returns the commitment of the key that the Guardian at `guardian_endpoint` signs with. A guarded
-/// account stores it, so the account is built with it.
-pub async fn guardian_key(
-    guardian_endpoint: String,
-    scheme: AuthScheme,
-) -> Result<PublicKeyCommitment, GuardedClientError> {
-    http::get_pubkey(guardian_endpoint, scheme).await
-}
-
-/// Returns the status of the Guardian at `guardian_endpoint`.
-pub async fn guardian_status(
-    guardian_endpoint: String,
-) -> Result<GuardianStatus, GuardedClientError> {
-    http::get_status(guardian_endpoint).await
-}
-
 // HELPERS
 // ================================================================================================
-
-/// Returns how a request to abandon the transaction with account commitment `commitment` ended,
-/// given the transaction that Guardian holds at its nonce.
-fn abandon_status_of(record: Option<&http::DeltaRecord>, commitment: Word) -> AbandonStatus {
-    let Some(record) = record else {
-        return AbandonStatus::Unexpected;
-    };
-    let same_transaction = record
-        .new_commitment
-        .as_deref()
-        .is_some_and(|new_commitment| new_commitment.eq_ignore_ascii_case(&commitment.to_hex()));
-    match (same_transaction, record.status.status.as_str()) {
-        (_, "candidate") => AbandonStatus::Waiting,
-        // Another transaction took the nonce.
-        (false, "canonical") => AbandonStatus::Abandoned,
-        (true, "canonical") => AbandonStatus::Landed,
-        (true, "retained") => AbandonStatus::Retained,
-        (true, "discarded") if record.status.reason.as_deref() == Some("client_abandoned") => {
-            AbandonStatus::Abandoned
-        },
-        _ => AbandonStatus::Unexpected,
-    }
-}
 
 /// Returns the wall-clock time in milliseconds. `std::time::Instant` is not available in the
 /// browser.
@@ -827,28 +626,6 @@ async fn sleep(duration: Duration) {
 #[cfg(target_arch = "wasm32")]
 async fn sleep(duration: Duration) {
     gloo_timers::future::sleep(duration).await;
-}
-
-/// Checks that the auth component of the account is `AuthGuardedMultisig`, and that `cosigner` is
-/// one of its approvers.
-///
-/// # Errors
-///
-/// - Returns [`GuardedClientError::AccountNotGuarded`] if the auth component of the account is not
-///   `AuthGuardedMultisig`.
-/// - Returns [`GuardedClientError::CosignerNotApprover`] if `cosigner` is not an approver of the
-///   account.
-fn check_account(
-    account: &Account,
-    cosigner: PublicKeyCommitment,
-) -> Result<(), GuardedClientError> {
-    if !is_guarded(account) {
-        return Err(GuardedClientError::AccountNotGuarded(account.id()));
-    }
-    if !cosigner_commitments(account).contains(&cosigner) {
-        return Err(GuardedClientError::CosignerNotApprover);
-    }
-    Ok(())
 }
 
 /// Checks that `summary` sets an approval expiration block. The value 0 means that the approval
@@ -895,211 +672,14 @@ fn check_declared_blocks(request: &TransactionRequest) -> Result<(), GuardedClie
     Ok(())
 }
 
-/// Returns `true` if the auth component of the account is `AuthGuardedMultisig`.
-fn is_guarded(account: &Account) -> bool {
-    let code_interface = PartialAccount::from(account).code_interface();
-    let procedures: Vec<_> = code_interface.procedures().iter().copied().collect();
-
-    AccountComponentInterface::from_procedures(&procedures)
-        .contains(&AccountComponentInterface::AuthGuardedMultisig)
-}
-
-/// Returns the key commitments of the approvers of the account, in the order of the storage map.
-/// The map keys are the indexes `[0, 0, 0, 0]`, `[1, 0, 0, 0]`, and so on.
-fn cosigner_commitments(account: &Account) -> Vec<PublicKeyCommitment> {
-    let slot = AuthGuardedMultisig::approver_public_keys_slot();
-    (0u32..)
-        .map(|index| {
-            account
-                .storage()
-                .get_map_item(slot, StorageMapKey::new(Word::from([index, 0, 0, 0])))
-        })
-        .map_while(|item| item.ok().filter(|commitment| *commitment != Word::empty()))
-        .map(PublicKeyCommitment::from)
-        .collect()
-}
-
-/// Returns the approvers of `account` in the order of the account storage, each with the signature
-/// scheme of its key.
-fn cosigners(
-    account: &Account,
-) -> Result<Vec<(PublicKeyCommitment, AuthScheme)>, GuardedClientError> {
-    let slot = AuthGuardedMultisig::approver_scheme_ids_slot();
-    (0u32..)
-        .zip(cosigner_commitments(account))
-        .map(|(index, commitment)| {
-            let key = StorageMapKey::new(Word::from([index, 0, 0, 0]));
-            Ok((commitment, stored_scheme(account, slot, key)?))
-        })
-        .collect()
-}
-
-/// Returns the signature scheme of the Guardian key that `account` stores.
-fn guardian_scheme(account: &Account) -> Result<AuthScheme, GuardedClientError> {
-    stored_scheme(
-        account,
-        AuthGuardedMultisig::guardian_scheme_id_slot(),
-        StorageMapKey::new(Word::empty()),
-    )
-}
-
-/// Reads the scheme id that `account` stores at `key` of the map in `slot`.
-fn stored_scheme(
-    account: &Account,
-    slot: &StorageSlotName,
-    key: StorageMapKey,
-) -> Result<AuthScheme, GuardedClientError> {
-    let value = account
-        .storage()
-        .get_map_item(slot, key)
-        .map_err(|_| GuardedClientError::AccountNotGuarded(account.id()))?;
-    u8::try_from(value[0].as_canonical_u64())
-        .ok()
-        .and_then(|id| AuthScheme::try_from(id).ok())
-        .ok_or(GuardedClientError::UnsupportedKeyScheme)
-}
-
-/// Returns `true` if the transaction changes the Guardian key of the account.
-///
-/// The first transaction of a new account creates the Guardian key slot, and that is not a change.
-fn changes_guardian(summary: &TransactionSummary) -> bool {
-    match summary
-        .account_delta()
-        .storage()
-        .get(AuthGuardedMultisig::guardian_public_key_slot())
-    {
-        None | Some(StorageSlotPatch::Map(StorageMapPatch::Create { .. })) => false,
-        Some(
-            StorageSlotPatch::Map(StorageMapPatch::Update { .. } | StorageMapPatch::Remove)
-            | StorageSlotPatch::Value(_),
-        ) => true,
-    }
-}
-
 // TESTS
 // ================================================================================================
 
 #[cfg(test)]
 mod tests {
-    use miden_client::account::standards::auth::{
-        Approver,
-        ApproverSet,
-        AuthGuardedMultisigConfig,
-        GuardianConfig,
-    };
-    use miden_client::account::standards::wallets::BasicWallet;
-    use miden_client::account::{
-        AccountBuilder,
-        AccountBuilderSchemaCommitmentExt,
-        AccountCodePatch,
-        AccountStoragePatch,
-        AccountType,
-    };
-    use miden_client::auth::{AuthSchemeId, AuthSecretKey};
-    use miden_protocol::account::{AccountDelta, AccountVaultDelta, StorageMapPatchEntries};
-    use miden_protocol::block::BlockNumber;
-    use miden_protocol::transaction::{InputNotes, RawOutputNotes, TransactionSummaryUserParams};
-    use miden_protocol::{Felt, ZERO};
+    use miden_client::auth::AuthSecretKey;
 
     use super::*;
-
-    fn record(new_commitment: Word, status: &str, reason: Option<&str>) -> http::DeltaRecord {
-        http::DeltaRecord {
-            new_commitment: Some(new_commitment.to_hex()),
-            status: http::DeltaRecordStatus {
-                status: status.to_owned(),
-                reason: reason.map(str::to_owned),
-            },
-        }
-    }
-
-    #[test]
-    fn abandon_status_follows_the_transaction_at_the_nonce() {
-        let abandoned = Word::from([1u32, 0, 0, 0]);
-        let other = Word::from([2u32, 0, 0, 0]);
-        let status = |record: http::DeltaRecord| abandon_status_of(Some(&record), abandoned);
-
-        assert_eq!(status(record(abandoned, "candidate", None)), AbandonStatus::Waiting);
-        assert_eq!(status(record(abandoned, "canonical", None)), AbandonStatus::Landed);
-        assert_eq!(status(record(abandoned, "retained", None)), AbandonStatus::Retained);
-        assert_eq!(
-            status(record(abandoned, "discarded", Some("client_abandoned"))),
-            AbandonStatus::Abandoned
-        );
-        assert_eq!(
-            status(record(abandoned, "discarded", Some("expired"))),
-            AbandonStatus::Unexpected
-        );
-        assert_eq!(status(record(other, "canonical", None)), AbandonStatus::Abandoned);
-        assert_eq!(status(record(other, "candidate", None)), AbandonStatus::Waiting);
-        assert_eq!(status(record(other, "retained", None)), AbandonStatus::Unexpected);
-        assert_eq!(abandon_status_of(None, abandoned), AbandonStatus::Unexpected);
-    }
-
-    fn commitment(index: u32) -> PublicKeyCommitment {
-        PublicKeyCommitment::from(Word::from([index, 0, 0, 0]))
-    }
-
-    fn guarded_account(approvers: &[PublicKeyCommitment]) -> Account {
-        let approver = |commitment| Approver::new(commitment, AuthSchemeId::Falcon512Poseidon2);
-        let approvers =
-            ApproverSet::new(approvers.iter().copied().map(approver).collect(), 1).unwrap();
-        let guardian = GuardianConfig::new(approver(commitment(99)));
-        let auth =
-            AuthGuardedMultisig::new(AuthGuardedMultisigConfig::new(approvers, guardian).unwrap())
-                .unwrap();
-
-        AccountBuilder::new([0; 32])
-            .account_type(AccountType::Private)
-            .with_component(auth)
-            .with_component(BasicWallet)
-            .build_with_schema_commitment()
-            .unwrap()
-    }
-
-    fn summary(
-        account_id: AccountId,
-        guardian_slot: Option<StorageMapPatch>,
-    ) -> TransactionSummary {
-        let entries = guardian_slot.map(|patch| {
-            (
-                AuthGuardedMultisig::guardian_public_key_slot().clone(),
-                StorageSlotPatch::Map(patch),
-            )
-        });
-        let storage = AccountStoragePatch::from_entries(entries).unwrap();
-        let delta = AccountDelta::new(
-            account_id,
-            storage,
-            AccountVaultDelta::default(),
-            AccountCodePatch::default(),
-            Felt::from(1u32),
-        )
-        .unwrap();
-
-        TransactionSummary::new(
-            delta,
-            InputNotes::new(Vec::new()).unwrap(),
-            RawOutputNotes::new(Vec::new()).unwrap(),
-            BlockNumber::from(0),
-            Word::empty(),
-            0,
-            TransactionSummaryUserParams::new([ZERO; 6]),
-        )
-    }
-
-    fn guardian_key_entries() -> StorageMapPatchEntries {
-        let mut entries = StorageMapPatchEntries::new();
-        entries.insert(StorageMapKey::new(Word::empty()), Word::from(commitment(100)));
-        entries
-    }
-
-    #[test]
-    fn cosigner_commitments_returns_the_approvers_in_order() {
-        let approvers = [commitment(1), commitment(2)];
-
-        assert_eq!(cosigner_commitments(&guarded_account(&approvers)), approvers);
-    }
 
     #[test]
     fn signer_commitment_recovers_the_key_of_a_valid_signature() {
@@ -1113,16 +693,5 @@ mod tests {
             assert_eq!(signer_commitment(message, &signature), Some(commitment));
             assert_ne!(signer_commitment(Word::empty(), &signature), Some(commitment));
         }
-    }
-
-    #[test]
-    fn changes_guardian_detects_a_guardian_key_update() {
-        let account_id = guarded_account(&[commitment(1)]).id();
-        let update = StorageMapPatch::Update { entries: guardian_key_entries() };
-        let create = StorageMapPatch::Create { entries: guardian_key_entries() };
-
-        assert!(!changes_guardian(&summary(account_id, None)));
-        assert!(changes_guardian(&summary(account_id, Some(update))));
-        assert!(!changes_guardian(&summary(account_id, Some(create))));
     }
 }

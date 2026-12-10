@@ -1,8 +1,10 @@
 //! HTTP client for the REST API of Guardian.
 //!
 //! A cosigner of the account signs every request. The signed message commits to the account, a
-//! timestamp, and the canonical JSON of the request.
+//! timestamp, and the canonical JSON of the request (see [`signing`]). The responses that need more
+//! than decoding are parsed in [`responses`].
 
+use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,43 +12,50 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use miden_client::transaction::{TransactionRequest, TransactionSummary};
+use miden_protocol::Word;
 use miden_protocol::account::auth::{AuthScheme, PublicKey, PublicKeyCommitment, Signature};
 use miden_protocol::account::{Account, AccountId};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::Signature as EcdsaSignature;
 use miden_protocol::crypto::dsa::falcon512_poseidon2::Signature as FalconSignature;
-use miden_protocol::crypto::hash::rpo::Rpo256;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
-use miden_protocol::{Felt, Word};
 use miden_tx::auth::{SigningInputs, TransactionAuthenticator};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::errors::GuardedClientError;
-use crate::{
+use crate::errors::{GuardedClientError, refusal_codes};
+use crate::types::{
     AbandonRequest,
-    ExecutionFailure,
+    AbandonState,
+    AbandonStatus,
     GuardianExecution,
-    GuardianExecutionState,
     GuardianStatus,
     HistoryPage,
     PendingProposal,
-    Proposal,
-    sleep,
 };
+use crate::{Proposal, sleep};
 
-/// Prefix of the signed payload of an execution request, so that its signature never authenticates
-/// another request with the same body.
-const EXECUTE_TAG: &[u8] = b"guardian.ExecuteDeltaProposal\0";
+mod responses;
+mod signing;
+
+use responses::{DeltaRecord, ExecutionEnvelope, HistoryResponse};
+use signing::{
+    EXECUTE_TAG,
+    canonical_json,
+    lookup_word,
+    payload_word,
+    public_key_hex,
+    query_pairs,
+    request_word,
+    signature_hex,
+};
 
 /// Refusal code of a request whose timestamp is not above the last one Guardian accepted from the
 /// same signer.
 const REPLAY_CODE: &str = "authentication_replay";
-/// Refusal code of a delta request when Guardian holds no transaction at the nonce.
-const DELTA_NOT_FOUND_CODE: &str = "delta_not_found";
 
 const MAX_RETRIES: usize = 4;
 /// Delay before a retry.
@@ -94,7 +103,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
     ) -> Result<Self, GuardedClientError> {
         Ok(Self {
             http: http_client()?,
-            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            endpoint: endpoint.to_owned(),
             account_id,
             cosigner,
             authenticator,
@@ -142,7 +151,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
 
         let account: Account = decode_object(state.state_json)?;
         if account.id() != self.account_id {
-            return Err(invalid(&format!(
+            return Err(invalid(format_args!(
                 "Guardian returned the state of account {} instead of {}",
                 account.id(),
                 self.account_id,
@@ -163,7 +172,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             nonce,
             base_commitment,
         } = proposal;
-        let public_key = self.cosigner_public_key().await?;
+        let public_key = public_key_of(&*self.authenticator, self.cosigner).await?;
         let request_bytes = request.to_bytes();
         let delta_payload = json!({
             "tx_summary": { "data": STANDARD.encode(summary.to_bytes()) },
@@ -228,15 +237,15 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         let delta: AckedDelta = self.call(Method::POST, "/delta", &body, &[]).await?;
 
         let bytes = hex::decode(delta.ack_sig.trim_start_matches("0x"))
-            .map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))?;
+            .map_err(|err| invalid(format_args!("invalid Guardian signature: {err}")))?;
         let signature = match delta.ack_scheme.as_str() {
             FALCON_SCHEME => FalconSignature::read_from_bytes(&bytes).map(Signature::from),
             ECDSA_SCHEME => EcdsaSignature::read_from_bytes(&bytes).map(Signature::EcdsaK256Keccak),
             other => {
-                return Err(invalid(&format!("unsupported Guardian signature scheme {other}")));
+                return Err(invalid(format_args!("unsupported Guardian signature scheme {other}")));
             },
         };
-        signature.map_err(|err| invalid(&format!("invalid Guardian signature: {err}")))
+        signature.map_err(|err| invalid(format_args!("invalid Guardian signature: {err}")))
     }
 
     /// Returns the summary of the proposal with ID `proposal_id`.
@@ -251,9 +260,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         let proposal: DeltaObject =
             self.call(Method::GET, "/delta/proposal/single", &query, &[]).await?;
 
-        let payload: ProposalPayload = serde_json::from_value(proposal.delta_payload)
-            .map_err(|err| invalid(&err.to_string()))?;
-        let summary: TransactionSummary = decode_encoded(payload.tx_summary)?;
+        let summary: TransactionSummary = decode_encoded(proposal.delta_payload.tx_summary)?;
         if summary.to_commitment() != proposal_id {
             return Err(invalid("the summary of the proposal does not match its ID"));
         }
@@ -275,10 +282,12 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         if let Some(cursor) = cursor {
             query["cursor"] = Value::String(cursor.to_owned());
         }
-        self.call(Method::GET, "/delta/history", &query, &[]).await
+        let page: HistoryResponse = self.call(Method::GET, "/delta/history", &query, &[]).await?;
+        page.parse()
     }
 
     /// Returns the proposals of the account that Guardian has not executed or submitted yet.
+    /// Guardian lists only pending proposals.
     pub(crate) async fn get_delta_proposals(
         &self,
     ) -> Result<Vec<PendingProposal>, GuardedClientError> {
@@ -290,16 +299,16 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             .proposals
             .into_iter()
             .map(|proposal| {
-                let payload: ProposalPayload = serde_json::from_value(proposal.delta_payload)
-                    .map_err(|err| invalid(&err.to_string()))?;
-                let summary: TransactionSummary = decode_encoded(payload.tx_summary)?;
-                let signers = match proposal.status {
-                    Some(ProposalStatus::Pending { cosigner_sigs }) => cosigner_sigs
-                        .into_iter()
-                        .map(|signature| parse_word(&signature.signer_id))
-                        .collect::<Result<_, _>>()?,
-                    _ => Vec::new(),
-                };
+                let summary: TransactionSummary =
+                    decode_encoded(proposal.delta_payload.tx_summary)?;
+                let signers = proposal
+                    .status
+                    .cosigner_sigs
+                    .iter()
+                    .map(|signature| {
+                        parse_word(&signature.signer_id).map(PublicKeyCommitment::from)
+                    })
+                    .collect::<Result<_, _>>()?;
                 Ok(PendingProposal {
                     proposal_id: summary.to_commitment(),
                     nonce: proposal.nonce,
@@ -322,7 +331,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         let envelope: ExecutionEnvelope =
             self.call(Method::POST, "/delta/proposal/execution", &body, EXECUTE_TAG).await?;
 
-        parse_execution(proposal_id, envelope)
+        envelope.parse()
     }
 
     /// Returns the latest execution of the proposal with ID `proposal_id`.
@@ -337,7 +346,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         let envelope: ExecutionEnvelope =
             self.call(Method::GET, "/delta/proposal/execution", &query, &[]).await?;
 
-        parse_execution(proposal_id, envelope)
+        envelope.parse()
     }
 
     /// Returns the Guardian execution of the account in progress, or `None` if there is none.
@@ -347,25 +356,21 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
         let query = json!({ "account_id": self.account_id.to_hex() });
         let response: CurrentExecutionResponse =
             self.call(Method::GET, "/delta/execution/current", &query, &[]).await?;
-        response
-            .execution
-            .map(|envelope| {
-                let proposal_id = parse_word(&envelope.proposal_id)?;
-                parse_execution(proposal_id, envelope)
-            })
-            .transpose()
+        response.execution.map(ExecutionEnvelope::parse).transpose()
     }
 
-    /// Returns the transaction that Guardian holds at `nonce`, or `None` if it holds none.
-    pub(crate) async fn get_delta_record(
+    /// Returns how the request to abandon the transaction at `nonce`, with account commitment
+    /// `commitment`, ended, from the transaction that Guardian holds at the nonce.
+    pub(crate) async fn get_abandon_status(
         &self,
         nonce: u64,
-    ) -> Result<Option<DeltaRecord>, GuardedClientError> {
+        commitment: Word,
+    ) -> Result<AbandonStatus, GuardedClientError> {
         let query = json!({ "account_id": self.account_id.to_hex(), "nonce": nonce });
-        match self.call(Method::GET, "/delta", &query, &[]).await {
-            Ok(record) => Ok(Some(record)),
-            Err(GuardedClientError::Refused { code, .. }) if code == DELTA_NOT_FOUND_CODE => {
-                Ok(None)
+        match self.call::<DeltaRecord>(Method::GET, "/delta", &query, &[]).await {
+            Ok(record) => record.abandon_status(commitment),
+            Err(err) if err.refusal_code() == Some(refusal_codes::DELTA_NOT_FOUND) => {
+                Ok(AbandonStatus::Unexpected)
             },
             Err(err) => Err(err),
         }
@@ -407,7 +412,7 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
     ) -> Result<R, GuardedClientError> {
         let mut signed_payload = tag.to_vec();
         signed_payload.extend(canonical_json(payload)?);
-        let url = format!("{}{path}", self.endpoint);
+        let url = endpoint_url(&self.endpoint, path);
 
         let mut retries = 0;
         loop {
@@ -417,16 +422,16 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             } else {
                 request.json(payload)
             };
-            let request = request
-                .timeout(REQUEST_TIMEOUT)
-                .headers(self.auth_headers(&signed_payload).await?);
+            let timestamp_ms = self.next_timestamp();
+            let signed_word =
+                request_word(self.account_id, timestamp_ms, payload_word(&signed_payload));
+            let headers =
+                signed_headers(&*self.authenticator, self.cosigner, signed_word, timestamp_ms)
+                    .await?;
 
-            let error = match request.send().await {
-                Ok(response) if response.status().is_success() => {
-                    return response.json().await.map_err(|err| invalid(&err.to_string()));
-                },
-                Ok(response) => refused(response).await,
-                Err(err) => GuardedClientError::Connection(err),
+            let error = match send(request.headers(headers)).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
             };
 
             if retries == MAX_RETRIES || !is_safe_to_retry(&error) {
@@ -435,34 +440,6 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
             retries += 1;
             sleep(RETRY_INTERVAL).await;
         }
-    }
-
-    /// Returns the headers that carry the signature of the cosigner over `signed_payload`.
-    async fn auth_headers(&self, signed_payload: &[u8]) -> Result<HeaderMap, GuardedClientError> {
-        let timestamp_ms = self.next_timestamp();
-        let signed_word = request_word(self.account_id, timestamp_ms, payload_word(signed_payload));
-
-        let signature = self
-            .authenticator
-            .get_signature(self.cosigner, &SigningInputs::Blind(signed_word))
-            .await
-            .map_err(GuardedClientError::Signing)?;
-        let public_key = self.cosigner_public_key().await?;
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-pubkey", header_value(public_key_hex(&public_key)?)?);
-        headers.insert("x-signature", header_value(signature_hex(&signature))?);
-        headers.insert("x-timestamp", header_value(timestamp_ms.to_string())?);
-        Ok(headers)
-    }
-
-    /// Returns the cosigner public key that the authenticator holds.
-    async fn cosigner_public_key(&self) -> Result<PublicKey, GuardedClientError> {
-        self.authenticator
-            .get_public_key(self.cosigner)
-            .await
-            .map(|key| key.as_ref().clone())
-            .ok_or(GuardedClientError::CosignerKeyNotHeld)
     }
 
     /// Returns a timestamp greater than the last one this client signed.
@@ -476,192 +453,182 @@ impl<AUTH: TransactionAuthenticator> HttpGuardianClient<AUTH> {
     }
 }
 
-/// Returns the commitment of the Falcon key that the Guardian at `endpoint` signs with. The request
-/// carries no signature.
-pub(crate) async fn get_pubkey(
-    endpoint: String,
+// GUARDIAN ENDPOINT
+// ================================================================================================
+
+/// Returns the commitment of the `scheme` key that the Guardian at `guardian_endpoint` signs with.
+/// A guarded account stores it, so the account is built with it.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::UnsupportedKeyScheme`] if Guardian has no key of `scheme`.
+/// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+pub async fn guardian_key(
+    guardian_endpoint: &str,
     scheme: AuthScheme,
 ) -> Result<PublicKeyCommitment, GuardedClientError> {
-    let url = format!("{}/pubkey", endpoint.trim_end_matches('/'));
     let request = http_client()?
-        .get(url)
-        .query(&[("scheme", scheme_name(scheme)?)])
-        .timeout(REQUEST_TIMEOUT);
-    let response = request.send().await.map_err(GuardedClientError::Connection)?;
-    if !response.status().is_success() {
-        return Err(refused(response).await);
-    }
-    let pubkey: PubkeyResponse = response.json().await.map_err(|err| invalid(&err.to_string()))?;
+        .get(endpoint_url(guardian_endpoint, "/pubkey"))
+        .query(&[("scheme", scheme_name(scheme)?)]);
+    let pubkey: PubkeyResponse = send(request).await?;
     Ok(PublicKeyCommitment::from(parse_word(&pubkey.commitment)?))
 }
 
+/// Returns the status of the Guardian at `guardian_endpoint`.
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+pub async fn guardian_status(
+    guardian_endpoint: &str,
+) -> Result<GuardianStatus, GuardedClientError> {
+    let status: StatusResponse =
+        send(http_client()?.get(endpoint_url(guardian_endpoint, "/status"))).await?;
+    Ok(GuardianStatus {
+        status: status.status,
+        version: status.version,
+        environment: status.environment,
+        execution_enabled: status.execution.enabled,
+    })
+}
+
 /// Returns the accounts whose approvers include the key with commitment `key`, as the Guardian at
-/// `endpoint` holds them. `authenticator` signs the request with the key.
-pub(crate) async fn lookup_accounts<AUTH: TransactionAuthenticator>(
-    endpoint: &str,
+/// `guardian_endpoint` holds them. `authenticator` signs the request with the key. Open an account
+/// with [`crate::GuardedClient::open`].
+///
+/// # Errors
+///
+/// - Returns [`GuardedClientError::CosignerKeyNotHeld`] if `authenticator` does not hold the key.
+/// - Returns [`GuardedClientError::Refused`] if Guardian refuses the request.
+pub async fn find_accounts<AUTH: TransactionAuthenticator>(
+    guardian_endpoint: &str,
     authenticator: &AUTH,
     key: PublicKeyCommitment,
 ) -> Result<Vec<AccountId>, GuardedClientError> {
     let timestamp_ms = crate::now_ms();
+    let signed_word = lookup_word(timestamp_ms, key.into());
+    let request = http_client()?
+        .get(endpoint_url(guardian_endpoint, "/state/lookup"))
+        .query(&[("key_commitment", Word::from(key).to_hex())])
+        .headers(signed_headers(authenticator, key, signed_word, timestamp_ms).await?);
+    let lookup: LookupResponse = send(request).await?;
+
+    lookup
+        .accounts
+        .iter()
+        .map(|account| parse_account_id(&account.account_id))
+        .collect()
+}
+
+// TRANSPORT
+// ================================================================================================
+
+/// Sends `request` and decodes its JSON answer.
+async fn send<R: DeserializeOwned>(request: RequestBuilder) -> Result<R, GuardedClientError> {
+    match request.timeout(REQUEST_TIMEOUT).send().await {
+        Ok(response) if response.status().is_success() => response.json().await.map_err(invalid),
+        Ok(response) => Err(refused(response).await),
+        Err(err) => Err(GuardedClientError::Connection(err)),
+    }
+}
+
+/// Returns the headers that carry the signature of the `key` over `signed_word`, the message of a
+/// request signed at `timestamp_ms`.
+async fn signed_headers<AUTH: TransactionAuthenticator>(
+    authenticator: &AUTH,
+    key: PublicKeyCommitment,
+    signed_word: Word,
+    timestamp_ms: u64,
+) -> Result<HeaderMap, GuardedClientError> {
     let signature = authenticator
-        .get_signature(key, &SigningInputs::Blind(lookup_word(timestamp_ms, key.into())))
+        .get_signature(key, &SigningInputs::Blind(signed_word))
         .await
         .map_err(GuardedClientError::Signing)?;
-    let public_key = authenticator
-        .get_public_key(key)
-        .await
-        .map(|public_key| public_key.as_ref().clone())
-        .ok_or(GuardedClientError::CosignerKeyNotHeld)?;
+    let public_key = public_key_of(authenticator, key).await?;
 
     let mut headers = HeaderMap::new();
     headers.insert("x-pubkey", header_value(public_key_hex(&public_key)?)?);
     headers.insert("x-signature", header_value(signature_hex(&signature))?);
     headers.insert("x-timestamp", header_value(timestamp_ms.to_string())?);
-    let response = http_client()?
-        .get(format!("{}/state/lookup", endpoint.trim_end_matches('/')))
-        .query(&[("key_commitment", Word::from(key).to_hex())])
-        .headers(headers)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(GuardedClientError::Connection)?;
-    if !response.status().is_success() {
-        return Err(refused(response).await);
-    }
-
-    let lookup: LookupResponse = response.json().await.map_err(|err| invalid(&err.to_string()))?;
-    lookup
-        .accounts
-        .into_iter()
-        .map(|account| {
-            AccountId::from_hex(&account.account_id).map_err(|err| invalid(&err.to_string()))
-        })
-        .collect()
+    Ok(headers)
 }
 
-/// Returns the status of the Guardian at `endpoint`. The request carries no signature.
-pub(crate) async fn get_status(endpoint: String) -> Result<GuardianStatus, GuardedClientError> {
-    let url = format!("{}/status", endpoint.trim_end_matches('/'));
-    let response = http_client()?
-        .get(url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
+/// Returns the public key with commitment `key` that `authenticator` holds.
+async fn public_key_of<AUTH: TransactionAuthenticator>(
+    authenticator: &AUTH,
+    key: PublicKeyCommitment,
+) -> Result<PublicKey, GuardedClientError> {
+    authenticator
+        .get_public_key(key)
         .await
-        .map_err(GuardedClientError::Connection)?;
-    if !response.status().is_success() {
-        return Err(refused(response).await);
-    }
-    response.json().await.map_err(|err| invalid(&err.to_string()))
+        .map(|public_key| public_key.as_ref().clone())
+        .ok_or(GuardedClientError::CosignerKeyNotHeld)
+}
+
+fn endpoint_url(endpoint: &str, path: &str) -> String {
+    format!("{}{path}", endpoint.trim_end_matches('/'))
 }
 
 fn http_client() -> Result<reqwest::Client, GuardedClientError> {
     reqwest::Client::builder().build().map_err(GuardedClientError::Connection)
 }
 
-// REQUEST SIGNING
-// ================================================================================================
-
-/// Returns the bytes that Guardian hashes for a JSON request: the compact JSON of `value` with the
-/// keys of every object sorted.
-fn canonical_json(value: &Value) -> Result<Vec<u8>, GuardedClientError> {
-    serde_json::to_vec(&sorted_keys(value)).map_err(|err| invalid(&err.to_string()))
-}
-
-fn sorted_keys(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by_key(|(key, _)| *key);
-            Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, item)| (key.clone(), sorted_keys(item)))
-                    .collect::<Map<_, _>>(),
-            )
+/// Reads the refusal in `response`, which has an error status.
+async fn refused(response: reqwest::Response) -> GuardedClientError {
+    let status = response.status();
+    let retry_after_secs = retry_after_secs(response.headers());
+    match response.json::<RefusalBody>().await {
+        Ok(body) => GuardedClientError::Refused {
+            code: body.code,
+            message: body.message,
+            retryable: body.meta.retryable,
+            retry_after_secs,
         },
-        Value::Array(items) => Value::Array(items.iter().map(sorted_keys).collect()),
-        _ => value.clone(),
+        // A proxy in front of Guardian can answer without the JSON body.
+        Err(_) => GuardedClientError::Refused {
+            code: status.as_u16().to_string(),
+            message: status.canonical_reason().unwrap_or_default().to_owned(),
+            retryable: matches!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::BAD_GATEWAY
+            ),
+            retry_after_secs,
+        },
     }
 }
 
-/// Returns the fields of the JSON object `payload` as query parameters. Every field must be a
-/// string or a number. Guardian signs a number as JSON, so it stays a number in `payload`.
-fn query_pairs(payload: &Value) -> Result<Vec<(&str, String)>, GuardedClientError> {
-    let object = payload.as_object().ok_or_else(|| invalid("the query is not an object"))?;
-    object
-        .iter()
-        .map(|(key, value)| {
-            let value = match value {
-                Value::String(value) => value.clone(),
-                Value::Number(value) => value.to_string(),
-                _ => return Err(invalid("a query field is not a string or a number")),
-            };
-            Ok((key.as_str(), value))
-        })
-        .collect()
-}
-
-/// Hashes the request bytes as 8-byte little-endian chunks, the last one zero-padded. Empty bytes
-/// give the empty word.
-fn payload_word(bytes: &[u8]) -> Word {
-    if bytes.is_empty() {
-        return Word::empty();
-    }
-
-    let elements: Vec<Felt> = bytes
-        .chunks(8)
-        .map(|chunk| {
-            let mut chunk_bytes = [0u8; 8];
-            chunk_bytes[..chunk.len()].copy_from_slice(chunk);
-            reduced_felt(u64::from_le_bytes(chunk_bytes))
-        })
-        .collect();
-    Rpo256::hash_elements(&elements)
-}
-
-/// Domain of the signed message of an account lookup, which binds no account.
-const LOOKUP_DOMAIN: &[u8] = b"guardian.lookup.v1";
-
-/// Returns the word that signs an account lookup: `hash(DOMAIN_TAG, timestamp, KEY)`, where the
-/// domain tag is the hash of [`LOOKUP_DOMAIN`] as 8-byte little-endian chunks.
-fn lookup_word(timestamp_ms: u64, key: Word) -> Word {
-    let mut elements = Vec::with_capacity(9);
-    elements.extend_from_slice(payload_word(LOOKUP_DOMAIN).as_elements());
-    elements.push(reduced_felt(timestamp_ms));
-    elements.extend_from_slice(key.as_elements());
-    Rpo256::hash_elements(&elements)
-}
-
-/// Returns the word the cosigner signs: `hash(account_prefix, account_suffix, timestamp, PAYLOAD)`.
-fn request_word(account_id: AccountId, timestamp_ms: u64, payload: Word) -> Word {
-    let mut elements = Vec::with_capacity(7);
-    elements.push(account_id.prefix().as_felt());
-    elements.push(account_id.suffix());
-    elements.push(reduced_felt(timestamp_ms));
-    elements.extend_from_slice(payload.as_elements());
-    Rpo256::hash_elements(&elements)
-}
-
-fn reduced_felt(value: u64) -> Felt {
-    Felt::new(value % Felt::ORDER).expect("a value reduced modulo the field order is canonical")
-}
-
-/// Encodes the inner key of `public_key`, the format that Guardian reads from `x-pubkey`.
-fn public_key_hex(public_key: &PublicKey) -> Result<String, GuardedClientError> {
-    match public_key {
-        PublicKey::Falcon512Poseidon2(key) => Ok(to_hex(&key.to_bytes())),
-        PublicKey::EcdsaK256Keccak(key) => Ok(to_hex(&key.to_bytes())),
-        _ => Err(GuardedClientError::UnsupportedKeyScheme),
+/// Returns `true` if sending the request again can succeed and cannot repeat it: a replay refusal
+/// needs only a new timestamp, and a request that could not connect never reached Guardian.
+fn is_safe_to_retry(error: &GuardedClientError) -> bool {
+    match error {
+        GuardedClientError::Refused { code, .. } => code == REPLAY_CODE,
+        GuardedClientError::Connection(err) => is_connect_error(err),
+        _ => false,
     }
 }
 
-/// Encodes the inner signature of `signature`, the format that Guardian reads from `x-signature`.
-fn signature_hex(signature: &Signature) -> String {
-    match signature {
-        Signature::Falcon512Poseidon2(signature) => to_hex(&signature.to_bytes()),
-        Signature::EcdsaK256Keccak(signature) => to_hex(&signature.to_bytes()),
-    }
+#[cfg(not(target_arch = "wasm32"))]
+fn is_connect_error(err: &reqwest::Error) -> bool {
+    err.is_connect()
 }
+
+#[cfg(target_arch = "wasm32")]
+fn is_connect_error(_err: &reqwest::Error) -> bool {
+    false
+}
+
+/// Returns the delay that the `Retry-After` header requests, in whole seconds.
+fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+// REQUEST BODIES
+// ================================================================================================
 
 /// Encodes `signature` as the approval of a proposal by the key `public_key`. Guardian reads the
 /// signature as hex without a prefix, and needs the public key of an ECDSA signature.
@@ -747,13 +714,25 @@ struct RefusalMeta {
 struct ConfigureResponse {
     success: bool,
     message: String,
-    #[serde(default)]
     code: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct PubkeyResponse {
     commitment: String,
+}
+
+#[derive(Deserialize)]
+struct StatusResponse {
+    status: String,
+    version: String,
+    environment: String,
+    execution: ExecutionSetting,
+}
+
+#[derive(Deserialize)]
+struct ExecutionSetting {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -778,23 +757,8 @@ struct CurrentExecutionResponse {
 
 #[derive(Deserialize)]
 struct AbandonResponse {
-    state: String,
+    state: AbandonState,
     commitment: String,
-}
-
-/// A transaction that Guardian holds, with the fields that tell how an abandon request ended.
-#[derive(Deserialize)]
-pub(crate) struct DeltaRecord {
-    #[serde(default)]
-    pub(crate) new_commitment: Option<String>,
-    pub(crate) status: DeltaRecordStatus,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct DeltaRecordStatus {
-    pub(crate) status: String,
-    #[serde(default)]
-    pub(crate) reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -805,20 +769,13 @@ struct ProposalsResponse {
 #[derive(Deserialize)]
 struct ProposalObject {
     nonce: u64,
-    delta_payload: Value,
-    #[serde(default)]
-    status: Option<ProposalStatus>,
+    delta_payload: ProposalPayload,
+    status: PendingStatus,
 }
 
-/// The status of a proposal. Only a pending proposal carries signatures.
 #[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum ProposalStatus {
-    Pending {
-        cosigner_sigs: Vec<CosignerSignature>,
-    },
-    #[serde(other)]
-    Other,
+struct PendingStatus {
+    cosigner_sigs: Vec<CosignerSignature>,
 }
 
 #[derive(Deserialize)]
@@ -840,7 +797,7 @@ struct DeltaProposalResponse {
 
 #[derive(Deserialize)]
 struct DeltaObject {
-    delta_payload: Value,
+    delta_payload: ProposalPayload,
 }
 
 /// A serialized object as Guardian stores it: `data` is its base64 encoding.
@@ -855,114 +812,23 @@ struct ProposalPayload {
     tx_summary: EncodedObject,
 }
 
-#[derive(Deserialize)]
-struct ExecutionEnvelope {
-    #[serde(default)]
-    proposal_id: String,
-    state: String,
-    #[serde(default)]
-    error: Option<ExecutionErrorBody>,
-}
-
-#[derive(Deserialize)]
-struct ExecutionErrorBody {
-    code: String,
-    message: String,
-    #[serde(default)]
-    meta: Option<Value>,
-}
-
-/// Reads the refusal in `response`, which has an error status.
-async fn refused(response: reqwest::Response) -> GuardedClientError {
-    let status = response.status();
-    let retry_after_secs = retry_after_secs(response.headers());
-    match response.json::<RefusalBody>().await {
-        Ok(body) => GuardedClientError::Refused {
-            code: body.code,
-            message: body.message,
-            retryable: body.meta.retryable,
-            retry_after_secs,
-        },
-        // A proxy in front of Guardian can answer without the JSON body.
-        Err(_) => GuardedClientError::Refused {
-            code: status.as_u16().to_string(),
-            message: status.canonical_reason().unwrap_or_default().to_owned(),
-            retryable: matches!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::BAD_GATEWAY
-            ),
-            retry_after_secs,
-        },
-    }
-}
-
-/// Returns `true` if sending the request again can succeed and cannot repeat it: a replay refusal
-/// needs only a new timestamp, and a request that could not connect never reached Guardian.
-fn is_safe_to_retry(error: &GuardedClientError) -> bool {
-    match error {
-        GuardedClientError::Refused { code, .. } => code == REPLAY_CODE,
-        GuardedClientError::Connection(err) => is_connect_error(err),
-        _ => false,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn is_connect_error(err: &reqwest::Error) -> bool {
-    err.is_connect()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn is_connect_error(_err: &reqwest::Error) -> bool {
-    false
-}
-
-/// Returns the delay that the `Retry-After` header requests, in whole seconds.
-fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-}
-
-fn parse_execution(
-    proposal_id: Word,
-    envelope: ExecutionEnvelope,
-) -> Result<GuardianExecution, GuardedClientError> {
-    let state = match envelope.state.as_str() {
-        "pending" => GuardianExecutionState::Pending,
-        "proving" => GuardianExecutionState::Proving,
-        "submitted" => GuardianExecutionState::Submitted,
-        "committed" => GuardianExecutionState::Committed,
-        "failed" => {
-            let error = envelope.error.ok_or_else(|| invalid("failed execution without error"))?;
-            GuardianExecutionState::Failed(ExecutionFailure {
-                code: error.code,
-                message: error.message,
-                meta_json: error.meta.map(|meta| meta.to_string()),
-            })
-        },
-        other => return Err(invalid(&format!("unknown execution state {other}"))),
-    };
-
-    Ok(GuardianExecution { proposal_id, state })
-}
-
 /// Decodes a `{ "data": <base64> }` JSON whose data is the serialized `T`.
 fn decode_object<T: Deserializable>(json: Value) -> Result<T, GuardedClientError> {
-    let encoded: EncodedObject =
-        serde_json::from_value(json).map_err(|err| invalid(&err.to_string()))?;
+    let encoded: EncodedObject = serde_json::from_value(json).map_err(invalid)?;
     decode_encoded(encoded)
 }
 
 fn decode_encoded<T: Deserializable>(encoded: EncodedObject) -> Result<T, GuardedClientError> {
-    let bytes = STANDARD.decode(encoded.data).map_err(|err| invalid(&err.to_string()))?;
-    T::read_from_bytes(&bytes).map_err(|err| invalid(&err.to_string()))
+    let bytes = STANDARD.decode(encoded.data).map_err(invalid)?;
+    T::read_from_bytes(&bytes).map_err(invalid)
 }
 
 fn parse_word(hex: &str) -> Result<Word, GuardedClientError> {
-    Word::try_from(hex).map_err(|err| invalid(&err.to_string()))
+    Word::try_from(hex).map_err(invalid)
+}
+
+fn parse_account_id(hex: &str) -> Result<AccountId, GuardedClientError> {
+    AccountId::from_hex(hex).map_err(invalid)
 }
 
 // HELPERS
@@ -974,11 +840,11 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn header_value(value: String) -> Result<reqwest::header::HeaderValue, GuardedClientError> {
-    reqwest::header::HeaderValue::try_from(value).map_err(|err| invalid(&err.to_string()))
+    reqwest::header::HeaderValue::try_from(value).map_err(invalid)
 }
 
-fn invalid(reason: &str) -> GuardedClientError {
-    GuardedClientError::InvalidResponse(reason.to_owned())
+fn invalid(reason: impl Display) -> GuardedClientError {
+    GuardedClientError::InvalidResponse(reason.to_string())
 }
 
 #[cfg(test)]
@@ -986,51 +852,7 @@ mod tests {
     use miden_protocol::account::auth::{AuthScheme, PublicKeyCommitment};
     use serde_json::json;
 
-    use super::{
-        EXECUTE_TAG,
-        Felt,
-        LOOKUP_DOMAIN,
-        Rpo256,
-        Word,
-        auth_config,
-        canonical_json,
-        lookup_word,
-        payload_word,
-        reduced_felt,
-    };
-
-    #[test]
-    fn canonical_json_sorts_nested_keys_and_is_compact() {
-        let value = json!({ "b": 1, "a": { "d": [ { "f": "x", "e": true } ], "c": null } });
-
-        let bytes = canonical_json(&value).unwrap();
-
-        assert_eq!(
-            String::from_utf8(bytes).unwrap(),
-            r#"{"a":{"c":null,"d":[{"e":true,"f":"x"}]},"b":1}"#
-        );
-    }
-
-    /// The vector of Guardian's `a_tagged_json_payload_matches_the_typescript_client` test.
-    #[test]
-    #[allow(clippy::unreadable_literal)]
-    fn tagged_payload_matches_guardian() {
-        let body = json!({ "proposal_id": "0xproposal", "account_id": "0xabc" });
-        let mut signed = EXECUTE_TAG.to_vec();
-        signed.extend(canonical_json(&body).unwrap());
-
-        let digest = payload_word(&signed);
-
-        assert_eq!(
-            digest.as_elements().iter().map(Felt::as_canonical_u64).collect::<Vec<_>>(),
-            [
-                8769230917640929323,
-                9267576103040187092,
-                9755682680803901249,
-                2629457888911836854
-            ]
-        );
-    }
+    use super::{Word, auth_config};
 
     #[test]
     fn auth_config_names_one_scheme_or_the_scheme_of_each_key() {
@@ -1054,17 +876,5 @@ mod tests {
                 "guardian_scheme": "falcon",
             } })
         );
-    }
-
-    #[test]
-    fn lookup_word_hashes_the_domain_tag_the_timestamp_and_the_key() {
-        let key = Word::from([5u32, 6, 7, 8]);
-        let tag = payload_word(LOOKUP_DOMAIN);
-        let mut elements = tag.as_elements().to_vec();
-        elements.push(reduced_felt(1_700_000_000_000));
-        elements.extend_from_slice(key.as_elements());
-
-        assert_eq!(lookup_word(1_700_000_000_000, key), Rpo256::hash_elements(&elements));
-        assert_ne!(tag, Word::empty());
     }
 }

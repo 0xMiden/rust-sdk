@@ -41,14 +41,16 @@ use miden_client::transaction::{
     TransactionId,
     TransactionRequestBuilder,
     TransactionStatus,
+    TransactionSummary,
 };
-use miden_client::{Client, Deserializable, Word};
+use miden_client::{Deserializable, Word};
 use miden_client_sqlite_store::SqliteStore;
 use miden_guarded_client::{
     AbandonStatus,
     GuardedClient,
     GuardedClientBuilder,
     GuardedClientError,
+    find_accounts,
     guardian_status,
     procedure_root,
     refusal_codes,
@@ -92,8 +94,7 @@ async fn guardian_executes_a_signed_proposal() {
     // Cosigner 2 knows only the proposal ID, and reads the summary from Guardian.
     let summary = requester.proposal_summary(proposal_id).await.unwrap();
 
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+    execute_proposal(&requester, &summary).await;
 
     // Neither client executed the transaction, so sync gets the new state from Guardian.
     let expected_nonce = 1;
@@ -133,9 +134,7 @@ async fn guardian_executes_a_proposal_with_an_output_note() {
     let summary = proposer.propose_transaction(request).await.unwrap();
     // The summary carries the output notes, so the caller keeps them.
     assert!(summary.output_notes().iter().any(|note| note.id() == payment.id()));
-    let proposal_id = summary.to_commitment();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+    execute_proposal(&requester, &summary).await;
 
     let expected_nonce = 1;
     proposer.sync_state().await.unwrap();
@@ -157,9 +156,7 @@ async fn cosigners_converge_after_a_proposal_from_each() {
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
-    let proposal_id = summary.to_commitment();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+    execute_proposal(&requester, &summary).await;
 
     // The cosigners swap roles. The requester proposes the next transaction from the state that its
     // sync gets from Guardian, and the proposer asks Guardian to execute it.
@@ -167,9 +164,7 @@ async fn cosigners_converge_after_a_proposal_from_each() {
     let second_note = request_funds(requester.account_id()).await;
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
-    let proposal_id = summary.to_commitment();
-    proposer.request_guardian_execution(&summary).await.unwrap();
-    proposer.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+    execute_proposal(&proposer, &summary).await;
 
     let expected_nonce = 2;
     proposer.sync_state().await.unwrap();
@@ -215,11 +210,7 @@ async fn guardian_executes_a_proposal_of_an_ecdsa_account() {
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester
-        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
-        .await
-        .unwrap();
+    execute_proposal(&requester, &summary).await;
 
     proposer.sync_state().await.unwrap();
     assert_synced(&proposer, 1).await;
@@ -274,11 +265,7 @@ async fn a_wallet_shaped_account_transacts_from_either_key() {
     let second_note = request_funds(requester.account_id()).await;
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester
-        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
-        .await
-        .unwrap();
+    execute_proposal(&requester, &summary).await;
 
     proposer.sync_state().await.unwrap();
     assert_synced(&proposer, 2).await;
@@ -297,8 +284,8 @@ async fn guardian_lists_pending_proposals_and_the_history() {
         ..
     } = setup().await;
 
-    let status = guardian_status(url(GUARDIAN_URL)).await.unwrap();
-    assert!(status.execution.enabled, "{status:?}");
+    let status = guardian_status(&url(GUARDIAN_URL)).await.unwrap();
+    assert!(status.execution_enabled, "{status:?}");
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
@@ -308,16 +295,15 @@ async fn guardian_lists_pending_proposals_and_the_history() {
     let pending = requester.pending_proposals().await.unwrap();
     let proposal = pending.iter().find(|proposal| proposal.proposal_id == proposal_id).unwrap();
     assert_eq!(proposal.nonce, 1);
-    assert_eq!(proposal.signers, vec![Word::from(proposer.cosigner())]);
+    assert_eq!(proposal.signers, vec![proposer.cosigner()]);
 
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester.wait_for_execution(proposal_id, EXECUTION_TIMEOUT).await.unwrap();
+    execute_proposal(&requester, &summary).await;
     requester.sync_state().await.unwrap();
 
     // The executed transaction is in the history, and no longer pending.
     let history = requester.transaction_history(Some(10), None).await.unwrap();
     let entry = history.entries.iter().find(|entry| entry.nonce == 1).unwrap();
-    assert!(entry.input_notes.iter().any(|note| note.note_id == funding_note.id().to_hex()));
+    assert!(entry.input_notes.iter().any(|note| note.note_id == funding_note.id()));
     let pending = requester.pending_proposals().await.unwrap();
     assert!(pending.iter().all(|proposal| proposal.proposal_id != proposal_id));
 }
@@ -335,11 +321,7 @@ async fn guardian_refuses_to_abandon_a_transaction_that_landed() {
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester
-        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
-        .await
-        .unwrap();
+    execute_proposal(&requester, &summary).await;
     requester.sync_state().await.unwrap();
     assert!(requester.current_execution().await.unwrap().is_none());
 
@@ -420,9 +402,17 @@ async fn find_and_open_on_a_new_client(scheme: AuthSchemeId) {
 
     let dir = tempfile::tempdir().unwrap();
     let key = keys[1].public_key().to_commitment();
-    let client = plain_client(dir.path(), &keys[1], account_id).await;
-    let found = GuardedClient::find_accounts(&client, &url(GUARDIAN_URL), key).await.unwrap();
+    let (store, keystore) = store_and_keystore(dir.path(), &keys[1], account_id).await;
+    let found = find_accounts(&url(GUARDIAN_URL), keystore.as_ref(), key).await.unwrap();
     assert_eq!(found, vec![account_id]);
+
+    let client = ClientBuilder::new()
+        .rpc(Arc::new(node_rpc()))
+        .store(store)
+        .authenticator(keystore)
+        .build()
+        .await
+        .unwrap();
 
     let mut recovered =
         GuardedClient::open(client, &url(GUARDIAN_URL), key, account_id).await.unwrap();
@@ -443,22 +433,14 @@ async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester
-        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
-        .await
-        .unwrap();
+    execute_proposal(&requester, &summary).await;
 
     // The requester proposes and executes a second transaction while the proposer does not sync.
     requester.sync_state().await.unwrap();
     let second_note = request_funds(requester.account_id()).await;
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester
-        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
-        .await
-        .unwrap();
+    execute_proposal(&requester, &summary).await;
 
     // One sync of the proposer catches up on both transactions.
     let expected_nonce = 2;
@@ -473,7 +455,7 @@ async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
 async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
     let Cosigners {
         mut proposer,
-        mut requester,
+        requester,
         funding_note,
         _dirs,
         ..
@@ -481,11 +463,7 @@ async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
 
     let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
     let summary = proposer.propose_transaction(request).await.unwrap();
-    requester.request_guardian_execution(&summary).await.unwrap();
-    requester
-        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
-        .await
-        .unwrap();
+    execute_proposal(&requester, &summary).await;
 
     // The proposer has not synced, so it builds the next proposal on the state before the first
     // transaction.
@@ -494,7 +472,7 @@ async fn guardian_refuses_a_proposal_built_on_a_stale_state() {
     let error = proposer.propose_transaction(request).await.unwrap_err();
     // Guardian does not know the state that the proposal names as its base.
     assert!(
-        matches!(&error, GuardedClientError::Refused { code, .. } if code == "commitment_mismatch"),
+        matches!(&error, GuardedClientError::Refused { code, .. } if code == refusal_codes::COMMITMENT_MISMATCH),
         "{error:?}"
     );
 
@@ -654,7 +632,8 @@ async fn guarded_account(
     scheme: AuthSchemeId,
     proc_thresholds: Vec<(AccountProcedureRoot, u32)>,
 ) -> Account {
-    let guardian_key = miden_guarded_client::guardian_key(url(GUARDIAN_URL), scheme).await.unwrap();
+    let guardian_key =
+        miden_guarded_client::guardian_key(&url(GUARDIAN_URL), scheme).await.unwrap();
     let approver = |key: &AuthSecretKey| Approver::new(key.public_key().to_commitment(), scheme);
     let approvers = ApproverSet::new(vec![approver(key_1), approver(key_2)], 1).unwrap();
     let guardian = GuardianConfig::new(Approver::new(guardian_key, scheme));
@@ -695,24 +674,30 @@ async fn consume_note_request(
 // HELPERS
 // ================================================================================================
 
-/// Returns a client in `dir` that holds `key` for the account with `account_id`, and that tracks no
-/// account.
-async fn plain_client(
+/// Asks Guardian to execute the proposal with `summary` from `client`, and waits until the
+/// transaction is committed.
+async fn execute_proposal(
+    client: &GuardedClient<FilesystemKeyStore>,
+    summary: &TransactionSummary,
+) {
+    client.request_guardian_execution(summary).await.unwrap();
+    client
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+}
+
+/// Returns a store in `dir`, and a keystore in `dir` that holds `key` for the account with
+/// `account_id`.
+async fn store_and_keystore(
     dir: &Path,
     key: &AuthSecretKey,
     account_id: AccountId,
-) -> Client<FilesystemKeyStore> {
+) -> (Arc<SqliteStore>, Arc<FilesystemKeyStore>) {
     let store = SqliteStore::new(dir.join("store.sqlite3")).await.unwrap();
-    let keystore = Arc::new(FilesystemKeyStore::new(dir.join("keystore")).unwrap());
+    let keystore = FilesystemKeyStore::new(dir.join("keystore")).unwrap();
     keystore.add_key(key, account_id).await.unwrap();
-
-    ClientBuilder::new()
-        .rpc(Arc::new(node_rpc()))
-        .store(Arc::new(store))
-        .authenticator(keystore)
-        .build()
-        .await
-        .unwrap()
+    (Arc::new(store), Arc::new(keystore))
 }
 
 /// Returns a builder for a client in `dir` that signs with `key`, the cosigner key of the account.
@@ -721,13 +706,11 @@ async fn builder(
     key: &AuthSecretKey,
     account_id: AccountId,
 ) -> GuardedClientBuilder<FilesystemKeyStore> {
-    let store = SqliteStore::new(dir.join("store.sqlite3")).await.unwrap();
-    let keystore = Arc::new(FilesystemKeyStore::new(dir.join("keystore")).unwrap());
-    keystore.add_key(key, account_id).await.unwrap();
+    let (store, keystore) = store_and_keystore(dir, key, account_id).await;
 
     GuardedClientBuilder::new()
         .rpc(Arc::new(node_rpc()))
-        .store(Arc::new(store))
+        .store(store)
         .authenticator(keystore)
         .guardian(url(GUARDIAN_URL))
         .cosigner(key.public_key().to_commitment())

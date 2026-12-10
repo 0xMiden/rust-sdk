@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.19.1 (2026-12-10)
 
 ### Fixes
 
 * [FIX][store] Updated `rusqlite` to `0.43`.
+* [FIX][rust] `GrpcClient::get_status_unversioned` works on `wasm32` targets. The status request has the `Accept` header of the other requests without the genesis commitment, because the node rejects the default `Accept` header of the fetch transport ([#2863](https://github.com/0xMiden/rust-sdk/pull/2863)).
 
 ## 0.19.0 (2026-12-02)
 

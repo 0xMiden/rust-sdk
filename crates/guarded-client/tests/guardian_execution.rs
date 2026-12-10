@@ -25,6 +25,7 @@ use miden_client::account::{
     AccountBuilder,
     AccountBuilderSchemaCommitmentExt,
     AccountId,
+    AccountProcedureRoot,
     AccountType,
 };
 use miden_client::asset::{Asset, FungibleAsset};
@@ -232,6 +233,42 @@ async fn an_ecdsa_cosigner_submits_a_transaction_signed_by_guardian() {
 
 #[tokio::test]
 #[ignore = "needs a local test node and a Guardian server"]
+async fn a_wallet_shaped_account_transacts_from_either_key() {
+    // The proposer holds the hot key and the requester the cold key.
+    let Cosigners {
+        mut proposer,
+        mut requester,
+        funding_note,
+        _dirs,
+    } = setup_wallet_account().await;
+
+    // The hot key submits a transaction itself, as the wallet does.
+    let request = consume_note_request(&proposer, &funding_note).await.build().unwrap();
+    let transaction_id = Box::pin(proposer.submit_new_transaction(proposer.account_id(), request))
+        .await
+        .unwrap();
+    wait_for_transaction(&mut proposer, transaction_id).await;
+    sync_once_guardian_has_the_state(&mut requester).await;
+    assert_synced(&requester, 1).await;
+
+    // The cold key proposes the next transaction, and Guardian executes it.
+    let second_note = request_funds(requester.account_id()).await;
+    let request = consume_note_request(&requester, &second_note).await.build().unwrap();
+    let summary = requester.propose_transaction(request).await.unwrap();
+    requester.request_guardian_execution(&summary).await.unwrap();
+    requester
+        .wait_for_execution(summary.to_commitment(), EXECUTION_TIMEOUT)
+        .await
+        .unwrap();
+
+    proposer.sync_state().await.unwrap();
+    assert_synced(&proposer, 2).await;
+    requester.sync_state().await.unwrap();
+    assert_synced(&requester, 2).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a local test node and a Guardian server"]
 async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
     let Cosigners {
         mut proposer,
@@ -392,6 +429,30 @@ async fn setup() -> Cosigners {
 
 /// [`setup`] with cosigner and Guardian keys of `scheme`.
 async fn setup_with(scheme: AuthSchemeId) -> Cosigners {
+    setup_account(scheme, Vec::new()).await
+}
+
+/// [`setup`] with an account shaped like the ones the wallet creates: ECDSA hot and cold keys with
+/// a threshold of 1, and two signatures to change the Guardian or a procedure threshold.
+async fn setup_wallet_account() -> Cosigners {
+    let code = AuthGuardedMultisig::code();
+    let root = |name: &str| {
+        let export = code
+            .exports()
+            .find(|export| export.path.to_string().rsplit("::").next() == Some(name))
+            .unwrap_or_else(|| panic!("the guarded multisig has no procedure {name}"));
+        code.get_procedure_root_by_path(&*export.path).unwrap()
+    };
+    let proc_thresholds =
+        vec![(root("update_guardian_public_key"), 2), (root("set_procedure_threshold"), 2)];
+    setup_account(AuthSchemeId::EcdsaK256Keccak, proc_thresholds).await
+}
+
+/// [`setup`] with keys of `scheme` and the per-procedure thresholds `proc_thresholds`.
+async fn setup_account(
+    scheme: AuthSchemeId,
+    proc_thresholds: Vec<(AccountProcedureRoot, u32)>,
+) -> Cosigners {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let new_key = || match scheme {
         AuthSchemeId::EcdsaK256Keccak => AuthSecretKey::new_ecdsa_k256_keccak(),
@@ -399,7 +460,7 @@ async fn setup_with(scheme: AuthSchemeId) -> Cosigners {
     };
     let key_1 = new_key();
     let key_2 = new_key();
-    let account = guarded_account(&key_1, &key_2, scheme).await;
+    let account = guarded_account(&key_1, &key_2, scheme, proc_thresholds).await;
     let account_id = account.id();
 
     let mut proposer = builder(dirs[0].path(), &key_1, account_id)
@@ -424,20 +485,25 @@ async fn setup_with(scheme: AuthSchemeId) -> Cosigners {
     }
 }
 
-/// Builds a private guarded multisig wallet with the two cosigner keys and a threshold of 1. The
-/// random seed gives a new account ID on each run.
+/// Builds a private guarded multisig wallet with the two cosigner keys, a threshold of 1 and the
+/// per-procedure thresholds `proc_thresholds`. The random seed gives a new account ID on each run.
 async fn guarded_account(
     key_1: &AuthSecretKey,
     key_2: &AuthSecretKey,
     scheme: AuthSchemeId,
+    proc_thresholds: Vec<(AccountProcedureRoot, u32)>,
 ) -> Account {
     let guardian_key = miden_guarded_client::guardian_key(url(GUARDIAN_URL), scheme).await.unwrap();
     let approver = |key: &AuthSecretKey| Approver::new(key.public_key().to_commitment(), scheme);
     let approvers = ApproverSet::new(vec![approver(key_1), approver(key_2)], 1).unwrap();
     let guardian = GuardianConfig::new(Approver::new(guardian_key, scheme));
-    let auth =
-        AuthGuardedMultisig::new(AuthGuardedMultisigConfig::new(approvers, guardian).unwrap())
-            .unwrap();
+    let auth = AuthGuardedMultisig::new(
+        AuthGuardedMultisigConfig::new(approvers, guardian)
+            .unwrap()
+            .with_proc_thresholds(proc_thresholds)
+            .unwrap(),
+    )
+    .unwrap();
 
     AccountBuilder::new(rand::random())
         .account_type(AccountType::Private)

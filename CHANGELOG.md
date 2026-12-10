@@ -4,9 +4,9 @@
 
 ### Features
 
-* [FEATURE][rust] Added `Client::execute_for_summary`, which executes a transaction that needs signatures and returns the `TransactionSummary` to sign without changing the store, or `None` when the transaction needs no signatures ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
-* [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which returns `false` when the request has no explicit auth args or has an input note without an explicit authentication ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
-* [FEATURE][rust] Added the `miden-guarded-client` crate. `GuardedClient` manages one guarded multisig account: it submits signed transactions itself or asks Guardian to execute them, waits for the execution, and updates a locked private account with the Guardian state on sync. `GuardedClientBuilder` takes the client settings of `ClientBuilder`, the Guardian endpoint and the cosigner key, and registers a new account in Guardian or opens an existing one ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
+* [FEATURE][rust] Added `Client::execute_for_summary`, which returns the `TransactionSummary` to sign without changing the store ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
+* [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which tells whether other executors read the request the same way ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
+* [FEATURE][rust] Added the `miden-guarded-client` crate, a client for guarded multisig accounts that works with Guardian ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
 
 ## 0.19.1 (2026-12-10)
 

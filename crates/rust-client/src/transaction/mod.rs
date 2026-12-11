@@ -68,7 +68,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use miden_protocol::account::{AccountCode, AccountCodeInterface, AccountId, PartialAccount};
+use miden_protocol::account::{
+    Account,
+    AccountCode,
+    AccountCodeInterface,
+    AccountHeader,
+    AccountId,
+    PartialAccount,
+};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -117,7 +124,13 @@ use crate::store::{
     StoreError,
     TransactionFilter,
 };
-use crate::sync::NoteTagRecord;
+use crate::sync::{
+    AccountUpdates,
+    NoteTagRecord,
+    PartialBlockchainUpdates,
+    StateSyncUpdate,
+    TransactionUpdateTracker,
+};
 
 pub mod batch;
 pub use batch::{BatchBuilder, BatchBuilderError, ProvenBatchSubmission};
@@ -141,6 +154,10 @@ pub use record::{
 
 mod store_update;
 pub use store_update::TransactionStoreUpdate;
+
+mod pending;
+use pending::PendingTransaction;
+pub use pending::PendingTransactionUpdate;
 
 mod request;
 pub use request::{
@@ -913,23 +930,7 @@ where
         submission_height: BlockNumber,
     ) -> Result<TransactionStoreUpdate, TransactionStoreUpdateError> {
         let note_updates = self.get_note_updates(submission_height, tx_result).await?;
-
-        // Only expected input notes need tags; output notes are committed (with proofs) via
-        // account-matched transaction sync.
-        let new_tags: Vec<NoteTagRecord> = note_updates
-            .updated_input_notes()
-            .filter_map(|note| {
-                let note = note.inner();
-
-                if let InputNoteState::Expected(ExpectedNoteState { tag: Some(tag), .. }) =
-                    note.state()
-                {
-                    Some(NoteTagRecord::with_note_source(*tag, note.details_commitment()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let new_tags = expected_note_tags(&note_updates);
 
         Ok(TransactionStoreUpdate::new(
             tx_result.executed_transaction().clone(),
@@ -983,6 +984,137 @@ where
         self.store.apply_transaction(tx_update).await?;
         info!("Transaction stored.");
         Ok(())
+    }
+
+    /// Records the transaction of a signed guarded multisig `summary`, which another party (for
+    /// example Guardian) executes and submits, as a pending transaction. Applies its account and
+    /// note changes to the store, and returns the transaction ID.
+    ///
+    /// A later sync commits or discards it like a transaction the client submitted. The account
+    /// must be at the state the summary was signed against, and the call must happen before the
+    /// transaction can be included in a block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the account is not tracked, is partial or locked, does not use guarded
+    /// multisig auth, the summary sets no approval expiration or does not apply, or the store does
+    /// not support pending transactions.
+    pub async fn insert_pending_transaction(
+        &self,
+        summary: &TransactionSummary,
+    ) -> Result<TransactionId, ClientError> {
+        let account_id = summary.account_delta().id();
+        let record = self
+            .store
+            .get_account(account_id)
+            .await?
+            .ok_or(ClientError::AccountDataNotFound(account_id))?;
+        if record.is_locked() {
+            return Err(ClientError::AccountLocked(account_id));
+        }
+
+        let mut account = Account::try_from(record)?;
+        let pending = PendingTransaction::from_summary(&account, summary)?;
+        let initial_account = AccountHeader::from(&account);
+        let initial_commitment = if account.is_new() {
+            Word::empty()
+        } else {
+            initial_account.to_commitment()
+        };
+        account.apply_patch(&pending.account_patch)?;
+        let final_account = AccountHeader::from(&account);
+
+        let tx_id = TransactionId::new(
+            initial_commitment,
+            final_account.to_commitment(),
+            pending.input_notes.commitment(),
+            pending.output_notes.commitment(),
+        );
+
+        let (chain_tip, _) = self.rpc_api.get_block_header_by_number(None, false).await?;
+        let submission_height = chain_tip.block_num();
+        let note_updates = self
+            .note_updates_for(
+                account_id,
+                tx_id,
+                &pending.input_notes,
+                &pending.output_notes,
+                &[],
+                submission_height,
+            )
+            .await?;
+        let new_tags = expected_note_tags(&note_updates);
+
+        let details = TransactionDetails {
+            account_id,
+            init_account_state: initial_commitment,
+            final_account_state: final_account.to_commitment(),
+            input_note_nullifiers: pending
+                .input_notes
+                .iter()
+                .map(|note| note.note().nullifier().as_word())
+                .collect(),
+            output_notes: pending.output_notes,
+            block_num: pending.block_num,
+            submission_height,
+            expiration_block_num: pending.expiration_block_num,
+            creation_timestamp: self.store.get_current_timestamp().unwrap_or_default(),
+        };
+        let record = TransactionRecord::new(tx_id, details, None, TransactionStatus::Pending);
+
+        self.store
+            .apply_pending_transaction(PendingTransactionUpdate::new(
+                record,
+                initial_account,
+                final_account,
+                pending.account_patch,
+                note_updates,
+                new_tags,
+            ))
+            .await?;
+
+        Ok(tx_id)
+    }
+
+    /// Discards a pending transaction, restoring the account and releasing its input notes. The
+    /// cause is recorded as [`DiscardCause::Stale`].
+    ///
+    /// Returns `false` if there is no pending transaction with ID `tx_id`.
+    pub async fn discard_pending_transaction(
+        &self,
+        tx_id: TransactionId,
+    ) -> Result<bool, ClientError> {
+        let Some(mut record) = self
+            .store
+            .get_transactions(TransactionFilter::Ids(vec![tx_id]))
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(false);
+        };
+        if !record.discard_transaction(DiscardCause::Stale) {
+            return Ok(false);
+        }
+
+        let processing_notes = self.store.get_input_notes(NoteFilter::Processing).await?;
+        let mut note_updates = NoteUpdateTracker::new(processing_notes, Vec::new());
+        note_updates.apply_transaction_discarded(tx_id)?;
+
+        // A sync update at the current sync height leaves the chain data unchanged.
+        let sync_height = self.store.get_sync_height().await?;
+        self.store
+            .apply_state_sync(StateSyncUpdate::from_parts(
+                sync_height,
+                PartialBlockchainUpdates::default(),
+                note_updates,
+                TransactionUpdateTracker::new(vec![record]),
+                AccountUpdates::default(),
+                None,
+            ))
+            .await?;
+
+        Ok(true)
     }
 
     /// Executes the provided transaction script against the specified account, and returns the
@@ -1368,6 +1500,27 @@ where
         tx_result: &TransactionResult,
     ) -> Result<NoteUpdateTracker, TransactionStoreUpdateError> {
         let executed_tx = tx_result.executed_transaction();
+        self.note_updates_for(
+            executed_tx.account_id(),
+            executed_tx.id(),
+            executed_tx.tx_inputs().input_notes(),
+            executed_tx.output_notes(),
+            tx_result.future_notes(),
+            submission_height,
+        )
+        .await
+    }
+
+    /// Returns [`NoteUpdateTracker`] containing the note updates generated by a transaction.
+    async fn note_updates_for(
+        &self,
+        account_id: AccountId,
+        tx_id: TransactionId,
+        input_notes: &InputNotes<InputNote>,
+        output_notes: &RawOutputNotes,
+        future_notes: &[(NoteDetails, NoteTag)],
+        submission_height: BlockNumber,
+    ) -> Result<NoteUpdateTracker, TransactionStoreUpdateError> {
         let current_timestamp = self.store.get_current_timestamp();
         let current_block_num = self.store.get_sync_height().await?;
 
@@ -1382,8 +1535,7 @@ where
         // kept verbatim on the transaction record (`TransactionDetails.output_notes`).
         //
         // Same discriminator, same reason as the input-note loop below.
-        let new_output_notes = executed_tx
-            .output_notes()
+        let new_output_notes = output_notes
             .iter()
             .filter(|output_note| {
                 output_note
@@ -1398,12 +1550,12 @@ where
 
         // New relevant input notes
         let mut new_input_notes = vec![];
-        let output_notes: Vec<Note> =
-            notes_from_output(executed_tx.output_notes()).cloned().collect();
+        let full_output_notes: Vec<Note> = notes_from_output(output_notes).cloned().collect();
         let note_screener = self.note_screener().clone();
-        let output_note_relevances = note_screener.get_batch_consumability(&output_notes).await?;
+        let output_note_relevances =
+            note_screener.get_batch_consumability(&full_output_notes).await?;
 
-        for note in output_notes {
+        for note in full_output_notes {
             // The fee note is a bearer note meant for whoever builds the batch, so the screener
             // wrongly reports it as consumable here. Tracking it would also register its tag, and
             // all TX_FEE notes share one chain-wide tag, so every later sync would pull in every
@@ -1432,7 +1584,7 @@ where
         }
 
         // Track future input notes described in the transaction result.
-        new_input_notes.extend(tx_result.future_notes().iter().map(|(note_details, tag)| {
+        new_input_notes.extend(future_notes.iter().map(|(note_details, tag)| {
             InputNoteRecord::new(
                 note_details.clone(),
                 NoteAttachments::empty(),
@@ -1450,8 +1602,7 @@ where
         // advanced; the rest (the request's unauthenticated notes, which are not persisted before
         // the transaction succeeds) are tracked from this point on, so records for them are built
         // from the executed transaction's inputs.
-        let consumed_note_ids =
-            executed_tx.tx_inputs().input_notes().iter().map(InputNote::id).collect();
+        let consumed_note_ids = input_notes.iter().map(InputNote::id).collect();
 
         let consumed_notes =
             self.store.get_input_notes(NoteFilter::List(consumed_note_ids)).await?;
@@ -1459,14 +1610,10 @@ where
         let tracked_note_ids =
             consumed_notes.iter().filter_map(InputNoteRecord::id).collect::<BTreeSet<_>>();
 
-        for input_note in executed_tx.tx_inputs().input_notes() {
+        for input_note in input_notes {
             if !tracked_note_ids.contains(&input_note.id()) {
                 let mut input_note_record = InputNoteRecord::from(input_note.clone());
-                input_note_record.consumed_locally(
-                    executed_tx.account_id(),
-                    executed_tx.id(),
-                    current_timestamp,
-                )?;
+                input_note_record.consumed_locally(account_id, tx_id, current_timestamp)?;
                 new_input_notes.push(input_note_record);
             }
         }
@@ -1474,11 +1621,7 @@ where
         let mut updated_input_notes = vec![];
 
         for mut input_note_record in consumed_notes {
-            if input_note_record.consumed_locally(
-                executed_tx.account_id(),
-                executed_tx.id(),
-                current_timestamp,
-            )? {
+            if input_note_record.consumed_locally(account_id, tx_id, current_timestamp)? {
                 updated_input_notes.push(input_note_record);
             }
         }
@@ -1489,6 +1632,24 @@ where
             new_output_notes,
         ))
     }
+}
+
+/// Returns the tags of the expected input notes. Output notes are committed via account-matched
+/// transaction sync, so they need no tags.
+fn expected_note_tags(note_updates: &NoteUpdateTracker) -> Vec<NoteTagRecord> {
+    note_updates
+        .updated_input_notes()
+        .filter_map(|note| {
+            let note = note.inner();
+
+            if let InputNoteState::Expected(ExpectedNoteState { tag: Some(tag), .. }) = note.state()
+            {
+                Some(NoteTagRecord::with_note_source(*tag, note.details_commitment()))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 // TRANSACTION STORE UPDATE ERROR

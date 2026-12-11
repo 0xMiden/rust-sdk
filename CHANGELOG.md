@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.2 (2026-12-11)
+
+### Features
+
+* [FEATURE][rust,store] Added `Client::insert_pending_transaction` and `Client::discard_pending_transaction` to track a signed guarded multisig transaction summary that another party (for example Guardian) executes and submits, and `Store::apply_pending_transaction`, which returns an error by default and is implemented by the SQLite store.
+
 ## 0.19.1 (2026-12-10)
 
 ### Fixes

@@ -4,9 +4,12 @@ use std::rc::Rc;
 use std::vec::Vec;
 
 use miden_client::Word;
-use miden_client::note::ToInputNoteCommitments;
+use miden_client::account::{AccountHeader, AccountPatch};
+use miden_client::note::{NoteUpdateTracker, ToInputNoteCommitments};
 use miden_client::store::{StoreError, TransactionFilter};
+use miden_client::sync::NoteTagRecord;
 use miden_client::transaction::{
+    PendingTransactionUpdate,
     TransactionDetails,
     TransactionId,
     TransactionRecord,
@@ -172,23 +175,63 @@ impl SqliteStore {
             TransactionStatus::Pending,
         );
 
-        // Insert transaction data
-        upsert_transaction_record(db_tx, &transaction_record)?;
-
-        // Account Data
-        Self::apply_account_patch(
+        Self::apply_transaction_parts(
             db_tx,
             smt_forest,
+            &transaction_record,
             &executed_transaction.initial_account().into(),
             executed_transaction.final_account(),
             account_patch,
+            tx_update.note_updates(),
+            tx_update.new_tags(),
+        )
+    }
+
+    /// Inserts a pending transaction executed by another party and updates the current state.
+    pub(crate) fn apply_pending_transaction(
+        conn: &mut Connection,
+        update: &PendingTransactionUpdate,
+    ) -> Result<(), StoreError> {
+        with_write_tx(conn, |tx| {
+            let mut forest = ScopedAccountForest::new(SqliteForestBackend::new(tx))?;
+            Self::apply_transaction_parts(
+                tx,
+                &mut forest,
+                update.record(),
+                update.initial_account(),
+                update.final_account(),
+                update.account_patch(),
+                update.note_updates(),
+                update.new_tags(),
+            )
+        })
+    }
+
+    /// Inserts the record and applies the account, note and tag changes. Does NOT commit.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_transaction_parts(
+        db_tx: &Transaction<'_>,
+        smt_forest: &mut ScopedAccountForest<'_, '_>,
+        transaction_record: &TransactionRecord,
+        initial_account: &AccountHeader,
+        final_account: &AccountHeader,
+        account_patch: &AccountPatch,
+        note_updates: &NoteUpdateTracker,
+        new_tags: &[NoteTagRecord],
+    ) -> Result<(), StoreError> {
+        upsert_transaction_record(db_tx, transaction_record)?;
+
+        Self::apply_account_patch(
+            db_tx,
+            smt_forest,
+            initial_account,
+            final_account,
+            account_patch,
         )?;
 
-        // Note Updates
-        apply_note_updates_tx(db_tx, tx_update.note_updates())?;
+        apply_note_updates_tx(db_tx, note_updates)?;
 
-        // Note tags
-        for tag_record in tx_update.new_tags() {
+        for tag_record in new_tags {
             add_note_tag_tx(db_tx, tag_record)?;
         }
 

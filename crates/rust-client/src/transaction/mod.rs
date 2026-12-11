@@ -430,6 +430,10 @@ where
     ///
     /// This applies the same request preparation and output-recipient validation as
     /// [`Self::execute_transaction`], and returns the corresponding [`ClientError`] on failure.
+    ///
+    /// The debug adapter cannot wait for the store during the execution, so the transaction can
+    /// only use code that is in memory: the transaction kernel, the libraries and the account code.
+    /// Code that is only in the code registry is not available.
     #[cfg(feature = "dap")]
     pub async fn execute_transaction_with_dap(
         &self,
@@ -458,15 +462,19 @@ where
 
         let prep = self.prepare_transaction(&account, transaction_request).await?;
 
-        let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
+        let data_store = ClientDataStore::new(
+            self.store.clone(),
+            self.rpc_api.clone(),
+            self.mast_forest_cache.clone(),
+        );
         data_store.register_note_scripts(prep.output_note_scripts());
         data_store.register_block_numbers(prep.block_numbers.iter().copied());
         for fpi_account in &prep.foreign_account_inputs {
-            data_store.mast_store().load_account_code(fpi_account.code());
+            data_store.account_code().load_account_code(fpi_account.code());
         }
         data_store.register_foreign_account_inputs(prep.foreign_account_inputs);
 
-        data_store.mast_store().load_account_code(account.code());
+        data_store.account_code().load_account_code(account.code());
 
         let mut notes = prep.notes;
         if prep.ignore_invalid_notes {
@@ -1255,13 +1263,17 @@ where
             .await?
             .ok_or(ClientError::AccountDataNotFound(account_id))?;
 
-        let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
+        let data_store = ClientDataStore::new(
+            self.store.clone(),
+            self.rpc_api.clone(),
+            self.mast_forest_cache.clone(),
+        );
 
         // Ensure code is loaded on MAST store
-        data_store.mast_store().load_account_code(&account_code);
+        data_store.account_code().load_account_code(&account_code);
 
         for fpi_account in &foreign_account_inputs {
-            data_store.mast_store().load_account_code(fpi_account.code());
+            data_store.account_code().load_account_code(fpi_account.code());
         }
 
         data_store.register_foreign_account_inputs(foreign_account_inputs);

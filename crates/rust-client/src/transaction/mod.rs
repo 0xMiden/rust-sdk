@@ -68,7 +68,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use miden_protocol::account::{AccountCode, AccountCodeInterface, AccountId, PartialAccount};
+use miden_protocol::account::{
+    Account,
+    AccountCode,
+    AccountCodeInterface,
+    AccountHeader,
+    AccountId,
+    PartialAccount,
+};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -79,12 +86,13 @@ use miden_protocol::note::{
     NoteAttachments,
     NoteDetails,
     NoteId,
+    NoteLocation,
     NoteRecipient,
     NoteScript,
     NoteTag,
 };
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::PartialBlockchain;
+use miden_protocol::transaction::{PartialBlockchain, TransactionMeasurements, TransactionOutputs};
 use miden_protocol::vm::MIN_STACK_DEPTH;
 use miden_protocol::{Felt, Word};
 use miden_standards::account::auth::{
@@ -117,7 +125,13 @@ use crate::store::{
     StoreError,
     TransactionFilter,
 };
-use crate::sync::NoteTagRecord;
+use crate::sync::{
+    AccountUpdates,
+    NoteTagRecord,
+    PartialBlockchainUpdates,
+    StateSyncUpdate,
+    TransactionUpdateTracker,
+};
 
 pub mod batch;
 pub use batch::{BatchBuilder, BatchBuilderError, ProvenBatchSubmission};
@@ -141,6 +155,9 @@ pub use record::{
 
 mod store_update;
 pub use store_update::TransactionStoreUpdate;
+
+mod pending;
+use pending::PendingTransaction;
 
 mod request;
 pub use request::{
@@ -963,6 +980,142 @@ where
         }
 
         Ok(())
+    }
+
+    /// Records the transaction of a guarded multisig `summary`, which another party (for example
+    /// Guardian) executes and submits, as a pending transaction, and returns its ID. Applies its
+    /// account and note changes to the store and runs the transaction observers, like
+    /// [`Client::apply_transaction`].
+    ///
+    /// A later sync commits or discards it like a transaction the client submitted. The account
+    /// must be at the state the summary was built against, and the call must happen before the
+    /// transaction can be included in a block. The client cannot check the summary's signatures, so
+    /// only insert a summary that is sent to be executed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the account is not tracked, is partial or locked, does not use guarded
+    /// multisig auth, the summary sets no approval expiration or does not apply, or the client
+    /// cannot build the transaction's chain inputs.
+    pub async fn insert_pending_transaction(
+        &self,
+        summary: &TransactionSummary,
+    ) -> Result<TransactionId, ClientError> {
+        let account_id = summary.account_delta().id();
+        let record = self
+            .store
+            .get_account(account_id)
+            .await?
+            .ok_or(ClientError::AccountDataNotFound(account_id))?;
+        if record.is_locked() {
+            return Err(ClientError::AccountLocked(account_id));
+        }
+
+        let account = Account::try_from(record)?;
+        let pending = PendingTransaction::from_summary(&account, summary)?;
+        let tx_result = Box::new(self.pending_transaction_result(account, pending).await?);
+
+        let (chain_tip, _) = self.rpc_api.get_block_header_by_number(None, false).await?;
+        self.apply_transaction(&tx_result, chain_tip.block_num()).await?;
+
+        Ok(tx_result.id())
+    }
+
+    /// Builds the [`TransactionResult`] of a transaction that another party executes, so it is
+    /// stored and observed like one the client executed.
+    // TODO: the result is synthetic: it has no measurements, no transaction arguments, and the
+    // client's sync height as its reference block. Replace it with a store update built from the
+    // transaction's parts on the next breaking release.
+    async fn pending_transaction_result(
+        &self,
+        account: Account,
+        pending: PendingTransaction,
+    ) -> Result<TransactionResult, ClientError> {
+        let mut block_refs: BTreeSet<BlockNumber> = pending
+            .input_notes()
+            .iter()
+            .filter_map(|note| note.location().map(NoteLocation::block_num))
+            .collect();
+        block_refs.insert(self.store.get_sync_height().await?);
+        let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
+        let (partial_account, block_header, protocol_config, blockchain) =
+            data_store.get_transaction_inputs(account.id(), block_refs).await?;
+        let tx_inputs = TransactionInputs::new(
+            partial_account,
+            block_header,
+            protocol_config,
+            blockchain,
+            pending.input_notes().clone(),
+        )
+        .map_err(TransactionRequestError::from)?;
+
+        let mut final_account = account;
+        final_account.apply_patch(pending.account_patch())?;
+        let tx_outputs = TransactionOutputs::new(
+            AccountHeader::from(&final_account),
+            pending.account_patch().to_commitment(),
+            pending.output_notes().clone(),
+            pending.expiration_block_num(),
+        );
+        let measurements = TransactionMeasurements {
+            prologue: 0,
+            notes_processing: 0,
+            note_execution: Vec::new(),
+            tx_script_processing: 0,
+            epilogue: 0,
+            auth_procedure: 0,
+        };
+
+        TransactionResult::new(
+            ExecutedTransaction::new(
+                tx_inputs,
+                tx_outputs,
+                pending.account_patch().clone(),
+                measurements,
+            ),
+            Vec::new(),
+        )
+    }
+
+    /// Discards a pending transaction, restoring the account and releasing its input notes. The
+    /// cause is recorded as [`DiscardCause::Stale`].
+    ///
+    /// Returns `false` if there is no pending transaction with ID `tx_id`.
+    pub async fn discard_pending_transaction(
+        &self,
+        tx_id: TransactionId,
+    ) -> Result<bool, ClientError> {
+        let Some(mut record) = self
+            .store
+            .get_transactions(TransactionFilter::Ids(vec![tx_id]))
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(false);
+        };
+        if !record.discard_transaction(DiscardCause::Stale) {
+            return Ok(false);
+        }
+
+        let processing_notes = self.store.get_input_notes(NoteFilter::Processing).await?;
+        let mut note_updates = NoteUpdateTracker::new(processing_notes, Vec::new());
+        note_updates.apply_transaction_discarded(tx_id)?;
+
+        // A sync update at the current sync height leaves the chain data unchanged.
+        let sync_height = self.store.get_sync_height().await?;
+        self.store
+            .apply_state_sync(StateSyncUpdate::from_parts(
+                sync_height,
+                PartialBlockchainUpdates::default(),
+                note_updates,
+                TransactionUpdateTracker::new(vec![record]),
+                AccountUpdates::default(),
+                None,
+            ))
+            .await?;
+
+        Ok(true)
     }
 
     pub async fn apply_transaction_update(

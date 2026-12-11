@@ -18,9 +18,10 @@ crate-type = ["lib"]
 
 [dependencies]
 # Miden dependencies
-miden-client       = { features = ["std"], workspace = true }
+miden-client       = { features = ["std", "tonic"], workspace = true }
 miden-client-proto = { workspace = true }
 miden-protocol     = { features = ["std"], workspace = true }
+miden-standards    = { features = ["std"], workspace = true }
 miden-tx           = { features = ["std"], workspace = true }
 
 # External dependencies

@@ -9,20 +9,15 @@ use crate::generated as proto;
 /// Extracts a parameter limit from the proto response for a given endpoint and parameter name.
 fn get_param(
     proto: &proto::node::v1::GetLimitsResponse,
+    entity: &'static str,
     endpoint: RpcEndpoint,
     param: &'static str,
 ) -> Result<u32, RpcConversionError> {
     let ep = proto.endpoints.get(endpoint.proto_name()).ok_or(
-        RpcConversionError::MissingFieldInProtobufRepresentation {
-            entity: "RpcLimits",
-            field_name: param,
-        },
+        RpcConversionError::MissingFieldInProtobufRepresentation { entity, field_name: param },
     )?;
     let limit = ep.parameters.get(param).ok_or(
-        RpcConversionError::MissingFieldInProtobufRepresentation {
-            entity: "RpcLimits",
-            field_name: param,
-        },
+        RpcConversionError::MissingFieldInProtobufRepresentation { entity, field_name: param },
     )?;
     if *limit == 0 {
         return Err(RpcConversionError::InvalidField(format!(
@@ -40,11 +35,26 @@ impl TryFrom<proto::node::v1::GetLimitsResponse> for RpcLimits {
 
     fn try_from(proto: proto::node::v1::GetLimitsResponse) -> Result<Self, Self::Error> {
         Ok(Self {
-            note_ids_limit: get_param(&proto, RpcEndpoint::GetNotesById, "note_id")?,
-            nullifiers_limit: get_param(&proto, RpcEndpoint::SyncNullifiers, "nullifier_prefix")?,
-            account_ids_limit: get_param(&proto, RpcEndpoint::SyncTransactions, "account_id")?,
-            note_tags_limit: get_param(&proto, RpcEndpoint::SyncNotes, "note_tag")?,
-            vault_assets_limit: get_param(&proto, RpcEndpoint::GetAccount, "vault_asset")?,
+            note_ids_limit: get_param(&proto, "RpcLimits", RpcEndpoint::GetNotesById, "note_id")?,
+            nullifiers_limit: get_param(
+                &proto,
+                "RpcLimits",
+                RpcEndpoint::SyncNullifiers,
+                "nullifier_prefix",
+            )?,
+            account_ids_limit: get_param(
+                &proto,
+                "RpcLimits",
+                RpcEndpoint::SyncTransactions,
+                "account_id",
+            )?,
+            note_tags_limit: get_param(&proto, "RpcLimits", RpcEndpoint::SyncNotes, "note_tag")?,
+            vault_assets_limit: get_param(
+                &proto,
+                "RpcLimits",
+                RpcEndpoint::GetAccount,
+                "vault_asset",
+            )?,
         })
     }
 }
@@ -55,7 +65,12 @@ impl TryFrom<proto::node::v2::GetLimitsResponse> for crate::v2::LimitsResponse {
     fn try_from(proto: proto::node::v2::GetLimitsResponse) -> Result<Self, Self::Error> {
         let proto = proto::node::v1::GetLimitsResponse::from(proto);
         Ok(Self {
-            note_ids_limit: get_param(&proto, RpcEndpoint::GetNotesById, "note_id")?,
+            note_ids_limit: get_param(
+                &proto,
+                "LimitsResponse",
+                RpcEndpoint::GetNotesById,
+                "note_id",
+            )?,
         })
     }
 }
@@ -71,7 +86,10 @@ mod tests {
         let limits = crate::v2::LimitsResponse::try_from(proto.clone());
         assert!(matches!(
             limits,
-            Err(RpcConversionError::MissingFieldInProtobufRepresentation { .. })
+            Err(RpcConversionError::MissingFieldInProtobufRepresentation {
+                entity: "LimitsResponse",
+                field_name: "note_id",
+            })
         ));
 
         proto.endpoints.insert(

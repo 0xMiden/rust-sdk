@@ -21,6 +21,10 @@ impl RpcMethod for GetNotesById<'_> {
     type Output = Vec<FetchedNote>;
 
     async fn execute(&self, client: &GrpcClient) -> Result<Self::Output, RpcError> {
+        if self.note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let limits = client.get_v2_limits().await?;
         let mut notes = Vec::with_capacity(self.note_ids.len());
         for chunk in self.note_ids.chunks(limits.note_ids_limit as usize) {

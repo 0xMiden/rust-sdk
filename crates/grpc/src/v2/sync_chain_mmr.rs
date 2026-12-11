@@ -69,10 +69,37 @@ impl RpcMethod for SyncChainMmr {
     }
 
     fn validate(&self, output: &Self::Output) -> Result<(), RpcError> {
+        if output.block_from != self.current_block_height {
+            return Err(RpcError::InvalidResponse(format!(
+                "node returned block_from {} for current block height {}",
+                output.block_from, self.current_block_height
+            )));
+        }
+        if output.block_to < self.current_block_height {
+            return Err(RpcError::InvalidResponse(format!(
+                "node returned block_to {} below current block height {}",
+                output.block_to, self.current_block_height
+            )));
+        }
+        if output.block_header.block_num() != output.block_to {
+            return Err(RpcError::InvalidResponse(format!(
+                "node returned block header {} for block_to {}",
+                output.block_header.block_num(),
+                output.block_to
+            )));
+        }
+
         // The caller authenticates the header of an explicit target and then reads state at that
         // block, so a response for a different block is unusable.
         verify_block_num(self.target_block_num, output.block_to)?;
-        verify_block_num(self.target_block_num, output.block_header.block_num())
+
+        if self.current_block_height == BlockNumber::GENESIS && output.protocol_config.is_none() {
+            return Err(RpcError::ExpectedDataMissing(
+                "SyncChainMmrResponse.protocol_config".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -80,8 +107,11 @@ impl RpcMethod for SyncChainMmr {
 mod tests {
     use miden_client_core::errors::{GrpcError, RpcError};
     use miden_client_core::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
+    use miden_protocol::asset::AssetId;
     use miden_protocol::block::{BlockHeader, BlockNumber, BlockSignatures};
     use miden_protocol::crypto::merkle::mmr::{Forest, MmrDelta};
+    use miden_protocol::protocol_config::ProtocolConfig;
+    use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
 
     use super::SyncChainMmr;
     use crate::{Endpoint, GrpcClient, RpcMethod};
@@ -93,6 +123,13 @@ mod tests {
             upper_bound: SyncTarget::CommittedChainTip,
             target_block_num: target_block_num.map(BlockNumber::from),
         }
+    }
+
+    fn protocol_config() -> ProtocolConfig {
+        ProtocolConfig::current(AssetId::new_fungible(
+            ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1.try_into().unwrap(),
+        ))
+        .unwrap()
     }
 
     #[tokio::test]
@@ -119,39 +156,59 @@ mod tests {
         method(10, None).check_target().unwrap();
     }
 
-    /// Returns a response whose block range ends at `block_to` and whose header is the header of
-    /// block `header_block_num`.
-    fn response(block_to: u32, header_block_num: u32) -> ChainMmrInfo {
+    /// Returns a response whose block range covers `block_from..=block_to` and whose header is the
+    /// header of block `header_block_num`.
+    fn response(
+        block_from: u32,
+        block_to: u32,
+        header_block_num: u32,
+        include_config: bool,
+    ) -> ChainMmrInfo {
         ChainMmrInfo {
-            block_from: BlockNumber::GENESIS,
+            block_from: block_from.into(),
             block_to: block_to.into(),
             mmr_delta: MmrDelta {
                 forest: Forest::empty(),
                 data: Vec::new(),
             },
             block_header: BlockHeader::mock(header_block_num, None, None, &[]),
-            protocol_config: None,
+            protocol_config: include_config.then(protocol_config),
             block_signatures: BlockSignatures::new(Vec::new()).unwrap(),
         }
     }
 
     #[test]
-    fn validate_checks_the_response_against_an_explicit_target() {
-        method(0, Some(5)).validate(&response(5, 5)).unwrap();
+    fn validate_checks_the_response_against_the_request() {
+        method(0, Some(5)).validate(&response(0, 5, 5, true)).unwrap();
         // Without an explicit target, the node selects the block.
-        method(0, None).validate(&response(7, 7)).unwrap();
+        method(0, None).validate(&response(0, 7, 7, true)).unwrap();
         // Zero is an explicit target, which selects the genesis block.
-        method(0, Some(0)).validate(&response(0, 0)).unwrap();
+        method(0, Some(0)).validate(&response(0, 0, 0, true)).unwrap();
+        // A non-genesis sync does not require a protocol configuration.
+        method(3, Some(5)).validate(&response(3, 5, 5, false)).unwrap();
+        method(3, None).validate(&response(3, 7, 7, false)).unwrap();
 
         let invalid = [
-            (5, response(6, 5)),
-            (5, response(5, 6)),
-            (5, response(4, 4)),
-            (0, response(1, 1)),
+            // Explicit target mismatches.
+            (method(0, Some(5)), response(0, 6, 5, true)),
+            (method(0, Some(5)), response(0, 5, 6, true)),
+            (method(0, Some(5)), response(0, 4, 4, true)),
+            (method(0, Some(0)), response(0, 1, 1, true)),
+            // Wrong `block_from`.
+            (method(3, Some(5)), response(0, 5, 5, false)),
+            (method(3, None), response(2, 5, 5, false)),
+            // Header does not match `block_to` when no explicit target is set.
+            (method(3, None), response(3, 6, 5, false)),
+            // `block_to` falls below `current_block_height` when no explicit target is set.
+            (method(5, None), response(5, 4, 4, false)),
         ];
-        for (target, response) in invalid {
-            let res = method(0, Some(target)).validate(&response);
+        for (request, response) in invalid {
+            let res = request.validate(&response);
             assert!(matches!(res, Err(RpcError::InvalidResponse(_))), "got {res:?}");
         }
+
+        // Syncing from genesis requires the active protocol configuration.
+        let res = method(0, Some(5)).validate(&response(0, 5, 5, false));
+        assert!(matches!(res, Err(RpcError::ExpectedDataMissing(_))), "got {res:?}");
     }
 }

@@ -88,6 +88,18 @@ impl From<v2::StatusResponse> for v1::StatusResponse {
     }
 }
 
+impl From<v2::NetworkNoteStatus> for v1::NetworkNoteStatus {
+    fn from(status: v2::NetworkNoteStatus) -> Self {
+        match status {
+            v2::NetworkNoteStatus::Unspecified => Self::Unspecified,
+            v2::NetworkNoteStatus::Pending => Self::Pending,
+            v2::NetworkNoteStatus::NullifierInflight => Self::NullifierInflight,
+            v2::NetworkNoteStatus::Discarded => Self::Discarded,
+            v2::NetworkNoteStatus::NullifierCommitted => Self::NullifierCommitted,
+        }
+    }
+}
+
 impl From<v2::GetNetworkNoteStatusResponse> for v1::GetNetworkNoteStatusResponse {
     fn from(value: v2::GetNetworkNoteStatusResponse) -> Self {
         let v2::GetNetworkNoteStatusResponse {
@@ -97,8 +109,9 @@ impl From<v2::GetNetworkNoteStatusResponse> for v1::GetNetworkNoteStatusResponse
             last_attempt_block_num,
             sponsorships,
         } = value;
+        let status = v2::NetworkNoteStatus::try_from(status)
+            .map_or(status, |status| v1::NetworkNoteStatus::from(status) as i32);
         Self {
-            // Both versions give the same number to each status.
             status,
             last_error,
             attempt_count,
@@ -152,10 +165,8 @@ impl From<SyncTarget> for v2::FinalityLevel {
 mod tests {
     use super::{v1, v2};
 
-    /// The status crosses the versions as a number, so each status must have the same number in
-    /// both versions.
     #[test]
-    fn network_note_statuses_have_the_same_numbers_in_both_versions() {
+    fn network_note_statuses_convert_with_matching_names() {
         for status in [
             v2::NetworkNoteStatus::Unspecified,
             v2::NetworkNoteStatus::Pending,
@@ -163,8 +174,15 @@ mod tests {
             v2::NetworkNoteStatus::Discarded,
             v2::NetworkNoteStatus::NullifierCommitted,
         ] {
-            let v1_status = v1::NetworkNoteStatus::try_from(status as i32).unwrap();
+            let v1_status = v1::NetworkNoteStatus::from(status);
             assert_eq!(v1_status.as_str_name(), status.as_str_name());
         }
+
+        // An unrecognized wire status crosses unchanged so decoding rejects it.
+        let unknown = v1::GetNetworkNoteStatusResponse::from(v2::GetNetworkNoteStatusResponse {
+            status: 99,
+            ..Default::default()
+        });
+        assert_eq!(unknown.status, 99);
     }
 }

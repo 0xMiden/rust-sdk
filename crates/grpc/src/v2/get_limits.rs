@@ -7,6 +7,7 @@ use crate::{GrpcClient, RpcMethod, generated as proto};
 pub struct GetLimits;
 
 /// The response to [`GetLimits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitsResponse {
     /// The maximum number of note IDs in one `GetNotesById` request.

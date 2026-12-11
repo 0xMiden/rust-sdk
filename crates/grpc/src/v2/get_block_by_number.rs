@@ -3,7 +3,6 @@ use miden_client_core::rpc::RpcEndpoint;
 use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::vm::ExecutionProof;
 
-use crate::validation::verify_block_num;
 use crate::{GrpcClient, RpcMethod, generated as proto, v1};
 
 /// Fetches a signed block and, optionally, its proof.
@@ -33,7 +32,11 @@ impl RpcMethod for GetBlockByNumber {
         v1::GetBlockByNumber::decode(response.into_inner().into())
     }
 
-    fn validate(&self, (block, _proof): &Self::Output) -> Result<(), RpcError> {
-        verify_block_num(Some(self.block_num), block.header().block_num())
+    fn validate(&self, output: &Self::Output) -> Result<(), RpcError> {
+        v1::GetBlockByNumber {
+            block_num: self.block_num,
+            include_proof: self.include_proof,
+        }
+        .validate(output)
     }
 }

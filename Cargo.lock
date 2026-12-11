@@ -3302,8 +3302,8 @@ dependencies = [
 
 [[package]]
 name = "miden-node-proto-build"
-version = "0.18.3"
-source = "git+https://github.com/0xMiden/node?rev=cb483a65e9ad45cdfe5a1297fb2c8b779ede3053#cb483a65e9ad45cdfe5a1297fb2c8b779ede3053"
+version = "0.18.4"
+source = "git+https://github.com/0xMiden/node?rev=d77870069a61ecb05943f5c29c29edf04beba05f#d77870069a61ecb05943f5c29c29edf04beba05f"
 dependencies = [
  "build-rs",
  "codegen",

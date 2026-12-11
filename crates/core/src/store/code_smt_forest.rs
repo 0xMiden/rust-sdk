@@ -6,6 +6,8 @@ use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::smt::{
     Backend,
     BackendReader,
+    FOREST_MIN_HISTORY_VERSIONS,
+    ForestConfig,
     LargeSmtForest,
     LeafIndex,
     LineageId,
@@ -25,8 +27,9 @@ const PRESENT_VALUE: Word = Word::new([Felt::ONE, Felt::ZERO, Felt::ZERO, Felt::
 
 /// Maximum number of procedure roots that one forest mutation batch applies.
 ///
-/// Each mutation batch holds all updated inner nodes in memory until the backend applies it.
-/// Splitting large inserts into chunks bounds peak memory.
+/// Each mutation batch holds all updated inner nodes in memory until the backend applies it. The
+/// forest also keeps the reverse mutations of the last applied batch in memory. Splitting large
+/// inserts into chunks bounds peak memory.
 const INSERT_CHUNK_SIZE: usize = 2_048;
 
 /// Returns the lineage identifier of the code tree.
@@ -51,7 +54,7 @@ fn conflicting_roots(expected_root: CodeTreeRoot, actual_root: CodeTreeRoot) -> 
 /// each key is a procedure root and each value marks the root as present. Thus, its root and
 /// witnesses are the same as those of a [`CodeTree`] with the same procedure roots.
 ///
-/// The code tree only holds procedure roots. The code of the procedures is not stored here.
+/// The code tree only holds procedure roots. This type does not store the code of the procedures.
 pub struct CodeSmtForest<B: BackendReader> {
     forest: LargeSmtForest<B>,
 }
@@ -59,8 +62,11 @@ pub struct CodeSmtForest<B: BackendReader> {
 impl<B: BackendReader> CodeSmtForest<B> {
     /// Creates a forest over the provided backend, loading tree metadata from it.
     pub fn new(backend: B) -> Result<Self, StoreError> {
+        // The forest keeps the reverse mutations of past versions in memory to open old trees. This
+        // type opens only the latest tree, so it keeps the minimum number of past versions.
+        let config = ForestConfig::default().with_max_history_versions(FOREST_MIN_HISTORY_VERSIONS);
         Ok(Self {
-            forest: LargeSmtForest::new(backend).map_err(forest_error)?,
+            forest: LargeSmtForest::with_config(backend, config).map_err(forest_error)?,
         })
     }
 
@@ -69,7 +75,7 @@ impl<B: BackendReader> CodeSmtForest<B> {
 
     /// Returns the root of the code tree.
     ///
-    /// Before the first procedure is added, this is the root of the empty tree.
+    /// If the code tree holds no procedure root, this is the root of the empty tree.
     pub fn code_tree_root(&self) -> CodeTreeRoot {
         match self.forest.latest_root(code_tree_lineage_id()) {
             Some(root) => CodeTreeRoot::from_raw(root),
@@ -242,8 +248,8 @@ mod tests {
         ));
     }
 
-    /// The forest must produce the same root and witnesses as the protocol's code tree, since both
-    /// are checked against the block header.
+    /// The forest must produce the same root and witnesses as the protocol's code tree, because the
+    /// block header commits to the root of the protocol's code tree.
     #[test]
     fn inserted_procedure_roots_match_code_tree() {
         let protocol = ProtocolLib::default();

@@ -187,6 +187,17 @@ mod tests {
             .unwrap()
     }
 
+    /// Returns the version of the code tree. The store must hold no other forest lineage.
+    async fn code_tree_version(store: &SqliteStore) -> u64 {
+        store
+            .interact_with_connection(|conn| {
+                conn.query_row("SELECT version FROM forest_trees", [], |row| row.get(0))
+                    .into_store_error()
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn added_procedures_can_be_read_back() {
         let store = create_test_store().await;
@@ -203,7 +214,7 @@ mod tests {
     }
 
     /// The code tree must have the same root and witnesses as the protocol's code tree with the
-    /// same procedures, since both are checked against the block header.
+    /// same procedures, because the block header commits to the root of the protocol's code tree.
     #[tokio::test]
     async fn code_tree_matches_protocol_code_tree() {
         let store = create_test_store().await;
@@ -243,7 +254,7 @@ mod tests {
         ));
     }
 
-    /// A procedure that two forests share stays bound to the forest that was added first.
+    /// A procedure that two forests share stays bound to the forest that the store added first.
     #[tokio::test]
     async fn shared_procedure_keeps_the_first_forest() {
         let protocol = ProtocolLib::default().mast_forest().clone();
@@ -351,6 +362,10 @@ mod tests {
         store.insert_procedures(vec![large.clone()], large_tree.root()).await.unwrap();
         assert_eq!(store.get_code_tree_root().await.unwrap(), large_tree.root());
         assert_eq!(row_counts(&store).await, (1, 2_112));
+
+        // Each chunk creates one version of the code tree, and the first version is 0. Thus, a
+        // version greater than 0 shows that the insert spanned more than one chunk.
+        assert!(code_tree_version(&store).await > 0, "the insert must span more than one chunk");
 
         // A follow-up multi-chunk insert with already-stored procedures plus new ones updates the
         // tree without inserting an orphan forest.

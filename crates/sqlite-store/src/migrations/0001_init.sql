@@ -290,12 +290,14 @@ CREATE TABLE addresses (
 
 CREATE INDEX idx_addresses_account_id ON addresses(account_id);
 
--- ── Account SMT forest ───────────────────────────────────────────────────
+-- ── SMT forest ───────────────────────────────────────────────────────────
 
--- Latest tree metadata per lineage (one lineage per account vault and per storage map slot).
+-- Latest tree metadata per lineage. There is one lineage per account vault, one per storage map
+-- slot, and one for the code tree. The version of an account lineage is the forest revision that
+-- produced it. The version of the code tree increases by one for each mutation.
 CREATE TABLE forest_trees (
     lineage     BLOB NOT NULL,     -- 32-byte lineage identifier
-    version     INTEGER NOT NULL,  -- latest tree version (forest revision that produced it)
+    version     INTEGER NOT NULL,  -- latest tree version
     root        BLOB NOT NULL,     -- serialized root word of the latest tree
     entry_count INTEGER NOT NULL,  -- number of key-value entries in the latest tree
 
@@ -331,9 +333,9 @@ CREATE TABLE forest_subtrees (
     PRIMARY KEY (lineage, depth, position)
 ) STRICT;
 
--- Global counter for forest version numbers. It has a single row (id = 0); every forest
--- mutation atomically takes the next value, so committed versions always increase and are
--- never reused.
+-- Global counter for the version numbers of account lineages. It has a single row (id = 0); every
+-- mutation of an account lineage atomically takes the next value, so committed versions always
+-- increase and are never reused. The code tree does not use this counter.
 CREATE TABLE forest_revision (
     id           INTEGER NOT NULL CHECK (id = 0),
     next_version INTEGER NOT NULL,
@@ -364,9 +366,9 @@ CREATE UNIQUE INDEX idx_pswap_lineages_active_tip ON pswap_lineages(current_tip_
 
 -- ── Code registry ────────────────────────────────────────────────────────
 
--- The MAST forests of the code registry. Each forest is stored once, also when it has many
--- procedures. The table has a rowid because key lookups in a WITHOUT ROWID table are slow when the
--- rows hold large blobs.
+-- The MAST forests of the code registry. The table holds each forest once, also when the forest
+-- has many procedures. The table has a rowid because key lookups in a WITHOUT ROWID table are slow
+-- when the rows hold large blobs.
 CREATE TABLE code_mast_forests (
     commitment BLOB NOT NULL,  -- MastForest::commitment()
     mast       BLOB NOT NULL,  -- serialized MastForest

@@ -62,11 +62,13 @@ pub(crate) type ScopedCodeForest<'a, 'conn> =
 
 /// Allocates the next database-wide forest revision.
 ///
-/// Every mutating forest operation gets a fresh revision from this counter, allocated inside the
-/// same transaction as the mutation itself. Committed revisions increase strictly and are never
-/// reused (an allocation whose transaction rolls back may be handed out again, which is safe
-/// because the mutation that used it rolled back with it). Rollbacks of account state are
-/// represented as new forward mutations at a newer revision, not by rewinding versions.
+/// Every mutation of the account SMT forest gets a fresh revision from this counter, allocated
+/// inside the same transaction as the mutation itself. The code tree does not use this counter:
+/// each mutation of the code tree increases its version by one. Committed revisions increase
+/// strictly and are never reused (an allocation whose transaction rolls back may be handed out
+/// again, which is safe because the mutation that used it rolled back with it). Rollbacks of
+/// account state are represented as new forward mutations at a newer revision, not by rewinding
+/// versions.
 pub(crate) fn allocate_forest_revision(tx: &Transaction<'_>) -> rusqlite::Result<VersionId> {
     tx.query_row(
         "UPDATE forest_revision SET next_version = next_version + 1 WHERE id = 0 \

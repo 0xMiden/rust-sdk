@@ -4,7 +4,7 @@
 
 ### Features
 
-* [FEATURE][rust] Added `Client::insert_pending_transaction` and `Client::discard_pending_transaction` to track a guarded multisig transaction summary that another party (for example Guardian) executes and submits. The transaction is applied and observed like one the client executes, and a later sync commits it.
+* [FEATURE][rust] Added `Client::insert_pending_transaction` and `Client::discard_pending_transaction` to track a guarded multisig transaction summary that another party (for example Guardian) executes and submits. The transaction is applied and observed like one the client executes, and a later sync commits it ([#2864](https://github.com/0xMiden/rust-sdk/pull/2864)).
 
 ### Fixes
 

@@ -31,7 +31,7 @@ use miden_client::rpc::domain::account::{
     AccountStorageRequirements,
     StorageMapFetch,
 };
-use miden_client::testing::common::*;
+use miden_client::testing::common::{MINT_AMOUNT, TestClient};
 use miden_client::transaction::{AdviceInputs, ForeignAccount, TransactionRequestBuilder};
 use miden_client::{Felt, Word};
 use tracing::info;
@@ -56,11 +56,11 @@ pub(crate) const FPI_STORAGE_VALUE: [Felt; 4] = [
 ];
 
 pub async fn test_standard_fpi_public(client_config: ClientConfig) -> Result<()> {
-    standard_fpi(AccountType::Public, client_config, RPO_FALCON_SCHEME_ID).await
+    Box::pin(standard_fpi(AccountType::Public, client_config, RPO_FALCON_SCHEME_ID)).await
 }
 
 pub async fn test_standard_fpi_private(client_config: ClientConfig) -> Result<()> {
-    standard_fpi(AccountType::Private, client_config, RPO_FALCON_SCHEME_ID).await
+    Box::pin(standard_fpi(AccountType::Private, client_config, RPO_FALCON_SCHEME_ID)).await
 }
 
 pub async fn test_fpi_execute_program(client_config: ClientConfig) -> Result<()> {
@@ -158,6 +158,7 @@ pub async fn test_fpi_execute_program(client_config: ClientConfig) -> Result<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn test_nested_fpi_calls(client_config: ClientConfig) -> Result<()> {
     let mut client = client_config.clone().into_client().await?;
     client.wait_for_node().await;
@@ -310,12 +311,12 @@ pub async fn test_lazy_fpi_loading(client_config: ClientConfig) -> Result<()> {
         &mut client,
         AccountType::Public,
         format!(
-            r#"
+            r"
             @account_procedure
             pub proc get_constant
                 push.{constant_value}
                 swapw dropw
-            end"#,
+            end",
         ),
         RPO_FALCON_SCHEME_ID,
     )
@@ -447,6 +448,7 @@ pub async fn test_lazy_fpi_loading_with_storage_map(client_config: ClientConfig)
 /// storage. It then deploys the foreign account and creates a native account to execute a
 /// transaction that calls the foreign account's procedure via FPI. The test also verifies that the
 /// foreign account's code is correctly cached after the transaction.
+#[allow(clippy::too_many_lines)]
 async fn standard_fpi(
     account_type: AccountType,
     client_config: ClientConfig,

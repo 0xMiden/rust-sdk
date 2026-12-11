@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* [FEATURE][rust] Added `Client::execute_for_summary`, which returns the `TransactionSummary` to sign without changing the store ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
+* [FEATURE][rust] Added `TransactionRequest::is_reproducible`, which tells whether other executors read the request the same way ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
+* [FEATURE][rust] Added the `miden-guarded-client` crate, a client for guarded multisig accounts that works with Guardian ([#2861](https://github.com/0xMiden/rust-sdk/pull/2861)).
+
 ## 0.19.1 (2026-12-10)
 
 ### Fixes

@@ -119,8 +119,8 @@ impl ProofValueVector {
     }
 }
 
-/// Deserialized claim asset test vector from Solidity-generated JSON. Contains both LeafData and
-/// ProofData from a real claimAsset transaction.
+/// Deserialized claim asset test vector from Solidity-generated JSON. Contains both `LeafData` and
+/// `ProofData` from a real claimAsset transaction.
 #[derive(Debug, Deserialize)]
 pub struct ClaimAssetVector {
     #[serde(flatten)]
@@ -158,8 +158,7 @@ pub fn generate_claim_data_for_account(
     let destination_address: EthAddress = EthEmbeddedAccountId::from_account_id(account_id).into();
     let destination_hex = destination_address.to_hex();
     println!(
-        "[foundry] Generating claim data for account {:?} (eth address: {})",
-        account_id, destination_hex
+        "[foundry] Generating claim data for account {account_id:?} (eth address: {destination_hex})"
     );
 
     // Determine the foundry project directory using CARGO_MANIFEST_DIR. This ensures the path is
@@ -183,7 +182,7 @@ pub fn generate_claim_data_for_account(
     // bridge from rejecting the CLAIM as already spent when running the test multiple times against
     // the same node instance.
     let deposit_offset: u32 = rand::random::<u32>() % MAX_DEPOSIT_OFFSET;
-    println!("[foundry] Using deposit offset: {}", deposit_offset);
+    println!("[foundry] Using deposit offset: {deposit_offset}");
 
     // Run forge test with the destination address as an environment variable
     let mut cmd = std::process::Command::new("forge");
@@ -197,7 +196,7 @@ pub fn generate_claim_data_for_account(
 
     if let Some(addr) = origin_token_address {
         let addr_hex = addr.to_hex();
-        println!("[foundry] Using origin token address: {}", addr_hex);
+        println!("[foundry] Using origin token address: {addr_hex}");
         cmd.env("ORIGIN_TOKEN_ADDRESS", &addr_hex);
     }
 
@@ -228,10 +227,7 @@ pub fn generate_claim_data_for_account(
         hex_to_bytes(&vector.proof.global_exit_root).context("invalid global exit root hex")?,
     );
 
-    println!(
-        "[foundry] Claim data generated successfully for destination: {}",
-        destination_hex
-    );
+    println!("[foundry] Claim data generated successfully for destination: {destination_hex}");
 
     Ok((vector.proof.to_proof_data(), vector.leaf.to_leaf_data(), ger))
 }

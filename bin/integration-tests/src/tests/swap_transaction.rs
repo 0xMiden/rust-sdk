@@ -11,6 +11,7 @@ use crate::ClientConfig;
 // SWAP FULLY ONCHAIN
 // ================================================================================================
 
+#[allow(clippy::similar_names)]
 pub async fn test_swap_fully_onchain(client_config: ClientConfig) -> Result<()> {
     const OFFERED_ASSET_AMOUNT: u64 = 1;
     const REQUESTED_ASSET_AMOUNT: u64 = 25;
@@ -135,6 +136,7 @@ pub async fn test_swap_fully_onchain(client_config: ClientConfig) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::similar_names)]
 pub async fn test_swap_private(client_config: ClientConfig) -> Result<()> {
     const OFFERED_ASSET_AMOUNT: u64 = 1;
     const REQUESTED_ASSET_AMOUNT: u64 = 25;

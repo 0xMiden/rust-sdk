@@ -28,7 +28,7 @@ use assert_matches::assert_matches;
 use miden_client::account::{Account, AccountType};
 use miden_client::note::Note;
 use miden_client::rpc::{EndpointError, RegisterAccountError, RpcEndpoint, RpcError};
-use miden_client::testing::common::*;
+use miden_client::testing::common::{AccountSetup, TestClient};
 use miden_client::transaction::{InputNote, TransactionRequest, TransactionRequestBuilder};
 use miden_client::{ClientError, Felt};
 

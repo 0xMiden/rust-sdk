@@ -4,7 +4,7 @@ use miden_client::asset::FungibleAsset;
 use miden_client::note::{NoteFile, NoteSyncHint, NoteType};
 use miden_client::store::{InputNoteRecord, NoteFilter};
 use miden_client::sync::NoteTagSource;
-use miden_client::testing::common::*;
+use miden_client::testing::common::{MINT_AMOUNT, TRANSFER_AMOUNT, TestClient};
 use miden_client::transaction::{InputNote, PaymentNoteDescription, TransactionRequestBuilder};
 
 use crate::ClientConfig;

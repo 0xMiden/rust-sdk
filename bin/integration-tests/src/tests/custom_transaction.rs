@@ -13,7 +13,7 @@ use miden_client::note::{
 };
 use miden_client::rng::draw_word;
 use miden_client::store::{NoteFilter, TransactionFilter};
-use miden_client::testing::common::*;
+use miden_client::testing::common::TestClient;
 use miden_client::transaction::{
     AdviceMap,
     InputNote,

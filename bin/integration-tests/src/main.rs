@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -61,7 +62,8 @@ fn main() {
     };
     let start_time = Instant::now();
 
-    let results = run_tests_with_retries(filtered_tests, base_config, args.jobs, args.retry_count);
+    let results =
+        run_tests_with_retries(&filtered_tests, &base_config, args.jobs, args.retry_count);
 
     let total_duration = start_time.elapsed();
     print_summary(&results, total_duration);
@@ -191,7 +193,7 @@ struct BaseConfig {
 impl TryFrom<Args> for BaseConfig {
     type Error = anyhow::Error;
 
-    /// Creates a BaseConfig from command line arguments.
+    /// Creates a `BaseConfig` from command line arguments.
     ///
     /// The `--network` flag sets defaults for all components. Individual flags (`--prover-url`,
     /// `--note-transport-url`) override specific components.
@@ -255,7 +257,7 @@ impl TryFrom<Args> for BaseConfig {
 // TYPE ALIASES
 // ================================================================================================
 
-/// Type alias for a test function that takes a ClientConfig and returns a boxed future
+/// Type alias for a test function that takes a `ClientConfig` and returns a boxed future
 type TestFunction = Box<
     dyn Fn(ClientConfig) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>>>> + Send + Sync,
 >;
@@ -271,7 +273,7 @@ struct TestCase {
 }
 
 impl TestCase {
-    /// Creates a new TestCase with the given name, category, and function.
+    /// Creates a new `TestCase` with the given name, category, and function.
     fn new<F, Fut>(name: &str, category: TestCategory, func: F) -> Self
     where
         F: Fn(ClientConfig) -> Fut + Send + Sync + 'static,
@@ -485,12 +487,12 @@ fn run_single_test_subprocess(args: &Args, test_name: &str) {
     let subprocess_result = match result {
         Ok(Ok(_)) => SubprocessResult::passed(test_name, &test.category, duration),
         Ok(Err(e)) => {
-            SubprocessResult::failed(test_name, &test.category, duration, &format_error_report(e))
+            SubprocessResult::failed(test_name, &test.category, duration, &format_error_report(&e))
         },
         Err(panic) => {
             let msg = panic
                 .downcast_ref::<&str>()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "Unknown panic".into());
             SubprocessResult::failed(test_name, &test.category, duration, &msg)
@@ -499,7 +501,7 @@ fn run_single_test_subprocess(args: &Args, test_name: &str) {
 
     // Output result as JSON to stdout (will be captured by parent)
     println!("{}", serde_json::to_string(&subprocess_result).unwrap());
-    std::process::exit(if subprocess_result.passed { 0 } else { 1 });
+    std::process::exit(i32::from(!subprocess_result.passed));
 }
 
 /// Filters the list of tests based on command line arguments.
@@ -559,7 +561,7 @@ fn list_tests(tests: &[TestCase]) {
 }
 
 /// Formats an error with its full chain
-fn format_error_report(error: anyhow::Error) -> String {
+fn format_error_report(error: &anyhow::Error) -> String {
     let mut output = String::new();
     let mut first = true;
 
@@ -567,7 +569,7 @@ fn format_error_report(error: anyhow::Error) -> String {
         if !first {
             output.push_str("\n  Caused by: ");
         }
-        output.push_str(&format!("{err}"));
+        write!(output, "{err}").unwrap();
         first = false;
     }
 
@@ -579,12 +581,12 @@ fn format_error_report(error: anyhow::Error) -> String {
 /// Executes tests in parallel, then retries any failures up to `retry_count` times. Returns the
 /// final results for all tests, including attempt history.
 fn run_tests_with_retries(
-    tests: Vec<TestCase>,
-    base_config: BaseConfig,
+    tests: &[TestCase],
+    base_config: &BaseConfig,
     jobs: usize,
     retry_count: usize,
 ) -> Vec<TestResult> {
-    let initial_attempts = run_tests_parallel(tests, base_config.clone(), jobs, false);
+    let initial_attempts = run_tests_parallel(tests, base_config, jobs, false);
 
     let mut results: Vec<TestResult> = initial_attempts
         .into_iter()
@@ -611,7 +613,7 @@ fn run_tests_with_retries(
             .filter(|t| failed_names.contains(&t.name.as_str()))
             .collect();
 
-        for attempt in run_tests_parallel(tests_to_retry, base_config.clone(), jobs, true) {
+        for attempt in run_tests_parallel(&tests_to_retry, base_config, jobs, true) {
             if let Some(result) = results.iter_mut().find(|r| r.name == attempt.name) {
                 result.attempts.push(attempt);
             }
@@ -625,9 +627,10 @@ fn run_tests_with_retries(
 ///
 /// Each test is spawned as a separate subprocess, enabling true OS-level parallelism. Stdout/stderr
 /// from each subprocess is captured automatically and associated with the test result.
+#[allow(clippy::too_many_lines)]
 fn run_tests_parallel(
-    tests: Vec<TestCase>,
-    base_config: BaseConfig,
+    tests: &[TestCase],
+    base_config: &BaseConfig,
     jobs: usize,
     is_retry: bool,
 ) -> Vec<AttemptResult> {
@@ -649,7 +652,7 @@ fn run_tests_parallel(
             base_config
                 .note_transport_endpoint
                 .as_ref()
-                .map(|e| e.to_string())
+                .map(std::string::ToString::to_string)
                 .as_deref()
                 .unwrap_or("none")
         );
@@ -709,7 +712,7 @@ fn run_tests_parallel(
                 // Print "START" message
                 {
                     let _lock = output_mutex.lock().unwrap();
-                    println!("        START  {}::{}", test_category, test_name);
+                    println!("        START  {test_category}::{test_name}");
                 }
 
                 // Spawn subprocess for this test
@@ -770,7 +773,7 @@ fn run_tests_parallel(
                             } else if stderr.trim().is_empty() {
                                 Some(captured_stdout)
                             } else {
-                                Some(format!("{}\n{}", captured_stdout, stderr))
+                                Some(format!("{captured_stdout}\n{stderr}"))
                             };
 
                         match subprocess_result {
@@ -788,8 +791,7 @@ fn run_tests_parallel(
                                 passed: false,
                                 duration: Duration::ZERO,
                                 error_message: Some(format!(
-                                    "Failed to parse subprocess output: {}",
-                                    stdout
+                                    "Failed to parse subprocess output: {stdout}"
                                 )),
                                 captured_output: Some(stderr.to_string()),
                             },
@@ -800,7 +802,7 @@ fn run_tests_parallel(
                         category: test_category.clone(),
                         passed: false,
                         duration: Duration::ZERO,
-                        error_message: Some(format!("Failed to spawn subprocess: {}", e)),
+                        error_message: Some(format!("Failed to spawn subprocess: {e}")),
                         captured_output: None,
                     },
                 };
@@ -860,11 +862,11 @@ fn run_tests_parallel(
 fn format_duration(duration: Duration) -> String {
     let secs = duration.as_secs_f64();
     if secs >= 60.0 {
-        let mins = (secs / 60.0).floor() as u64;
-        let remaining_secs = secs - (mins as f64 * 60.0);
-        format!("{}m {:.1}s", mins, remaining_secs)
+        let mins = duration.as_secs() / 60;
+        let remaining_secs = duration.saturating_sub(Duration::from_secs(mins * 60)).as_secs_f64();
+        format!("{mins}m {remaining_secs:.1}s")
     } else if secs >= 1.0 {
-        format!("{:.2}s", secs)
+        format!("{secs:.2}s")
     } else {
         format!("{}ms", duration.as_millis())
     }
@@ -932,10 +934,11 @@ fn print_summary(results: &[TestResult], total_duration: Duration) {
 
     // Print timing statistics
     if results.len() > 1 {
-        let mut durations: Vec<_> = results.iter().map(|r| r.duration()).collect();
+        let mut durations: Vec<_> = results.iter().map(TestResult::duration).collect();
         durations.sort();
 
-        let avg_duration = durations.iter().sum::<Duration>() / durations.len() as u32;
+        let avg_duration =
+            durations.iter().sum::<Duration>() / u32::try_from(durations.len()).unwrap();
         let median_duration = durations[durations.len() / 2];
         let slowest = results.iter().max_by_key(|r| r.duration()).unwrap();
 

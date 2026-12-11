@@ -391,6 +391,30 @@ where
         Ok(result)
     }
 
+    /// Executes a transaction that needs signatures and returns the [`TransactionSummary`] that the
+    /// signers sign, or `None` if the transaction needs no more signatures. It does not change the
+    /// local database.
+    ///
+    /// The auth procedure of the account stops the execution when the signatures are missing, and
+    /// reports the summary of the transaction.
+    ///
+    /// # Errors
+    ///
+    /// - Returns the errors of [`Self::execute_transaction`].
+    pub async fn execute_for_summary(
+        &self,
+        account_id: AccountId,
+        transaction_request: TransactionRequest,
+    ) -> Result<Option<TransactionSummary>, ClientError> {
+        match self.execute_transaction(account_id, transaction_request).await {
+            Err(ClientError::TransactionExecutorError(TransactionExecutorError::Unauthorized(
+                summary,
+            ))) => Ok(Some(*summary)),
+            Ok(_) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Captures a [`ChainAnchor`] at the client's current sync height, tracking the blocks in
     /// `tracked_blocks` (in addition to the reference block itself, which needs no tracking) so
     /// that transactions consuming authenticated notes created in those blocks can later execute

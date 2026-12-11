@@ -8,7 +8,7 @@ use crate::ClientConfig;
 // TESTS
 // ================================================================================================
 
-/// Exercises the AggLayer use case for the `InputNoteReader`: reconstructing what a bridge (a
+/// Exercises the `AggLayer` use case for the `InputNoteReader`: reconstructing what a bridge (a
 /// network account) did by reading, in order, the notes it consumed. Note that each consumed note
 /// is an event (a consumed `UPDATE_GER` = a GER registration, a `CLAIM` would be a claim event,
 /// etc.).
@@ -20,6 +20,10 @@ use crate::ClientConfig;
 pub async fn test_agglayer_note_reader_reads_consumed_notes(
     client_config: ClientConfig,
 ) -> Result<()> {
+    const NOTE_COUNT: usize = 3;
+    // The node builds each network transaction on its own schedule, which stretches with load.
+    const MAX_POLL_BLOCKS: usize = 60;
+
     let agglayer_config = AgglayerConfig::from_env()?;
     let _agglayer_accounts = agglayer_config.claim()?;
     let (mut bridge_admin, mut ger_manager, mut user) =
@@ -27,10 +31,6 @@ pub async fn test_agglayer_note_reader_reads_consumed_notes(
     let (_bridge_admin_id, ger_manager_id, bridge_id) =
         setup_core_accounts(&agglayer_config, &mut bridge_admin, &mut ger_manager, &mut user)
             .await?;
-
-    const NOTE_COUNT: usize = 3;
-    // The node builds each network transaction on its own schedule, which stretches with load.
-    const MAX_POLL_BLOCKS: usize = 60;
 
     // Submit one UPDATE_GER note at a time. After each, wait until the reader returns exactly the
     // notes submitted so far, in order, before submitting the next, so they are consumed in

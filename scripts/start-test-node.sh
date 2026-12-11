@@ -15,9 +15,12 @@
 #   MIDEN_NUM_FUNDER_WALLETS     number of funder wallets a fee-charging genesis declares
 #   MIDEN_BATCH_BUILDER_WALLET   account that receives the batch builder's fees
 #   MIDEN_ACCOUNT_ALLOWLIST      1 enforces the account allowlist, binds the administration
-#                                API the tests create invitation codes through, and starts the
-#                                funding service that pays each account which registers.
+#                                API the tests create invitation codes through, and has the
+#                                funding service pay each account which registers.
 #                                0 (default) allows unrestricted account creation
+#
+# On a fee-charging chain the script also starts the funding service, which the tests request
+# funds from.
 
 set -euo pipefail
 
@@ -46,10 +49,12 @@ NTX="127.0.0.1:50301"
 # the only way to add an invitation code to the account allowlist, because no genesis option and
 # no bootstrap subcommand writes one. The allowlist tests create their codes through it.
 ADMIN="127.0.0.1:50100"
-PROVER_PORT=50051
+# Not the default 50051, which Guardian serves gRPC on in the `miden-guarded-client` tests.
+PROVER_PORT=50071
 PROVER="127.0.0.1:$PROVER_PORT"
-# HTTP API of the funding service, started only when allowlist enforcement is on. The sequencer
-# calls it for every account that registers. Matches the port of the node's own compose file.
+# HTTP API of the funding service, started on a fee-charging chain. With allowlist enforcement on,
+# the sequencer calls it for every account that registers. Matches the port of the node's own
+# compose file.
 FUNDING="127.0.0.1:50401"
 # Native asset base units the sequencer asks the funding service to pay each registered account.
 # Matches `FUNDING_AMOUNT` in `bin/integration-tests/src/fee_funding.rs`, which covers the fees of
@@ -217,7 +222,7 @@ ENCRYPTION_KEY="9964dbb2590adeb415d3291b64a0a9991fbcac5adacb05ee17efee5296d081d7
     "$BIN/miden-ntx-builder" bootstrap --data-directory "$DATA/ntx-builder" \
         --genesis "$DATA/genesis/genesis.dat"
 } >"$LOG_DIR/bootstrap.log" 2>&1
-if [ "$ACCOUNT_ALLOWLIST" = "1" ]; then
+if [ "$VERIFICATION_BASE_FEE" != "0" ]; then
     FUNDING_ACCOUNT_ID="$(sed -n 's/^Funding account id: //p' "$LOG_DIR/bootstrap.log")"
     "$BIN/miden-funding-service" bootstrap --data-directory "$DATA/funding-service" \
         --account-id "$FUNDING_ACCOUNT_ID" --genesis "$DATA/genesis/genesis.dat" \
@@ -329,7 +334,7 @@ start ntx-builder "$BIN/miden-ntx-builder" start --listen "$NTX" --rpc.url "http
     --data-directory "$DATA/ntx-builder"
 # The funding service pays out of the funding account that genesis was built with,
 # and trusts the validator key the validator was started with.
-if [ "$ACCOUNT_ALLOWLIST" = "1" ]; then
+if [ "$VERIFICATION_BASE_FEE" != "0" ]; then
     start funding-service "$BIN/miden-funding-service" start --listen "$FUNDING" \
         --rpc.url "http://$RPC" \
         --tx-prover.url "http://$PROVER" \
@@ -401,9 +406,13 @@ if [ -z "$READY" ]; then
 fi
 echo "==> node is up (RPC on http://$RPC); logs in $LOG_DIR"
 
+if [ "$VERIFICATION_BASE_FEE" != "0" ]; then
+    wait_for_funding_service
+    echo "==> funding service is up (MIDEN_FUNDING_SERVICE_URL=http://$FUNDING)"
+fi
+
 if [ "$ACCOUNT_ALLOWLIST" = "1" ]; then
     wait_for_admin_api
-    wait_for_funding_service
     echo "==> account allowlist enforcement is ON (admin API on http://$ADMIN," \
         "registrations funded by http://$FUNDING)"
 fi

@@ -47,3 +47,6 @@ uuid               = { features = ["v4"], workspace = true }
 [lib]
 doctest = false
 test    = false
+
+[lints]
+workspace = true

@@ -273,6 +273,24 @@ impl TransactionRequest {
         self.account_code_upgrade.as_ref()
     }
 
+    /// Checks that executors with different stores and reference blocks read this request the same
+    /// way: the auth args are explicit and each input note carries its authentication.
+    ///
+    /// The check does not cover the foreign account state, which each executor reads at its own
+    /// reference block.
+    ///
+    /// Returns `false` if the auth args are not explicit, if an input note was added without an
+    /// explicit authentication, or if the request ignores invalid input notes, since each executor
+    /// would drop the notes that it cannot consume at its own reference block.
+    pub fn is_reproducible(&self) -> bool {
+        self.has_auth_arg()
+            && !self.ignore_invalid_input_notes
+            && self
+                .input_notes
+                .iter()
+                .all(|note| self.explicit_input_notes.contains_key(&note.id()))
+    }
+
     // STATE MUTATORS
     // --------------------------------------------------------------------------------------------
 
@@ -706,7 +724,7 @@ mod tests {
     use miden_protocol::asset::FungibleAsset;
     use miden_protocol::block::account_tree::AccountTree;
     use miden_protocol::crypto::SequentialCommit;
-    use miden_protocol::note::{NoteTag, NoteType};
+    use miden_protocol::note::{Note, NoteTag, NoteType};
     use miden_protocol::testing::account_id::{
         ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET,
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
@@ -802,6 +820,58 @@ mod tests {
         // Without a delta there is still no script to run.
         let tx_request = TransactionRequestBuilder::new().build().unwrap();
         assert!(tx_request.build_transaction_script(&code_interface).unwrap().is_none());
+    }
+
+    #[test]
+    fn is_reproducible_requires_explicit_auth_args_and_input_notes() {
+        let faucet_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET).unwrap();
+        let note: Note = P2idNote::builder()
+            .sender(AccountId::try_from(ACCOUNT_ID_SENDER).unwrap())
+            .target(AccountId::try_from(ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE).unwrap())
+            .assets(vec![FungibleAsset::new(faucet_id, 100).unwrap()])
+            .note_type(NoteType::Private)
+            .serial_number(draw_word(&mut ChaCha20Rng::seed_from_u64(0)))
+            .build()
+            .unwrap()
+            .into();
+        let auth_args = MultisigAuthArgs::new(BlockNumber::from(7u32), Word::from([1u32, 2, 3, 4]));
+        let explicit_note = (InputNote::unauthenticated(note.clone()), None);
+
+        let reproducible = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note.clone()])
+            .auth_args(&auth_args)
+            .build()
+            .unwrap();
+        assert!(reproducible.is_reproducible());
+
+        let default_auth_args = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note.clone()])
+            .build()
+            .unwrap();
+        assert!(!default_auth_args.is_reproducible());
+
+        let inferred_note = TransactionRequestBuilder::new()
+            .input_notes([(note.clone(), None)])
+            .auth_args(&auth_args)
+            .build()
+            .unwrap();
+        assert!(!inferred_note.is_reproducible());
+
+        #[allow(deprecated)]
+        let empty_auth_arg = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note.clone()])
+            .auth_arg(Word::empty())
+            .build()
+            .unwrap();
+        assert!(!empty_auth_arg.is_reproducible());
+
+        let ignores_invalid_notes = TransactionRequestBuilder::new()
+            .explicit_input_notes([explicit_note])
+            .auth_args(&auth_args)
+            .ignore_invalid_input_notes()
+            .build()
+            .unwrap();
+        assert!(!ignores_invalid_notes.is_reproducible());
     }
 
     #[test]

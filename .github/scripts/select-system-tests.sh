@@ -3,6 +3,7 @@
 set -euo pipefail
 
 agglayer=false
+guardian=false
 integration=false
 miden_bench=false
 
@@ -10,8 +11,15 @@ while IFS= read -r -d '' path; do
   case "$path" in
     Cargo.toml|Cargo.lock|Makefile|rust-toolchain.toml|.cargo/*|.config/nextest.toml|.github/workflows/test.yml|.github/actions/cleanup-runner/*|.github/scripts/select-system-tests*.sh|scripts/testdata/insecure-golden-storage-key/*)
       agglayer=true
+      guardian=true
       integration=true
       miden_bench=true
+      ;;
+  esac
+
+  case "$path" in
+    crates/guarded-client/*|crates/rust-client/*|crates/sqlite-store/*|crates/testing/test-node-genesis/*|data/*|scripts/start-guardian.sh|scripts/stop-guardian.sh|scripts/start-test-node.sh|scripts/stop-test-node.sh)
+      guardian=true
       ;;
   esac
 
@@ -35,9 +43,10 @@ while IFS= read -r -d '' path; do
 done
 
 printf 'agglayer=%s\n' "$agglayer"
+printf 'guardian=%s\n' "$guardian"
 printf 'integration=%s\n' "$integration"
 printf 'miden-bench=%s\n' "$miden_bench"
-if [[ "$agglayer" == "true" || "$integration" == "true" || "$miden_bench" == "true" ]]; then
+if [[ "$agglayer" == "true" || "$guardian" == "true" || "$integration" == "true" || "$miden_bench" == "true" ]]; then
   echo "test-node=true"
 else
   echo "test-node=false"

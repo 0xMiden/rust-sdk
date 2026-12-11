@@ -606,6 +606,32 @@ async fn multisig_proposal_reexecutes_after_bound_account_state_is_pruned() {
     assert_eq!(later_summary, original_summary);
 }
 
+#[tokio::test]
+async fn execute_for_summary_returns_the_summary_of_an_unsigned_multisig_transaction() {
+    let (mut client, _, account) = Box::pin(fee_charging_multisig_client()).await;
+    let bound_block_num = client.get_sync_height().await.unwrap();
+    let fee_faucet_id: AccountId = ACCOUNT_ID_FEE_FAUCET.try_into().unwrap();
+    let auth_args = MultisigAuthArgs::new(bound_block_num, Word::from([51u32, 52, 53, 54]))
+        .with_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id));
+    let request = TransactionRequestBuilder::new().auth_args(&auth_args).build().unwrap();
+    let account_before = client.get_account(account.id()).await.unwrap().unwrap();
+
+    let summary = Box::pin(client.execute_for_summary(account.id(), request.clone()))
+        .await
+        .unwrap()
+        .expect("an unsigned multisig transaction should return its summary");
+
+    let expected = unauthorized_summary(
+        Box::pin(client.execute_transaction(account.id(), request))
+            .await
+            .expect_err("the unsigned multisig transaction should stop at the auth procedure"),
+    );
+    assert_eq!(summary, *expected);
+    assert_eq!(summary.block_number(), bound_block_num);
+    let account_after = client.get_account(account.id()).await.unwrap().unwrap();
+    assert_eq!(account_after.to_commitment(), account_before.to_commitment());
+}
+
 fn unauthorized_summary(error: ClientError) -> Box<TransactionSummary> {
     match error {
         ClientError::TransactionExecutorError(TransactionExecutorError::Unauthorized(summary)) => {

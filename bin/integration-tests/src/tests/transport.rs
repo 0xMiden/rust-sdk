@@ -119,6 +119,7 @@ pub async fn test_transport_note_inclusion_proof_and_consumption(
 }
 
 /// Tests fetching and consuming multiple notes committed in different blocks.
+#[allow(clippy::too_many_lines)]
 pub async fn test_transport_multiple_notes_different_blocks(
     client_config: ClientConfig,
 ) -> Result<()> {
@@ -203,7 +204,8 @@ pub async fn test_transport_multiple_notes_different_blocks(
 
     // Verify all minted notes received and committed
     let input_notes = recipient.get_input_notes(NoteFilter::All).await?;
-    let minted_ids: std::collections::HashSet<_> = minted_notes.iter().map(|n| n.id()).collect();
+    let minted_ids: std::collections::HashSet<_> =
+        minted_notes.iter().map(miden_client::note::Note::id).collect();
     let received: Vec<_> = input_notes
         .iter()
         .filter(|n| n.id().is_some_and(|id| minted_ids.contains(&id)))

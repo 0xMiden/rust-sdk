@@ -48,11 +48,7 @@ use miden_client::store::{
     TransactionFilter,
 };
 use miden_client::sync::{NoteTagRecord, StateSyncUpdate};
-use miden_client::transaction::{
-    PendingTransactionUpdate,
-    TransactionRecord,
-    TransactionStoreUpdate,
-};
+use miden_client::transaction::{TransactionRecord, TransactionStoreUpdate};
 use miden_client::utils::Serializable;
 use miden_client_proto as proto;
 use miden_protocol::Felt;
@@ -221,16 +217,6 @@ impl Store for SqliteStore {
     ) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| {
             SqliteStore::apply_transaction_batch(conn, &tx_updates)
-        })
-        .await
-    }
-
-    async fn apply_pending_transaction(
-        &self,
-        update: PendingTransactionUpdate,
-    ) -> Result<(), StoreError> {
-        self.interact_with_connection(move |conn| {
-            SqliteStore::apply_pending_transaction(conn, &update)
         })
         .await
     }

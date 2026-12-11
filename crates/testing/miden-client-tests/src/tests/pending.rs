@@ -17,6 +17,7 @@ use miden_client::testing::common::{TestClient, create_test_store_path};
 use miden_client::testing::mock::MockRpcApi;
 use miden_client::transaction::{
     DiscardCause,
+    PswapTransactionData,
     TransactionExecutorError,
     TransactionId,
     TransactionRecord,
@@ -30,7 +31,10 @@ use miden_protocol::account::delta::{AccountDelta, AccountVaultDelta};
 use miden_protocol::account::{AccountBuilder, AccountCodePatch, AccountStoragePatch, AccountType};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{Note, NoteType};
-use miden_protocol::testing::account_id::ACCOUNT_ID_FEE_FAUCET;
+use miden_protocol::testing::account_id::{
+    ACCOUNT_ID_FEE_FAUCET,
+    ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
+};
 use miden_protocol::transaction::{InputNotes, RawOutputNotes, TransactionSummaryUserParams};
 use miden_protocol::{Felt, Hasher, Word, ZERO};
 use miden_standards::account::AccountBuilderSchemaCommitmentExt;
@@ -43,7 +47,7 @@ use miden_standards::account::auth::{
     MultisigAuthArgs,
 };
 use miden_standards::account::wallets::BasicWallet;
-use miden_standards::note::P2idNote;
+use miden_standards::note::{P2idNote, PswapNote};
 use miden_testing::MockChainBuilder;
 
 use super::{create_test_client, seed_mock_transaction_encryption_key};
@@ -304,4 +308,36 @@ async fn summary_of_an_account_without_guarded_multisig_auth_is_rejected() {
     let err = client.insert_pending_transaction(&summary).await.unwrap_err();
 
     assert!(matches!(err, ClientError::AccountError(_)), "got: {err:?}");
+}
+
+/// The transaction observers run for a pending transaction, so a PSWAP order that it creates is
+/// tracked like one the client executes.
+#[tokio::test]
+async fn pending_summary_tracks_the_pswap_order_it_creates() {
+    let (mut client, _, account) = Box::pin(guarded_multisig_client(AccountType::Private)).await;
+    let auth_args = auth_args(&client, true).await;
+    let offered = FungibleAsset::new(fee_faucet_id(), 100).unwrap();
+    let requested =
+        FungibleAsset::new(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap(), 50).unwrap();
+    let request = TransactionRequestBuilder::new()
+        .auth_args(&auth_args)
+        .build_pswap_create(
+            &PswapTransactionData::new(account.id(), offered, requested),
+            NoteType::Public,
+            NoteType::Private,
+            None,
+            client.rng(),
+        )
+        .unwrap();
+    let order_id = PswapNote::try_from(&request.expected_output_own_notes()[0]).unwrap().order_id();
+    let summary = summary_of(&mut client, account.id(), request).await;
+
+    client.insert_pending_transaction(&summary).await.unwrap();
+
+    let lineage = client
+        .pswap_lineage(order_id)
+        .await
+        .unwrap()
+        .expect("the PSWAP observer should track the order");
+    assert_eq!(lineage.remaining_offered.as_u64(), 100);
 }

@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 use miden_protocol::account::delta::AssetDeltaOperation;
 use miden_protocol::account::{
     Account,
-    AccountHeader,
     AccountPatch,
     AccountStoragePatch,
     AccountVaultPatch,
@@ -22,10 +21,6 @@ use miden_standards::account::interface::{
     AccountComponentInterfaceExt,
 };
 
-use super::TransactionRecord;
-use crate::note::NoteUpdateTracker;
-use crate::sync::NoteTagRecord;
-
 /// The value that the multisig auth procedure stores for an executed transaction.
 const EXECUTED_FLAG: Word = Word::new([Felt::ONE, ZERO, ZERO, ZERO]);
 
@@ -40,7 +35,6 @@ pub(super) struct PendingTransaction {
     pub(super) account_patch: AccountPatch,
     pub(super) input_notes: InputNotes<InputNote>,
     pub(super) output_notes: RawOutputNotes,
-    pub(super) block_num: BlockNumber,
     pub(super) expiration_block_num: BlockNumber,
 }
 
@@ -78,7 +72,6 @@ impl PendingTransaction {
             account_patch,
             input_notes: summary.input_notes().clone(),
             output_notes: summary.output_notes().clone(),
-            block_num: summary.block_number(),
             expiration_block_num: approval_expiration(summary)?,
         })
     }
@@ -140,72 +133,5 @@ fn approval_expiration(summary: &TransactionSummary) -> Result<BlockNumber, Acco
         Ok(0) => Err(AccountError::other("the summary does not set an approval expiration")),
         Ok(block_num) => Ok(BlockNumber::from(block_num)),
         Err(_) => Err(AccountError::other("the approval expiration is not a block number")),
-    }
-}
-
-// PENDING TRANSACTION UPDATE
-// ================================================================================================
-
-/// The store changes for a transaction that another party executes.
-// TODO: merge into `TransactionStoreUpdate` on the next breaking release, so it holds these parts
-// instead of the `ExecutedTransaction`, and drop `Store::apply_pending_transaction`.
-#[derive(Debug, Clone)]
-pub struct PendingTransactionUpdate {
-    record: TransactionRecord,
-    initial_account: AccountHeader,
-    final_account: AccountHeader,
-    account_patch: AccountPatch,
-    note_updates: NoteUpdateTracker,
-    new_tags: Vec<NoteTagRecord>,
-}
-
-impl PendingTransactionUpdate {
-    /// Creates a pending transaction update.
-    pub fn new(
-        record: TransactionRecord,
-        initial_account: AccountHeader,
-        final_account: AccountHeader,
-        account_patch: AccountPatch,
-        note_updates: NoteUpdateTracker,
-        new_tags: Vec<NoteTagRecord>,
-    ) -> Self {
-        Self {
-            record,
-            initial_account,
-            final_account,
-            account_patch,
-            note_updates,
-            new_tags,
-        }
-    }
-
-    /// Returns the transaction record.
-    pub fn record(&self) -> &TransactionRecord {
-        &self.record
-    }
-
-    /// Returns the initial account header.
-    pub fn initial_account(&self) -> &AccountHeader {
-        &self.initial_account
-    }
-
-    /// Returns the final account header.
-    pub fn final_account(&self) -> &AccountHeader {
-        &self.final_account
-    }
-
-    /// Returns the account patch.
-    pub fn account_patch(&self) -> &AccountPatch {
-        &self.account_patch
-    }
-
-    /// Returns the note updates.
-    pub fn note_updates(&self) -> &NoteUpdateTracker {
-        &self.note_updates
-    }
-
-    /// Returns the new note tags.
-    pub fn new_tags(&self) -> &[NoteTagRecord] {
-        &self.new_tags
     }
 }

@@ -62,7 +62,7 @@ use crate::note_transport::{NOTE_TRANSPORT_CURSOR_STORE_SETTING, NoteTransportCu
 use crate::rpc::encryption::{TRANSACTION_ENCRYPTION_KEY_STORE_SETTING, TransactionEncryptionKey};
 use crate::rpc::{RPC_LIMITS_STORE_SETTING, RpcLimits};
 use crate::sync::{NoteTagRecord, StateSyncUpdate};
-use crate::transaction::{PendingTransactionUpdate, TransactionRecord, TransactionStoreUpdate};
+use crate::transaction::{TransactionRecord, TransactionStoreUpdate};
 
 /// Contains [`ClientDataStore`] to automatically implement [`DataStore`] for anything that
 /// implements [`Store`]. This isn't public because it's an implementation detail to instantiate the
@@ -238,18 +238,6 @@ pub trait Store: Send + Sync {
         &self,
         tx_updates: Vec<TransactionStoreUpdate>,
     ) -> Result<(), StoreError>;
-
-    /// Atomically applies a [`PendingTransactionUpdate`], like [`Store::apply_transaction`].
-    ///
-    /// Returns an error by default, for stores that do not support it.
-    async fn apply_pending_transaction(
-        &self,
-        _update: PendingTransactionUpdate,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::DatabasePermanentError(
-            "this store does not support pending transactions executed by another party".into(),
-        ))
-    }
 
     // NOTES
     // --------------------------------------------------------------------------------------------

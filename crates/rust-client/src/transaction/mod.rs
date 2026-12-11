@@ -1032,7 +1032,7 @@ where
         pending: PendingTransaction,
     ) -> Result<TransactionResult, ClientError> {
         let mut block_refs: BTreeSet<BlockNumber> = pending
-            .input_notes
+            .input_notes()
             .iter()
             .filter_map(|note| note.location().map(NoteLocation::block_num))
             .collect();
@@ -1045,17 +1045,17 @@ where
             block_header,
             protocol_config,
             blockchain,
-            pending.input_notes,
+            pending.input_notes().clone(),
         )
         .map_err(TransactionRequestError::from)?;
 
         let mut final_account = account;
-        final_account.apply_patch(&pending.account_patch)?;
+        final_account.apply_patch(pending.account_patch())?;
         let tx_outputs = TransactionOutputs::new(
             AccountHeader::from(&final_account),
-            pending.account_patch.to_commitment(),
-            pending.output_notes,
-            pending.expiration_block_num,
+            pending.account_patch().to_commitment(),
+            pending.output_notes().clone(),
+            pending.expiration_block_num(),
         );
         let measurements = TransactionMeasurements {
             prologue: 0,
@@ -1067,7 +1067,12 @@ where
         };
 
         TransactionResult::new(
-            ExecutedTransaction::new(tx_inputs, tx_outputs, pending.account_patch, measurements),
+            ExecutedTransaction::new(
+                tx_inputs,
+                tx_outputs,
+                pending.account_patch().clone(),
+                measurements,
+            ),
             Vec::new(),
         )
     }

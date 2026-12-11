@@ -30,12 +30,19 @@ const APPROVAL_EXPIRATION_USER_PARAM: usize = 0;
 // PENDING TRANSACTION
 // ================================================================================================
 
-/// A transaction that another party executes from a signed summary.
+/// A transaction of a guarded multisig account that another party executes from its signed summary.
+///
+/// It is only for accounts with the [`AuthGuardedMultisig`] auth component. That auth procedure
+/// records the transaction as executed after it computes the summary, so the summary does not
+/// include that change, and the final state of the account is derived by applying it too. For an
+/// account with another auth component, the derived state would not match the executed transaction.
+/// [`PendingTransaction::from_summary`] is the only way to build one, and it rejects any other
+/// account.
 pub(super) struct PendingTransaction {
-    pub(super) account_patch: AccountPatch,
-    pub(super) input_notes: InputNotes<InputNote>,
-    pub(super) output_notes: RawOutputNotes,
-    pub(super) expiration_block_num: BlockNumber,
+    account_patch: AccountPatch,
+    input_notes: InputNotes<InputNote>,
+    output_notes: RawOutputNotes,
+    expiration_block_num: BlockNumber,
 }
 
 impl PendingTransaction {
@@ -74,6 +81,22 @@ impl PendingTransaction {
             output_notes: summary.output_notes().clone(),
             expiration_block_num: approval_expiration(summary)?,
         })
+    }
+
+    pub(super) fn account_patch(&self) -> &AccountPatch {
+        &self.account_patch
+    }
+
+    pub(super) fn input_notes(&self) -> &InputNotes<InputNote> {
+        &self.input_notes
+    }
+
+    pub(super) fn output_notes(&self) -> &RawOutputNotes {
+        &self.output_notes
+    }
+
+    pub(super) fn expiration_block_num(&self) -> BlockNumber {
+        self.expiration_block_num
     }
 }
 

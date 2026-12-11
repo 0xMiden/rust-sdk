@@ -256,8 +256,8 @@ impl InMemoryBatchDataStore {
         Ok(())
     }
 
-    /// Returns the inner [`ClientDataStore`]'s MAST store so callers can load account or note code
-    /// prior to execution.
+    /// Returns the account code store of the inner [`ClientDataStore`] so callers can load account
+    /// code before execution.
     pub(crate) fn account_code(&self) -> &AccountCodeStore {
         self.inner.account_code()
     }

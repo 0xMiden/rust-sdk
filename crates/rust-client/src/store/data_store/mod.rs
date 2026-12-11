@@ -565,8 +565,7 @@ impl DataStore for ClientDataStore {
             .await
     }
 
-    /// The transaction executor does not call this method. The client stores no code tree, so it
-    /// cannot open code witnesses.
+    /// The transaction executor does not call this method yet.
     fn get_code_witnesses(
         &self,
         _code_tree_root: CodeTreeRoot,

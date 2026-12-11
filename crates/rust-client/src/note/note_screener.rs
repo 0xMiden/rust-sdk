@@ -58,7 +58,8 @@ fn is_relevant(consumption_status: &NoteConsumptionStatus) -> bool {
 /// combination of script root and note inputs. For example, a P2ID note is relevant for a specific
 /// account ID if this ID is its first note input.
 ///
-/// Screening calls share the MAST store. Each call reads current execution inputs from the store.
+/// Screening calls share the MAST forest cache. Each call reads current execution inputs from the
+/// store.
 #[derive(Clone)]
 pub struct NoteScreener {
     /// A reference to the client's store, used to fetch necessary data to check consumability.
@@ -67,7 +68,7 @@ pub struct NoteScreener {
     tx_args: Option<TransactionArgs>,
     /// RPC client used for lazy-loading foreign account data during note screening.
     rpc_api: Arc<dyn NodeRpcClient>,
-    /// Account code shared by the data stores of this screener.
+    /// MAST forests shared by the data stores of this screener.
     mast_forest_cache: Arc<MastForestCache>,
 }
 

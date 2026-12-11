@@ -2629,6 +2629,7 @@ async fn execution_input_cache_matches_uncached_reads() {
 async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
     use miden_client::testing::{ClientDataStore, DataStore, MastForestCache};
     use miden_protocol::ProtocolLib;
+    use miden_protocol::block::code_tree::CodeTree;
     use miden_protocol::code::ProcedureRoot;
 
     let (mut client, _mock_rpc_api) = Box::pin(create_test_client()).await;
@@ -2655,7 +2656,15 @@ async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
         .compile_tx_script("@transaction_script pub proc main push.1 drop end")
         .unwrap()
         .mast();
-    client.test_store().insert_procedures(vec![registered.clone()]).await.unwrap();
+    let expected_root =
+        CodeTree::with_entries(registered.local_procedure_digests().map(ProcedureRoot::from_raw))
+            .unwrap()
+            .root();
+    client
+        .test_store()
+        .insert_procedures(vec![registered.clone()], expected_root)
+        .await
+        .unwrap();
     let registered_root = registered.local_procedure_digests().next().unwrap();
     assert!(cache.get(&registered_root).is_none());
 

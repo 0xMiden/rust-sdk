@@ -131,4 +131,44 @@ mod tests {
         assert!(cache.get(&protocol_only_root).is_none());
         assert!(cache.get(&roots_of(&standards)[0]).is_some());
     }
+
+    #[test]
+    fn reinserting_a_cached_forest_keeps_its_entries() {
+        let protocol = ProtocolLib::default().mast_forest().clone();
+        let cache = MastForestCache::new(capacity(1));
+        let root = roots_of(&protocol)[0];
+
+        cache.insert(&loaded(&protocol));
+        cache.insert(&loaded(&protocol));
+
+        let found = cache.get(&root).unwrap();
+        assert_eq!(found.mast_forest().commitment(), protocol.commitment());
+    }
+
+    #[test]
+    fn reading_a_forest_refreshes_its_recency() {
+        let protocol = ProtocolLib::default().mast_forest().clone();
+        let standards = StandardsLib::default().mast_forest().clone();
+        let core = miden_protocol::CoreLibrary::default().mast_forest().clone();
+        let protocol_only_root = roots_of(&protocol)
+            .into_iter()
+            .find(|root| !roots_of(&standards).contains(root) && !roots_of(&core).contains(root))
+            .unwrap();
+        let standards_only_root = roots_of(&standards)
+            .into_iter()
+            .find(|root| !roots_of(&protocol).contains(root) && !roots_of(&core).contains(root))
+            .unwrap();
+
+        let cache = MastForestCache::new(capacity(2));
+        cache.insert(&loaded(&protocol));
+        cache.insert(&loaded(&standards));
+        // Reading `protocol` makes `standards` the least recently used forest.
+        assert!(cache.get(&protocol_only_root).is_some());
+
+        cache.insert(&loaded(&core));
+
+        assert!(cache.get(&protocol_only_root).is_some());
+        assert!(cache.get(&standards_only_root).is_none());
+        assert!(cache.get(&roots_of(&core)[0]).is_some());
+    }
 }

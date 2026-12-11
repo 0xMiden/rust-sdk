@@ -33,7 +33,7 @@ impl RpcMethod for SubmitProvenTxBatch<'_> {
 
         let request = proto::node::v2::SubmitProvenTxBatchRequest { submission: Some(submission) };
         let response = client
-            .send_with_retry(RpcEndpoint::SubmitProvenBatch, |mut rpc_api| {
+            .send_v2_with_retry(RpcEndpoint::SubmitProvenBatch, |mut rpc_api| {
                 let request = request.clone();
                 async move { rpc_api.v2.submit_proven_tx_batch(request).await }
             })

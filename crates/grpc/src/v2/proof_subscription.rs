@@ -34,7 +34,7 @@ impl RpcStreamMethod for ProofSubscription {
         };
 
         client
-            .open_stream(
+            .open_v2_stream(
                 RpcEndpoint::ProofSubscription,
                 move |mut rpc_api| async move { rpc_api.v2.proof_subscription(request).await },
                 |item: proto::node::v2::ProofSubscriptionResponse| {

@@ -31,7 +31,7 @@ use miden_protocol::vm::ExecutionProof;
 use tonic::Status;
 
 use crate::generated::{self as proto};
-use crate::node_errors::{parse_node_error, parse_status_error};
+use crate::node_errors::{ApiVersion, parse_node_error_for_version, parse_status_error};
 use crate::rpc_stream_method::{boxed, validate_items};
 use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1, v2};
 
@@ -236,11 +236,16 @@ impl GrpcClient {
         Ok(self.connection.write().install(new_client))
     }
 
-    fn rpc_error_from_status(&self, endpoint: RpcEndpoint, status: Status) -> RpcError {
-        rpc_error_from_status(endpoint, status, self.connection.read().genesis_commitment)
+    fn rpc_error_from_status(
+        &self,
+        version: ApiVersion,
+        endpoint: RpcEndpoint,
+        status: Status,
+    ) -> RpcError {
+        rpc_error_from_status(version, endpoint, status, self.connection.read().genesis_commitment)
     }
 
-    /// Executes an RPC call and automatically retries transient failures.
+    /// Executes a `v1` RPC call and automatically retries transient failures.
     ///
     /// The provided closure is invoked with a freshly connected [`ApiClient`] on each attempt.
     /// Retries are delegated to [`retry::RetryState`], which handles gRPC
@@ -254,6 +259,30 @@ impl GrpcClient {
     /// the provided [`RpcEndpoint`].
     pub(crate) async fn send_with_retry<T, Fut>(
         &self,
+        endpoint: RpcEndpoint,
+        call: impl FnMut(ApiClient) -> Fut,
+    ) -> Result<tonic::Response<T>, RpcError>
+    where
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
+        self.send_with_retry_versioned(ApiVersion::V1, endpoint, call).await
+    }
+
+    /// Executes a `v2` RPC call and automatically retries transient failures.
+    pub(crate) async fn send_v2_with_retry<T, Fut>(
+        &self,
+        endpoint: RpcEndpoint,
+        call: impl FnMut(ApiClient) -> Fut,
+    ) -> Result<tonic::Response<T>, RpcError>
+    where
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
+        self.send_with_retry_versioned(ApiVersion::V2, endpoint, call).await
+    }
+
+    async fn send_with_retry_versioned<T, Fut>(
+        &self,
+        version: ApiVersion,
         endpoint: RpcEndpoint,
         mut call: impl FnMut(ApiClient) -> Fut,
     ) -> Result<tonic::Response<T>, RpcError>
@@ -269,19 +298,50 @@ impl GrpcClient {
             match call(rpc_api).await {
                 Ok(response) => return Ok(response),
                 Err(status) if retry_state.should_retry(&status).await => {},
-                Err(status) => return Err(self.rpc_error_from_status(endpoint, status)),
+                Err(status) => return Err(self.rpc_error_from_status(version, endpoint, status)),
             }
         }
     }
 
-    /// Opens a server-streaming RPC call and returns the stream of its items, each decoded with
-    /// `decode`. A status of the stream becomes an [`RpcError`].
+    /// Opens a `v1` server-streaming RPC call and returns the stream of its items, each decoded
+    /// with `decode`. A status of the stream becomes an [`RpcError`].
     ///
     /// The retry policy of [`Self::send_with_retry`] applies until the node accepts the call. A
     /// failure of the open stream is not retried. On `wasm32` targets, the request timeout does not
     /// apply to the call, because it would end the stream.
     pub(crate) async fn open_stream<T, U, Fut>(
         &self,
+        endpoint: RpcEndpoint,
+        call: impl FnMut(ApiClient) -> Fut,
+        decode: fn(T) -> Result<U, RpcError>,
+    ) -> Result<RpcStream<U>, RpcError>
+    where
+        T: Send + 'static,
+        U: 'static,
+        Fut: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, Status>>,
+    {
+        self.open_stream_versioned(ApiVersion::V1, endpoint, call, decode).await
+    }
+
+    /// Opens a `v2` server-streaming RPC call and returns the stream of its items, each decoded
+    /// with `decode`.
+    pub(crate) async fn open_v2_stream<T, U, Fut>(
+        &self,
+        endpoint: RpcEndpoint,
+        call: impl FnMut(ApiClient) -> Fut,
+        decode: fn(T) -> Result<U, RpcError>,
+    ) -> Result<RpcStream<U>, RpcError>
+    where
+        T: Send + 'static,
+        U: 'static,
+        Fut: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, Status>>,
+    {
+        self.open_stream_versioned(ApiVersion::V2, endpoint, call, decode).await
+    }
+
+    async fn open_stream_versioned<T, U, Fut>(
+        &self,
+        version: ApiVersion,
         endpoint: RpcEndpoint,
         mut call: impl FnMut(ApiClient) -> Fut,
         decode: fn(T) -> Result<U, RpcError>,
@@ -292,7 +352,9 @@ impl GrpcClient {
         Fut: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, Status>>,
     {
         let response = self
-            .send_with_retry(endpoint, |rpc_api| call(rpc_api.without_request_timeout()))
+            .send_with_retry_versioned(version, endpoint, |rpc_api| {
+                call(rpc_api.without_request_timeout())
+            })
             .await?;
         let genesis_commitment = self.connection.read().genesis_commitment;
 
@@ -303,7 +365,9 @@ impl GrpcClient {
             Err(status) if status.code() == tonic::Code::ResourceExhausted => {
                 Err(RpcError::SubscriberLagged { endpoint })
             },
-            Err(status) => Err(rpc_error_from_status(endpoint, status, genesis_commitment)),
+            Err(status) => {
+                Err(rpc_error_from_status(version, endpoint, status, genesis_commitment))
+            },
         })))
     }
 
@@ -323,7 +387,9 @@ impl GrpcClient {
         rpc_api
             .status(proto::node::v1::StatusRequest {})
             .await
-            .map_err(|status| self.rpc_error_from_status(RpcEndpoint::Status, status))
+            .map_err(|status| {
+                self.rpc_error_from_status(ApiVersion::V1, RpcEndpoint::Status, status)
+            })
             .map(tonic::Response::into_inner)
             .and_then(RpcStatusInfo::try_from)
     }
@@ -587,6 +653,7 @@ impl NodeRpcClient for GrpcClient {
 ///
 /// `genesis_commitment` is the commitment that the call sent to the node.
 fn rpc_error_from_status(
+    version: ApiVersion,
     endpoint: RpcEndpoint,
     status: Status,
     genesis_commitment: Option<Word>,
@@ -604,8 +671,9 @@ fn rpc_error_from_status(
     let error_kind = grpc_error_from_status(&status);
 
     // Parse the application-level error from the status details
-    let endpoint_error = parse_node_error(endpoint, status.details(), status.message())
-        .or_else(|| parse_status_error(endpoint, &error_kind, status.message()));
+    let endpoint_error =
+        parse_node_error_for_version(version, endpoint, status.details(), status.message())
+            .or_else(|| parse_status_error(endpoint, &error_kind, status.message()));
 
     let source = Box::new(status) as Box<dyn Error + Send + Sync + 'static>;
 

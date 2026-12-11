@@ -16,7 +16,7 @@ pub use sync::{
     SyncTransactionsError,
 };
 use thiserror::Error;
-pub use transaction::{AddTransactionError, GetTransactionLogsError};
+pub use transaction::{AddTransactionError, GetTransactionLogsError, GetTransactionsByIdError};
 
 /// Application-level error returned by the node for a specific RPC endpoint.
 ///
@@ -66,4 +66,7 @@ pub enum EndpointError {
     /// Error from the `GetTransactionLogs` endpoint
     #[error(transparent)]
     GetTransactionLogs(#[from] GetTransactionLogsError),
+    /// Error from the `GetTransactionsById` endpoint
+    #[error(transparent)]
+    GetTransactionsById(#[from] GetTransactionsByIdError),
 }

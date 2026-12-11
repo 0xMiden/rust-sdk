@@ -33,7 +33,7 @@ impl RpcMethod for GetNotesById<'_> {
             };
 
             let response = client
-                .send_with_retry(RpcEndpoint::GetNotesById, |mut rpc_api| {
+                .send_v2_with_retry(RpcEndpoint::GetNotesById, |mut rpc_api| {
                     let request = request.clone();
                     async move { rpc_api.v2.get_notes_by_id(request).await }
                 })

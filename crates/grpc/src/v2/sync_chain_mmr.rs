@@ -60,7 +60,7 @@ impl RpcMethod for SyncChainMmr {
         };
 
         let response = client
-            .send_with_retry(RpcEndpoint::SyncChainMmr, |mut rpc_api| async move {
+            .send_v2_with_retry(RpcEndpoint::SyncChainMmr, |mut rpc_api| async move {
                 rpc_api.v2.sync_chain_mmr(request).await
             })
             .await?;

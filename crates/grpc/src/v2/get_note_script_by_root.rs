@@ -19,7 +19,7 @@ impl RpcMethod for GetNoteScriptByRoot {
         let request = proto::node::v2::GetNoteScriptByRootRequest { root: Some(self.root.into()) };
 
         let response = client
-            .send_with_retry(RpcEndpoint::GetNoteScriptByRoot, |mut rpc_api| {
+            .send_v2_with_retry(RpcEndpoint::GetNoteScriptByRoot, |mut rpc_api| {
                 let request = request.clone();
                 async move { rpc_api.v2.get_note_script_by_root(request).await }
             })

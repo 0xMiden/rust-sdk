@@ -38,6 +38,17 @@ impl NoteSyncError {
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
+
+    /// Parses an error code from `miden.node.v2.NodeService/SyncNotes`.
+    pub fn from_v2_code(code: u8, message: &str) -> Self {
+        match code {
+            0 => Self::Internal,
+            1 => Self::DeserializationFailed,
+            2 => Self::InvalidBlockRange,
+            3 => Self::FutureBlock,
+            _ => Self::Unknown { code, message: String::from(message) },
+        }
+    }
 }
 
 // SYNC NULLIFIERS ERROR
@@ -80,6 +91,18 @@ impl SyncNullifiersError {
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
+
+    /// Parses an error code from `miden.node.v2.NodeService/SyncNullifiers`.
+    pub fn from_v2_code(code: u8, message: &str) -> Self {
+        match code {
+            0 => Self::Internal,
+            1 => Self::DeserializationFailed,
+            2 => Self::InvalidBlockRange,
+            3 => Self::FutureBlock,
+            6 => Self::InvalidPrefixLength,
+            _ => Self::Unknown { code, message: String::from(message) },
+        }
+    }
 }
 
 // SYNC ACCOUNT VAULT ERROR
@@ -105,6 +128,9 @@ pub enum SyncAccountVaultError {
     /// Account is not public
     #[error("account is not public")]
     AccountNotPublic,
+    /// Account history is no longer retained at the requested target block.
+    #[error("account history is unavailable at the requested target block")]
+    HistoryUnavailable,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]
@@ -119,6 +145,19 @@ impl SyncAccountVaultError {
             2 => Self::DeserializationFailed,
             3 => Self::AccountNotPublic,
             4 => Self::FutureBlock,
+            _ => Self::Unknown { code, message: String::from(message) },
+        }
+    }
+
+    /// Parses an error code from `miden.node.v2.NodeService/SyncAccountVault`.
+    pub fn from_v2_code(code: u8, message: &str) -> Self {
+        match code {
+            0 => Self::Internal,
+            1 => Self::DeserializationFailed,
+            2 => Self::InvalidBlockRange,
+            3 => Self::FutureBlock,
+            4 => Self::HistoryUnavailable,
+            6 => Self::AccountNotPublic,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
@@ -147,6 +186,9 @@ pub enum SyncAccountStorageMapsError {
     /// Account is not public
     #[error("account is not public")]
     AccountNotPublic,
+    /// Account history is no longer retained at the requested target block.
+    #[error("account history is unavailable at the requested target block")]
+    HistoryUnavailable,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]
@@ -161,6 +203,19 @@ impl SyncAccountStorageMapsError {
             2 => Self::DeserializationFailed,
             4 => Self::AccountNotPublic,
             5 => Self::FutureBlock,
+            _ => Self::Unknown { code, message: String::from(message) },
+        }
+    }
+
+    /// Parses an error code from `miden.node.v2.NodeService/SyncAccountStorageMaps`.
+    pub fn from_v2_code(code: u8, message: &str) -> Self {
+        match code {
+            0 => Self::Internal,
+            1 => Self::DeserializationFailed,
+            2 => Self::InvalidBlockRange,
+            3 => Self::FutureBlock,
+            4 => Self::HistoryUnavailable,
+            6 => Self::AccountNotPublic,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
@@ -199,6 +254,17 @@ impl SyncTransactionsError {
             1 => Self::InvalidBlockRange,
             2 => Self::DeserializationFailed,
             5 => Self::FutureBlock,
+            _ => Self::Unknown { code, message: String::from(message) },
+        }
+    }
+
+    /// Parses an error code from `miden.node.v2.NodeService/SyncTransactions`.
+    pub fn from_v2_code(code: u8, message: &str) -> Self {
+        match code {
+            0 => Self::Internal,
+            1 => Self::DeserializationFailed,
+            2 => Self::InvalidBlockRange,
+            3 => Self::FutureBlock,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }

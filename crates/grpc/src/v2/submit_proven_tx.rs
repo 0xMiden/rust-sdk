@@ -26,7 +26,7 @@ impl RpcMethod for SubmitProvenTx<'_> {
 
         let request = proto::node::v2::SubmitProvenTxRequest { submission: Some(submission) };
         let response = client
-            .send_with_retry(RpcEndpoint::SubmitProvenTx, |mut rpc_api| {
+            .send_v2_with_retry(RpcEndpoint::SubmitProvenTx, |mut rpc_api| {
                 let request = request.clone();
                 async move { rpc_api.v2.submit_proven_tx(request).await }
             })

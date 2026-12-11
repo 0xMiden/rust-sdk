@@ -37,7 +37,7 @@ impl RpcMethod for GetBlockHeaderByNumber {
         };
 
         let response = client
-            .send_with_retry(RpcEndpoint::GetBlockHeaderByNumber, |mut rpc_api| async move {
+            .send_v2_with_retry(RpcEndpoint::GetBlockHeaderByNumber, |mut rpc_api| async move {
                 rpc_api.v2.get_block_header_by_number(request).await
             })
             .await?;

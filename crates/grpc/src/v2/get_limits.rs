@@ -19,7 +19,7 @@ impl RpcMethod for GetLimits {
 
     async fn execute(&self, client: &GrpcClient) -> Result<Self::Output, RpcError> {
         let response = client
-            .send_with_retry(RpcEndpoint::GetLimits, |mut rpc_api| async move {
+            .send_v2_with_retry(RpcEndpoint::GetLimits, |mut rpc_api| async move {
                 rpc_api.v2.get_limits(proto::node::v2::GetLimitsRequest {}).await
             })
             .await?;

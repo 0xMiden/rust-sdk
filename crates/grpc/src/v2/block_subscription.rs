@@ -36,7 +36,7 @@ impl RpcStreamMethod for BlockSubscription {
         };
 
         client
-            .open_stream(
+            .open_v2_stream(
                 RpcEndpoint::BlockSubscription,
                 move |mut rpc_api| async move { rpc_api.v2.block_subscription(request).await },
                 |item: proto::node::v2::BlockSubscriptionResponse| {

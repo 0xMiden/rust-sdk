@@ -87,3 +87,39 @@ impl GetTransactionLogsError {
         }
     }
 }
+
+// GET TRANSACTIONS BY ID ERROR
+// ================================================================================================
+
+// Error codes match `GetTransactionsByIdErrorCode` in
+// `miden-node/crates/rpc/src/server/api/error_codes.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GetTransactionsByIdError {
+    /// Internal server error (code 0).
+    #[error("internal server error")]
+    Internal,
+    /// Failed to deserialize data.
+    #[error("deserialization failed")]
+    DeserializationFailed,
+    /// The request omitted the target block number.
+    #[error("missing target block number")]
+    MissingTarget,
+    /// Requested target block is ahead of the node's chain tip.
+    #[error("requested target block is ahead of the node's chain tip")]
+    FutureTarget,
+    /// Error code not recognized by this client version.
+    #[error("unknown error code {code}: {message}")]
+    Unknown { code: u8, message: String },
+}
+
+impl GetTransactionsByIdError {
+    pub fn from_code(code: u8, message: &str) -> Self {
+        match code {
+            0 => Self::Internal,
+            1 => Self::DeserializationFailed,
+            2 => Self::MissingTarget,
+            3 => Self::FutureTarget,
+            _ => Self::Unknown { code, message: String::from(message) },
+        }
+    }
+}

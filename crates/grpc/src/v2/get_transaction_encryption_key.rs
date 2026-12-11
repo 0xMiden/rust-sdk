@@ -12,14 +12,17 @@ impl RpcMethod for GetTransactionEncryptionKey {
 
     async fn execute(&self, client: &GrpcClient) -> Result<Self::Output, RpcError> {
         let response = client
-            .send_with_retry(RpcEndpoint::GetTransactionEncryptionKey, |mut rpc_api| async move {
-                rpc_api
-                    .v2
-                    .get_transaction_encryption_key(
-                        proto::node::v2::GetTransactionEncryptionKeyRequest {},
-                    )
-                    .await
-            })
+            .send_v2_with_retry(
+                RpcEndpoint::GetTransactionEncryptionKey,
+                |mut rpc_api| async move {
+                    rpc_api
+                        .v2
+                        .get_transaction_encryption_key(
+                            proto::node::v2::GetTransactionEncryptionKeyRequest {},
+                        )
+                        .await
+                },
+            )
             .await?;
 
         v1::GetTransactionEncryptionKey::decode(response.into_inner().key)

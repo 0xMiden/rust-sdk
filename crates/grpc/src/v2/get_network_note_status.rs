@@ -20,7 +20,7 @@ impl RpcMethod for GetNetworkNoteStatus {
         };
 
         let response = client
-            .send_with_retry(RpcEndpoint::GetNetworkNoteStatus, |mut rpc_api| {
+            .send_v2_with_retry(RpcEndpoint::GetNetworkNoteStatus, |mut rpc_api| {
                 let request = request.clone();
                 async move { rpc_api.v2.get_network_note_status(request).await }
             })

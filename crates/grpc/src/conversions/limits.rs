@@ -71,6 +71,30 @@ impl TryFrom<proto::node::v2::GetLimitsResponse> for crate::v2::LimitsResponse {
                 RpcEndpoint::GetNotesById,
                 "note_id",
             )?,
+            note_tags_limit: get_param(
+                &proto,
+                "LimitsResponse",
+                RpcEndpoint::SyncNotes,
+                "note_tag",
+            )?,
+            nullifiers_limit: get_param(
+                &proto,
+                "LimitsResponse",
+                RpcEndpoint::SyncNullifiers,
+                "nullifier_prefix",
+            )?,
+            account_ids_limit: get_param(
+                &proto,
+                "LimitsResponse",
+                RpcEndpoint::SyncTransactions,
+                "account_id",
+            )?,
+            transaction_ids_limit: get_param(
+                &proto,
+                "LimitsResponse",
+                RpcEndpoint::GetTransactionsById,
+                "transaction_id",
+            )?,
         })
     }
 }
@@ -92,21 +116,34 @@ mod tests {
             })
         ));
 
-        proto.endpoints.insert(
-            RpcEndpoint::GetNotesById.proto_name().into(),
-            proto::node::v2::EndpointLimits {
-                parameters: [(String::from("note_id"), 100)].into(),
-            },
-        );
+        for (endpoint, param, value) in [
+            (RpcEndpoint::GetNotesById, "note_id", 100),
+            (RpcEndpoint::SyncNotes, "note_tag", 1000),
+            (RpcEndpoint::SyncNullifiers, "nullifier_prefix", 1000),
+            (RpcEndpoint::SyncTransactions, "account_id", 1000),
+            (RpcEndpoint::GetTransactionsById, "transaction_id", 1000),
+        ] {
+            proto.endpoints.insert(
+                endpoint.proto_name().into(),
+                proto::node::v2::EndpointLimits {
+                    parameters: [(String::from(param), value)].into(),
+                },
+            );
+        }
+
         let limits = crate::v2::LimitsResponse::try_from(proto.clone()).unwrap();
         assert_eq!(limits.note_ids_limit, 100);
+        assert_eq!(limits.note_tags_limit, 1000);
+        assert_eq!(limits.nullifiers_limit, 1000);
+        assert_eq!(limits.account_ids_limit, 1000);
+        assert_eq!(limits.transaction_ids_limit, 1000);
 
         proto
             .endpoints
-            .get_mut(RpcEndpoint::GetNotesById.proto_name())
+            .get_mut(RpcEndpoint::GetTransactionsById.proto_name())
             .unwrap()
             .parameters
-            .insert("note_id".into(), 0);
+            .insert("transaction_id".into(), 0);
         let limits = crate::v2::LimitsResponse::try_from(proto);
         assert!(matches!(limits, Err(RpcConversionError::InvalidField(_))), "got {limits:?}");
     }

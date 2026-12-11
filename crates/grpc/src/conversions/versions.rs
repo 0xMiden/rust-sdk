@@ -37,6 +37,7 @@ copy_fields!(BlockSubscriptionResponse {
 });
 copy_fields!(ProofSubscriptionResponse { block_num, proof, proven_chain_tip });
 copy_fields!(CommittedNote { note, inclusion_proof });
+copy_fields!(ConsumedNoteRef { nullifier, note_id });
 copy_fields!(BlockRange { block_from, block_to });
 copy_fields!(EndpointLimits { parameters });
 copy_fields!(MempoolStats {
@@ -148,6 +149,59 @@ impl From<v2::SyncChainMmrResponse> for v1::SyncChainMmrResponse {
             block_header,
             block_signatures,
             protocol_config,
+        }
+    }
+}
+
+impl From<v2::NoteSyncAttachment> for v1::NoteSyncAttachment {
+    fn from(value: v2::NoteSyncAttachment) -> Self {
+        let v2::NoteSyncAttachment { scheme, payload } = value;
+        let payload = payload.map(|payload| match payload {
+            v2::note_sync_attachment::Payload::Value(word) => {
+                v1::note_sync_attachment::Payload::Value(word)
+            },
+            v2::note_sync_attachment::Payload::Commitment(word) => {
+                v1::note_sync_attachment::Payload::Commitment(word)
+            },
+        });
+        Self { scheme, payload }
+    }
+}
+
+impl From<v2::NoteSyncMetadata> for v1::NoteSyncMetadata {
+    fn from(value: v2::NoteSyncMetadata) -> Self {
+        let v2::NoteSyncMetadata {
+            sender,
+            note_type,
+            tag,
+            attachments,
+            version,
+        } = value;
+        Self {
+            sender,
+            note_type,
+            tag,
+            attachments: attachments.into_iter().map(Into::into).collect(),
+            version,
+        }
+    }
+}
+
+impl From<v2::TransactionRecord> for v1::TransactionRecord {
+    fn from(value: v2::TransactionRecord) -> Self {
+        let v2::TransactionRecord {
+            block_num,
+            header,
+            output_note_proofs,
+            consumed_note_refs,
+            transaction_index,
+        } = value;
+        Self {
+            block_num,
+            header,
+            output_note_proofs,
+            consumed_note_refs: consumed_note_refs.into_iter().map(Into::into).collect(),
+            transaction_index,
         }
     }
 }

@@ -9,6 +9,7 @@ mod encryption;
 mod limits;
 mod note;
 mod nullifier;
+pub(crate) use nullifier::nullifier_from_proto;
 mod status;
 mod storage_map;
 mod sync;

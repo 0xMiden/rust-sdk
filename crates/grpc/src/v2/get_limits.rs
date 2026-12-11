@@ -12,6 +12,14 @@ pub struct GetLimits;
 pub struct LimitsResponse {
     /// The maximum number of note IDs in one `GetNotesById` request.
     pub note_ids_limit: u32,
+    /// The maximum number of note tags in one `SyncNotes` request.
+    pub note_tags_limit: u32,
+    /// The maximum number of nullifier prefixes in one `SyncNullifiers` request.
+    pub nullifiers_limit: u32,
+    /// The maximum number of account IDs in one `SyncTransactions` request.
+    pub account_ids_limit: u32,
+    /// The maximum number of transaction IDs in one `GetTransactionsById` request.
+    pub transaction_ids_limit: u32,
 }
 
 impl RpcMethod for GetLimits {

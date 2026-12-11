@@ -70,6 +70,24 @@ let chain_mmr_info = client
     .await?;
 ```
 
+The `v2` sync and transaction-lookup endpoints (`SyncAccountVault`, `SyncAccountStorageMaps`, `SyncNotes`, `SyncNullifiers`, `SyncTransactions`, and `GetTransactionsById`) are server-streaming methods opened with `GrpcClient::subscribe`:
+
+```rust
+use futures::StreamExt;
+use miden_client_grpc::{Endpoint, GrpcClient, v2};
+use miden_protocol::block::BlockNumber;
+
+let client = GrpcClient::new(&Endpoint::testnet(), 10_000);
+let range = v2::SyncRange::new(None, BlockNumber::from(100u32));
+let mut stream = client
+    .subscribe(v2::SyncNullifiers::new(range, vec![0x1234]))
+    .await?;
+while let Some(update) = stream.next().await {
+    let update = update?;
+    println!("nullifier {} at block {}", update.nullifier.to_hex(), update.block_num);
+}
+```
+
 A node that does not serve the `miden.node.v2` API answers these calls with an `Unimplemented` status.
 
 ## Features

@@ -1,12 +1,15 @@
-use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 
 use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot, CodeWitness};
 use miden_protocol::code::ProcedureRoot;
+use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::smt::{
     Backend,
     BackendReader,
     LargeSmtForest,
+    LeafIndex,
     LineageId,
+    SMT_DEPTH,
     Smt,
     SmtForestUpdateBatch,
     TreeId,
@@ -20,9 +23,23 @@ use super::smt_forest::forest_error;
 /// [`CodeTree`] uses.
 const PRESENT_VALUE: Word = Word::new([Felt::ONE, Felt::ZERO, Felt::ZERO, Felt::ZERO]);
 
+/// Maximum number of procedure roots that one forest mutation batch applies.
+///
+/// Each mutation batch holds all updated inner nodes in memory until the backend applies it.
+/// Splitting large inserts into chunks bounds peak memory.
+const INSERT_CHUNK_SIZE: usize = 2_048;
+
 /// Returns the lineage identifier of the code tree.
 fn code_tree_lineage_id() -> LineageId {
     LineageId::new(Hasher::hash(b"miden-client:code-tree").as_bytes())
+}
+
+/// Builds a conflicting-roots error for the code tree.
+fn conflicting_roots(expected_root: CodeTreeRoot, actual_root: CodeTreeRoot) -> StoreError {
+    StoreError::MerkleStoreError(MerkleError::ConflictingRoots {
+        expected_root: expected_root.as_word(),
+        actual_root: actual_root.as_word(),
+    })
 }
 
 // CODE SMT FOREST
@@ -60,22 +77,40 @@ impl<B: BackendReader> CodeSmtForest<B> {
         }
     }
 
-    /// Returns a witness that proves the presence or absence of the procedure root in the code
-    /// tree.
-    pub fn get_procedure_witness(
+    /// Returns witnesses that prove the presence or absence of each procedure root against the code
+    /// tree with root `expected_root`.
+    ///
+    /// Returns the witnesses in the same order as `procedure_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the code
+    /// tree root does not equal `expected_root`.
+    pub fn get_code_witnesses(
         &self,
-        procedure_root: ProcedureRoot,
-    ) -> Result<CodeWitness, StoreError> {
+        expected_root: CodeTreeRoot,
+        procedure_roots: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, StoreError> {
+        let actual_root = self.code_tree_root();
+        if actual_root != expected_root {
+            return Err(conflicting_roots(expected_root, actual_root));
+        }
+
         let lineage = code_tree_lineage_id();
         let Some(version) = self.forest.latest_version(lineage) else {
-            return Ok(CodeTree::<Smt>::default().open(&procedure_root));
+            let empty_tree = CodeTree::<Smt>::default();
+            return Ok(procedure_roots.iter().map(|root| empty_tree.open(root)).collect());
         };
 
-        let proof = self
-            .forest
-            .open(TreeId::new(lineage, version), procedure_root.as_word())
-            .map_err(forest_error)?;
-        Ok(CodeWitness::new(proof))
+        let tree = TreeId::new(lineage, version);
+        procedure_roots
+            .iter()
+            .map(|procedure_root| {
+                let proof =
+                    self.forest.open(tree, procedure_root.as_word()).map_err(forest_error)?;
+                Ok(CodeWitness::new(proof))
+            })
+            .collect()
     }
 }
 
@@ -83,28 +118,67 @@ impl<B: Backend> CodeSmtForest<B> {
     // MUTATORS
     // --------------------------------------------------------------------------------------------
 
-    /// Inserts the procedure roots into the code tree, as one new version of the tree.
+    /// Inserts `procedure_roots` into the code tree and verifies that the resulting root equals
+    /// `expected_root`.
     ///
-    /// A procedure root that is already in the tree is left as it is.
+    /// A procedure root that is already in the code tree stays unchanged.
+    ///
+    /// This method splits large inputs into chunks of [`INSERT_CHUNK_SIZE`] roots to bound peak
+    /// memory. It checks `expected_root` before it applies the final chunk. If a multi-chunk insert
+    /// fails the root check, the backend already contains the earlier chunks. Callers must run this
+    /// method inside a transaction that rolls back on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the
+    /// resulting code tree root does not equal `expected_root`.
     pub fn insert_procedure_roots(
         &mut self,
         procedure_roots: &[ProcedureRoot],
+        expected_root: CodeTreeRoot,
     ) -> Result<(), StoreError> {
-        let procedure_roots: BTreeSet<ProcedureRoot> = procedure_roots.iter().copied().collect();
-        if procedure_roots.is_empty() {
+        let mut unique_roots = procedure_roots.to_vec();
+        // Sort by SMT leaf position so each chunk touches a contiguous leaf range and reuses upper
+        // subtrees across chunks.
+        unique_roots.sort_unstable_by_key(|root| {
+            (LeafIndex::<SMT_DEPTH>::from(root.as_word()).position(), *root)
+        });
+        unique_roots.dedup();
+
+        if unique_roots.is_empty() {
+            let actual_root = self.code_tree_root();
+            if actual_root != expected_root {
+                return Err(conflicting_roots(expected_root, actual_root));
+            }
             return Ok(());
         }
 
-        let mut batch = SmtForestUpdateBatch::empty();
-        let operations = batch.operations(code_tree_lineage_id());
-        for procedure_root in procedure_roots {
-            operations.add_insert(procedure_root.as_word(), PRESENT_VALUE);
-        }
+        let lineage = code_tree_lineage_id();
+        let mut chunks = unique_roots.chunks(INSERT_CHUNK_SIZE).peekable();
+        while let Some(chunk) = chunks.next() {
+            let mut batch = SmtForestUpdateBatch::empty();
+            let operations = batch.operations(lineage);
+            for procedure_root in chunk {
+                operations.add_insert(procedure_root.as_word(), PRESENT_VALUE);
+            }
 
-        let new_version = self.forest.latest_version(code_tree_lineage_id()).map_or(0, |v| v + 1);
-        let mutations =
-            self.forest.compute_forest_mutations(new_version, batch).map_err(forest_error)?;
-        self.forest.apply_mutations(mutations).map_err(forest_error)?;
+            let new_version = self.forest.latest_version(lineage).map_or(0, |v| v + 1);
+            let mutations =
+                self.forest.compute_forest_mutations(new_version, batch).map_err(forest_error)?;
+
+            if chunks.peek().is_none() {
+                let actual_root =
+                    mutations.roots().find(|root| root.lineage() == lineage).map_or_else(
+                        || self.code_tree_root(),
+                        |root| CodeTreeRoot::from_raw(root.root()),
+                    );
+                if actual_root != expected_root {
+                    return Err(conflicting_roots(expected_root, actual_root));
+                }
+            }
+
+            self.forest.apply_mutations(mutations).map_err(forest_error)?;
+        }
 
         Ok(())
     }
@@ -115,6 +189,7 @@ impl<B: Backend> CodeSmtForest<B> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use miden_protocol::crypto::merkle::smt::ForestInMemoryBackend;
@@ -138,17 +213,33 @@ mod tests {
         roots
     }
 
+    fn synthetic_procedure_root(index: u64) -> ProcedureRoot {
+        ProcedureRoot::from_raw(Hasher::hash(&index.to_le_bytes()))
+    }
+
     #[test]
     fn empty_forest_matches_empty_code_tree() {
         let code_smt_forest = code_smt_forest();
         let code_tree = CodeTree::<Smt>::default();
+        let empty_root = code_tree.root();
         let absent_procedure_root = ProcedureRoot::from_raw(Word::from([1u32, 2, 3, 4]));
+        let wrong_root = CodeTreeRoot::from_raw(Word::from([9u32, 9, 9, 9]));
 
-        assert_eq!(code_smt_forest.code_tree_root(), code_tree.root());
+        assert_eq!(code_smt_forest.code_tree_root(), empty_root);
         assert_eq!(
-            code_smt_forest.get_procedure_witness(absent_procedure_root).unwrap(),
-            code_tree.open(&absent_procedure_root)
+            code_smt_forest
+                .get_code_witnesses(empty_root, &[absent_procedure_root])
+                .unwrap(),
+            vec![code_tree.open(&absent_procedure_root)]
         );
+        assert!(code_smt_forest.get_code_witnesses(empty_root, &[]).unwrap().is_empty());
+        assert!(matches!(
+            code_smt_forest.get_code_witnesses(wrong_root, &[absent_procedure_root]),
+            Err(StoreError::MerkleStoreError(MerkleError::ConflictingRoots {
+                expected_root,
+                actual_root,
+            })) if expected_root == wrong_root.as_word() && actual_root == empty_root.as_word()
+        ));
     }
 
     /// The forest must produce the same root and witnesses as the protocol's code tree, since both
@@ -159,36 +250,110 @@ mod tests {
         let standards = StandardsLib::default();
         let mut code_smt_forest = code_smt_forest();
 
+        let protocol_roots = procedure_roots(&[protocol.mast_forest()]);
+        let protocol_tree = CodeTree::with_entries(protocol_roots.iter().copied()).unwrap();
         code_smt_forest
-            .insert_procedure_roots(&procedure_roots(&[protocol.mast_forest()]))
-            .unwrap();
-        code_smt_forest
-            .insert_procedure_roots(&procedure_roots(&[standards.mast_forest()]))
+            .insert_procedure_roots(&protocol_roots, protocol_tree.root())
             .unwrap();
 
-        let roots = procedure_roots(&[protocol.mast_forest(), standards.mast_forest()]);
-        let code_tree = CodeTree::with_entries(roots.iter().copied()).unwrap();
+        let all_roots = procedure_roots(&[protocol.mast_forest(), standards.mast_forest()]);
+        let code_tree = CodeTree::with_entries(all_roots.iter().copied()).unwrap();
+        code_smt_forest
+            .insert_procedure_roots(&procedure_roots(&[standards.mast_forest()]), code_tree.root())
+            .unwrap();
         assert_eq!(code_smt_forest.code_tree_root(), code_tree.root());
 
-        let present = roots[0];
+        let present = all_roots[0];
         let absent = ProcedureRoot::from_raw(Word::from([1u32, 2, 3, 4]));
-        for procedure_root in [present, absent] {
-            assert_eq!(
-                code_smt_forest.get_procedure_witness(procedure_root).unwrap(),
-                code_tree.open(&procedure_root)
-            );
-        }
+        let requested = [present, absent, present];
+        let witnesses = code_smt_forest.get_code_witnesses(code_tree.root(), &requested).unwrap();
+        let expected: Vec<CodeWitness> =
+            requested.iter().map(|root| code_tree.open(root)).collect();
+        assert_eq!(witnesses, expected);
+
+        let wrong_root = protocol_tree.root();
+        assert_ne!(wrong_root, code_tree.root());
+        assert!(matches!(
+            code_smt_forest.get_code_witnesses(wrong_root, &[present]),
+            Err(StoreError::MerkleStoreError(MerkleError::ConflictingRoots {
+                expected_root,
+                actual_root,
+            })) if expected_root == wrong_root.as_word() && actual_root == code_tree.root().as_word()
+        ));
     }
 
     #[test]
     fn inserting_the_same_procedure_roots_twice_keeps_the_root() {
         let roots = procedure_roots(&[ProtocolLib::default().mast_forest()]);
+        let expected_root = CodeTree::with_entries(roots.iter().copied()).unwrap().root();
+        let wrong_root = CodeTreeRoot::from_raw(Word::from([9u32, 9, 9, 9]));
         let mut code_smt_forest = code_smt_forest();
 
-        code_smt_forest.insert_procedure_roots(&roots).unwrap();
-        let root = code_smt_forest.code_tree_root();
-        code_smt_forest.insert_procedure_roots(&roots).unwrap();
+        code_smt_forest.insert_procedure_roots(&roots, expected_root).unwrap();
+        code_smt_forest.insert_procedure_roots(&roots, expected_root).unwrap();
+        code_smt_forest.insert_procedure_roots(&[], expected_root).unwrap();
 
-        assert_eq!(code_smt_forest.code_tree_root(), root);
+        assert_eq!(code_smt_forest.code_tree_root(), expected_root);
+        assert!(matches!(
+            code_smt_forest.insert_procedure_roots(&[], wrong_root),
+            Err(StoreError::MerkleStoreError(MerkleError::ConflictingRoots { .. }))
+        ));
+    }
+
+    #[test]
+    fn mismatched_root_rejects_single_chunk_insert_without_modifying_forest() {
+        let protocol = ProtocolLib::default();
+        let standards = StandardsLib::default();
+        let mut code_smt_forest = code_smt_forest();
+
+        let protocol_roots = procedure_roots(&[protocol.mast_forest()]);
+        let protocol_root = CodeTree::with_entries(protocol_roots.iter().copied()).unwrap().root();
+        code_smt_forest.insert_procedure_roots(&protocol_roots, protocol_root).unwrap();
+
+        let all_roots = procedure_roots(&[protocol.mast_forest(), standards.mast_forest()]);
+        let combined_root = CodeTree::with_entries(all_roots.iter().copied()).unwrap().root();
+        assert_ne!(combined_root, protocol_root);
+
+        let err = code_smt_forest
+            .insert_procedure_roots(&procedure_roots(&[standards.mast_forest()]), protocol_root)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::MerkleStoreError(MerkleError::ConflictingRoots {
+                expected_root,
+                actual_root,
+            }) if expected_root == protocol_root.as_word() && actual_root == combined_root.as_word()
+        ));
+        assert_eq!(code_smt_forest.code_tree_root(), protocol_root);
+    }
+
+    #[test]
+    fn chunked_insert_matches_code_tree() {
+        let mut roots: Vec<ProcedureRoot> =
+            (0..(INSERT_CHUNK_SIZE as u64 + 64)).map(synthetic_procedure_root).collect();
+        let first_tree = CodeTree::with_entries(roots.iter().copied()).unwrap();
+
+        let mut code_smt_forest = code_smt_forest();
+        code_smt_forest.insert_procedure_roots(&roots, first_tree.root()).unwrap();
+        assert_eq!(code_smt_forest.code_tree_root(), first_tree.root());
+
+        // A second multi-chunk insert mixes already-present roots with new roots.
+        let extra_roots: Vec<ProcedureRoot> = ((roots.len() as u64)..(roots.len() as u64 + 32))
+            .map(synthetic_procedure_root)
+            .collect();
+        roots.extend(extra_roots);
+        let second_tree = CodeTree::with_entries(roots.iter().copied()).unwrap();
+        code_smt_forest.insert_procedure_roots(&roots, second_tree.root()).unwrap();
+        assert_eq!(code_smt_forest.code_tree_root(), second_tree.root());
+
+        let query = [
+            roots[0],
+            roots[INSERT_CHUNK_SIZE],
+            *roots.last().unwrap(),
+            synthetic_procedure_root(u64::MAX),
+        ];
+        let witnesses = code_smt_forest.get_code_witnesses(second_tree.root(), &query).unwrap();
+        let expected: Vec<CodeWitness> = query.iter().map(|root| second_tree.open(root)).collect();
+        assert_eq!(witnesses, expected);
     }
 }

@@ -672,19 +672,24 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn insert_procedures(&self, procedures: Vec<Arc<MastForest>>) -> Result<(), StoreError> {
+    async fn insert_procedures(
+        &self,
+        procedures: Vec<Arc<MastForest>>,
+        expected_root: CodeTreeRoot,
+    ) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| {
-            with_write_tx(conn, |tx| SqliteStore::write_procedures(tx, &procedures))
+            with_write_tx(conn, |tx| SqliteStore::write_procedures(tx, &procedures, expected_root))
         })
         .await
     }
 
-    async fn get_procedure_witness(
+    async fn get_code_witnesses(
         &self,
-        procedure_root: ProcedureRoot,
-    ) -> Result<CodeWitness, StoreError> {
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
+    ) -> Result<Vec<CodeWitness>, StoreError> {
         self.interact_with_connection(move |conn| {
-            SqliteStore::query_procedure_witness(conn, procedure_root)
+            SqliteStore::query_code_witnesses(conn, code_tree_root, &procedure_roots)
         })
         .await
     }

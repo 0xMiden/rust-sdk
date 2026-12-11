@@ -661,12 +661,27 @@ pub trait Store: Send + Sync {
     // CODE REGISTRY
     // --------------------------------------------------------------------------------------------
 
-    /// Adds the procedures of all MAST forests to the code registry and to the code tree.
+    /// Adds the procedures of canonical on-chain MAST forests to the code registry and to the code
+    /// tree, and verifies that the updated code tree root equals `expected_root`.
     ///
-    /// The registry and the code tree are updated together. If one forest fails, no forest is
-    /// added. A procedure that is already registered keeps the forest that it was first registered
-    /// with.
-    async fn insert_procedures(&self, procedures: Vec<Arc<MastForest>>) -> Result<(), StoreError>;
+    /// The store updates the code registry and the code tree together. If the resulting root does
+    /// not equal `expected_root` or if a write fails, the store rolls back all changes.
+    ///
+    /// Callers must pass only procedures that are committed on-chain. Passing unregistered local
+    /// procedures causes the code tree to diverge from the chain.
+    ///
+    /// A procedure that is already registered keeps the MAST forest that first registered it. The
+    /// store does not save a MAST forest whose procedures are all already registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the
+    /// resulting code tree root does not equal `expected_root`.
+    async fn insert_procedures(
+        &self,
+        procedures: Vec<Arc<MastForest>>,
+        expected_root: CodeTreeRoot,
+    ) -> Result<(), StoreError>;
 
     /// Returns the MAST forest that holds the procedure, or `None` if the procedure is not
     /// registered.
@@ -675,11 +690,20 @@ pub trait Store: Send + Sync {
         procedure_root: ProcedureRoot,
     ) -> Result<Option<Arc<MastForest>>, StoreError>;
 
-    /// Returns a witness that proves the presence or absence of the procedure in the code tree.
-    async fn get_procedure_witness(
+    /// Returns witnesses that prove the presence or absence of each procedure in `procedure_roots`
+    /// against the code tree with root `code_tree_root`.
+    ///
+    /// Returns the witnesses in the same order as `procedure_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the
+    /// stored code tree root does not equal `code_tree_root`.
+    async fn get_code_witnesses(
         &self,
-        procedure_root: ProcedureRoot,
-    ) -> Result<CodeWitness, StoreError>;
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
+    ) -> Result<Vec<CodeWitness>, StoreError>;
 
     /// Returns the root of the code tree.
     async fn get_code_tree_root(&self) -> Result<CodeTreeRoot, StoreError>;

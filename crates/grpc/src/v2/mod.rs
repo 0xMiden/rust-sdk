@@ -33,3 +33,6 @@ pub use sync_chain_mmr::SyncChainMmr;
 
 // TODO: Move this type to a module that `v1` and `v2` share.
 pub use crate::v1::BlockHeaderResponse;
+
+#[cfg(test)]
+mod tests;

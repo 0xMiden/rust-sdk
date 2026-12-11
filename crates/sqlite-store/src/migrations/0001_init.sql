@@ -290,12 +290,14 @@ CREATE TABLE addresses (
 
 CREATE INDEX idx_addresses_account_id ON addresses(account_id);
 
--- ── Account SMT forest ───────────────────────────────────────────────────
+-- ── SMT forest ───────────────────────────────────────────────────────────
 
--- Latest tree metadata per lineage (one lineage per account vault and per storage map slot).
+-- Latest tree metadata per lineage. There is one lineage per account vault, one per storage map
+-- slot, and one for the code tree. The version of an account lineage is the forest revision that
+-- produced it. The version of the code tree increases by one for each mutation.
 CREATE TABLE forest_trees (
     lineage     BLOB NOT NULL,     -- 32-byte lineage identifier
-    version     INTEGER NOT NULL,  -- latest tree version (forest revision that produced it)
+    version     INTEGER NOT NULL,  -- latest tree version
     root        BLOB NOT NULL,     -- serialized root word of the latest tree
     entry_count INTEGER NOT NULL,  -- number of key-value entries in the latest tree
 
@@ -320,7 +322,8 @@ CREATE INDEX idx_forest_entries_leaf ON forest_entries(lineage, leaf_position, k
 -- Inner nodes of the latest tree of each lineage, packed as 8-level subtree blobs (the same
 -- layout as miden-crypto's persistent forest backend). A subtree rooted at depth D stores the
 -- inner nodes at depths D..D+7; valid root depths are 0, 8, ..., 56. Only non-empty subtrees
--- are stored.
+-- are stored. The table has a rowid because key lookups in a WITHOUT ROWID table are slow when the
+-- rows hold large blobs.
 CREATE TABLE forest_subtrees (
     lineage  BLOB NOT NULL,     -- lineage the subtree belongs to
     depth    INTEGER NOT NULL,  -- depth of the subtree root
@@ -328,11 +331,11 @@ CREATE TABLE forest_subtrees (
     data     BLOB NOT NULL,     -- serialized subtree (bitmap plus non-empty child hashes)
 
     PRIMARY KEY (lineage, depth, position)
-) WITHOUT ROWID, STRICT;
+) STRICT;
 
--- Global counter for forest version numbers. It has a single row (id = 0); every forest
--- mutation atomically takes the next value, so committed versions always increase and are
--- never reused.
+-- Global counter for the version numbers of account lineages. It has a single row (id = 0); every
+-- mutation of an account lineage atomically takes the next value, so committed versions always
+-- increase and are never reused. The code tree does not use this counter.
 CREATE TABLE forest_revision (
     id           INTEGER NOT NULL CHECK (id = 0),
     next_version INTEGER NOT NULL,
@@ -360,3 +363,24 @@ CREATE INDEX idx_pswap_lineages_creator_account_id ON pswap_lineages(creator_acc
 
 -- The client resolves the tip of an active lineage only. Two active lineages cannot share a tip.
 CREATE UNIQUE INDEX idx_pswap_lineages_active_tip ON pswap_lineages(current_tip_note_id) WHERE state = 0;
+
+-- ── Code registry ────────────────────────────────────────────────────────
+
+-- The MAST forests of the code registry. The table holds each forest once, also when the forest
+-- has many procedures. The table has a rowid because key lookups in a WITHOUT ROWID table are slow
+-- when the rows hold large blobs.
+CREATE TABLE code_mast_forests (
+    commitment BLOB NOT NULL,  -- MastForest::commitment()
+    mast       BLOB NOT NULL,  -- serialized MastForest
+
+    PRIMARY KEY (commitment)
+) STRICT;
+
+-- The procedures of the code registry and the forest that holds each one.
+CREATE TABLE code_procedures (
+    procedure_root BLOB NOT NULL,  -- serialized procedure root
+    commitment     BLOB NOT NULL,  -- commitment of the forest that holds the procedure
+
+    PRIMARY KEY (procedure_root),
+    FOREIGN KEY (commitment) REFERENCES code_mast_forests(commitment)
+) WITHOUT ROWID, STRICT;

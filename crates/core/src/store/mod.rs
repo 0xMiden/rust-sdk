@@ -13,6 +13,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use miden_protocol::account::{
@@ -30,14 +31,16 @@ use miden_protocol::account::{
 use miden_protocol::address::Address;
 use miden_protocol::asset::{Asset, AssetId, AssetVault, AssetWitness};
 use miden_protocol::block::account_tree::AccountWitness;
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrPeaks, PartialMmr};
 use miden_protocol::errors::AccountError;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag, Nullifier};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{TransactionId, TransactionLogs};
-use miden_protocol::{Felt, Word};
+use miden_protocol::{Felt, MastForest, Word};
 
 use crate::errors::StoreError;
 use crate::note_transport::NoteTransportSyncState;
@@ -75,6 +78,9 @@ pub use note_record::{
 
 mod note_updates;
 pub use note_updates::{InputNoteUpdate, NoteUpdateType, NoteUpdates, OutputNoteUpdate};
+
+mod code_smt_forest;
+pub use code_smt_forest::CodeSmtForest;
 
 mod smt_forest;
 pub use smt_forest::{AccountSmtForest, AccountUpdate};
@@ -651,6 +657,56 @@ pub trait Store: Send + Sync {
     /// methods must use the same encoding, so that [`Store::get_protocol_config`] can read the
     /// configurations from both sources.
     async fn insert_protocol_config(&self, config: &ProtocolConfig) -> Result<(), StoreError>;
+
+    // CODE REGISTRY
+    // --------------------------------------------------------------------------------------------
+
+    /// Adds the procedures of canonical on-chain MAST forests to the code registry and to the code
+    /// tree, and verifies that the updated code tree root equals `expected_root`.
+    ///
+    /// The store updates the code registry and the code tree together. If the resulting root does
+    /// not equal `expected_root` or if a write fails, the store rolls back all changes.
+    ///
+    /// Callers must pass only procedures that are committed on-chain. Passing unregistered local
+    /// procedures causes the code tree to diverge from the chain.
+    ///
+    /// A procedure that is already registered keeps the MAST forest that first registered it. The
+    /// store does not save a MAST forest whose procedures are all already registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the
+    /// resulting code tree root does not equal `expected_root`.
+    async fn insert_procedures(
+        &self,
+        procedures: Vec<Arc<MastForest>>,
+        expected_root: CodeTreeRoot,
+    ) -> Result<(), StoreError>;
+
+    /// Returns the MAST forest that holds the procedure, or `None` if the procedure is not
+    /// registered.
+    async fn get_procedure(
+        &self,
+        procedure_root: ProcedureRoot,
+    ) -> Result<Option<Arc<MastForest>>, StoreError>;
+
+    /// Returns witnesses that prove the presence or absence of each procedure in `procedure_roots`
+    /// against the code tree with root `code_tree_root`.
+    ///
+    /// Returns the witnesses in the same order as `procedure_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the
+    /// stored code tree root does not equal `code_tree_root`.
+    async fn get_code_witnesses(
+        &self,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
+    ) -> Result<Vec<CodeWitness>, StoreError>;
+
+    /// Returns the root of the code tree.
+    async fn get_code_tree_root(&self) -> Result<CodeTreeRoot, StoreError>;
 
     // RPC LIMITS
     // --------------------------------------------------------------------------------------------

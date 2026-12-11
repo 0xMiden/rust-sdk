@@ -33,7 +33,7 @@ use tonic::Status;
 use crate::generated::{self as proto};
 use crate::node_errors::{parse_node_error, parse_status_error};
 use crate::rpc_stream_method::{boxed, validate_items};
-use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1};
+use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1, v2};
 
 mod api_client;
 mod retry;
@@ -68,6 +68,8 @@ pub struct GrpcClient {
     timeout_ms: u64,
     /// Cached RPC limits fetched from the node.
     limits: RwLock<Option<RpcLimits>>,
+    /// Cached limits of the `miden.node.v2` API, fetched from the node.
+    v2_limits: RwLock<Option<v2::LimitsResponse>>,
     /// Maximum number of retry attempts for rate-limited or transiently unavailable requests.
     max_retries: u32,
     /// Fallback retry interval in milliseconds when no `retry-after` header is present.
@@ -125,6 +127,7 @@ impl GrpcClient {
             endpoint: endpoint.to_string(),
             timeout_ms,
             limits: RwLock::new(None),
+            v2_limits: RwLock::new(None),
             max_retries: retry::DEFAULT_MAX_RETRIES,
             retry_interval_ms: retry::DEFAULT_RETRY_INTERVAL_MS,
             bearer_token: None,
@@ -323,6 +326,18 @@ impl GrpcClient {
             .map_err(|status| self.rpc_error_from_status(RpcEndpoint::Status, status))
             .map(tonic::Response::into_inner)
             .and_then(RpcStatusInfo::try_from)
+    }
+
+    /// Returns the limits of the `miden.node.v2` API. The first call fetches them with
+    /// [`v2::GetLimits`], and later calls return the cached value.
+    pub(crate) async fn get_v2_limits(&self) -> Result<v2::LimitsResponse, RpcError> {
+        if let Some(limits) = *self.v2_limits.read() {
+            return Ok(limits);
+        }
+
+        let limits = self.call(v2::GetLimits).await?;
+        self.v2_limits.write().replace(limits);
+        Ok(limits)
     }
 }
 

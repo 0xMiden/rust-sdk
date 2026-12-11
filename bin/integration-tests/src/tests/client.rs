@@ -33,7 +33,15 @@ use miden_client::rpc::domain::account::{
     StorageMapFetch,
     VaultFetch,
 };
-use miden_client::rpc::{AddTransactionError, EndpointError, GrpcClient, NodeRpcClient};
+use miden_client::rpc::domain::sync::SyncTarget;
+use miden_client::rpc::{
+    AddTransactionError,
+    EndpointError,
+    GrpcClient,
+    GrpcError,
+    NodeRpcClient,
+    RpcError,
+};
 use miden_client::store::{
     InputNoteRecord,
     InputNoteState,
@@ -55,6 +63,7 @@ use miden_client::transaction::{
     TransactionWitness,
 };
 use miden_client::{ClientError, Felt, Word};
+use miden_client_grpc::v2;
 use miden_client_sqlite_store::SqliteStore;
 use rand::Rng;
 use tracing::info;
@@ -583,6 +592,59 @@ pub async fn test_subscribe_proofs(client_config: ClientConfig) -> Result<()> {
 
     let (_, expected_proof) = grpc.get_block_by_number(block_from, true).await?;
     assert_eq!(Some(item.proof), expected_proof);
+
+    Ok(())
+}
+
+/// Verifies that the `miden.node.v2` API syncs the chain MMR up to an explicit block, rejects a
+/// block above the chain tip, and agrees with the `miden.node.v1` API on the shared endpoints.
+pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
+    client_config: ClientConfig,
+) -> Result<()> {
+    let grpc = GrpcClient::new(&client_config.rpc_endpoint, client_config.rpc_timeout_ms);
+
+    let status = grpc.call(v2::Status).await?;
+    let chain_tip = BlockNumber::from(status.chain_tip);
+    // A block below the chain tip shows that the node does not select the block.
+    let target = chain_tip.parent().unwrap_or(chain_tip);
+
+    let sync = |target_block_num| {
+        grpc.call(v2::SyncChainMmr {
+            current_block_height: BlockNumber::GENESIS,
+            upper_bound: SyncTarget::CommittedChainTip,
+            target_block_num,
+        })
+    };
+
+    let info = sync(Some(target)).await?;
+    assert_eq!(info.block_from, BlockNumber::GENESIS);
+    assert_eq!(info.block_to, target);
+    assert!(info.protocol_config.is_some(), "a sync from genesis returns the configuration");
+
+    let (expected_header, _) = grpc.get_block_header_by_number(Some(target), false).await?;
+    assert_eq!(info.block_header.commitment(), expected_header.commitment());
+    let header = grpc
+        .call(v2::GetBlockHeaderByNumber {
+            block_num: Some(target),
+            include_mmr_proof: true,
+            include_protocol_config: false,
+        })
+        .await?;
+    assert_eq!(header.block_header.commitment(), expected_header.commitment());
+    assert!(header.mmr_proof.is_some());
+
+    // Without an explicit block, the node syncs up to the chain tip.
+    let info = sync(None).await?;
+    assert!(info.block_to >= chain_tip);
+
+    let above_tip = BlockNumber::from(info.block_to.as_u32() + 1_000_000);
+    assert_matches!(
+        sync(Some(above_tip)).await.map(|_| ()),
+        Err(RpcError::RequestError { error_kind: GrpcError::OutOfRange, .. })
+    );
+
+    let limits = grpc.call(v2::GetLimits).await?;
+    assert_eq!(limits.note_ids_limit, grpc.get_rpc_limits().await?.note_ids_limit);
 
     Ok(())
 }

@@ -160,8 +160,8 @@ async fn cosigners_converge_after_a_proposal_from_each() {
 
     // The cosigners swap roles. The requester proposes the next transaction from the state that its
     // sync gets from Guardian, and the proposer asks Guardian to execute it.
-    requester.sync_state().await.unwrap();
     let second_note = request_funds(requester.account_id()).await;
+    requester.sync_state().await.unwrap();
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
     execute_proposal(&proposer, &summary).await;
@@ -263,6 +263,7 @@ async fn a_wallet_shaped_account_transacts_from_either_key() {
 
     // The cold key proposes the next transaction, and Guardian executes it.
     let second_note = request_funds(requester.account_id()).await;
+    requester.sync_state().await.unwrap();
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
     execute_proposal(&requester, &summary).await;
@@ -436,8 +437,8 @@ async fn a_cosigner_catches_up_on_two_executions_in_one_sync() {
     execute_proposal(&requester, &summary).await;
 
     // The requester proposes and executes a second transaction while the proposer does not sync.
-    requester.sync_state().await.unwrap();
     let second_note = request_funds(requester.account_id()).await;
+    requester.sync_state().await.unwrap();
     let request = consume_note_request(&requester, &second_note).await.build().unwrap();
     let summary = requester.propose_transaction(request).await.unwrap();
     execute_proposal(&requester, &summary).await;
@@ -566,8 +567,8 @@ struct Cosigners {
     _dirs: [TempDir; 2],
 }
 
-/// Creates the account, builds a `GuardedClient` for each cosigner, syncs both, and funds the
-/// account with a note on the chain.
+/// Creates the account, builds a `GuardedClient` for each cosigner, funds the account with a note
+/// on the chain, and syncs both.
 async fn setup() -> Cosigners {
     setup_with(AuthSchemeId::Falcon512Poseidon2).await
 }
@@ -611,10 +612,9 @@ async fn setup_account(
         .open(account_id)
         .await
         .unwrap();
+    let funding_note = request_funds(account_id).await;
     proposer.sync_state().await.unwrap();
     requester.sync_state().await.unwrap();
-
-    let funding_note = request_funds(account_id).await;
     Cosigners {
         proposer,
         requester,
@@ -655,6 +655,9 @@ async fn guarded_account(
 
 /// Returns a builder for a reproducible request that consumes `note` as unauthenticated and pays
 /// the fee in the native asset.
+///
+/// The request binds the sync height of `proposer`, and paying the fee through the fee manager
+/// makes the transaction expire 20 blocks after it. Sync right before building the request.
 async fn consume_note_request(
     proposer: &GuardedClient<FilesystemKeyStore>,
     note: &Note,

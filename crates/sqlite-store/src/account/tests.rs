@@ -88,10 +88,12 @@ async fn get_account_uses_one_snapshot_during_concurrent_updates() -> anyhow::Re
                     .expect("writer must release the account read");
             }
             Authorization::Allow
-        }));
+        }))
+        .into_store_error()?;
 
         let record = SqliteStore::get_account(conn, account_id);
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .into_store_error()?;
         record
     });
     let writer = async {

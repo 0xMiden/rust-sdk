@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountHeader, AccountId, StorageSlotType};
 use miden_protocol::block::account_tree::{AccountIdKey, AccountWitness};
-use miden_protocol::block::{BlockHeader, BlockNumber, ValidatorConfig};
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrDelta, PartialMmr};
 use miden_protocol::note::{NoteId, NoteTag, Nullifier};
@@ -74,7 +74,8 @@ struct FetchedSyncData {
     /// Blocks with matching notes that the client is interested in, each note carrying its
     /// attachments and, for a fetched public note, its body.
     note_blocks: Vec<ResolvedSyncNotesBlock>,
-    /// Transaction records for the synced range, as returned by `sync_transactions`.
+    /// Transaction records for the synced range, as returned by `sync_transactions`, sorted in
+    /// commit order.
     transactions: Vec<RpcTransactionRecord>,
     /// The protocol configuration active at the chain tip. The node sends it when the sync starts
     /// at genesis, or when the starting block and the chain tip commit to different configurations.
@@ -201,9 +202,6 @@ pub struct StateSync {
     /// If true, queries the node for consumption of tracked unspent-note nullifiers each sync and
     /// discards local transactions whose inputs were nullified.
     sync_nullifiers: bool,
-    /// The validator set and quorum that the chain tip block header must be signed by. A sync
-    /// validates every `sync_chain_mmr` response against it.
-    validator_config: ValidatorConfig,
 }
 
 impl StateSync {
@@ -217,12 +215,10 @@ impl StateSync {
     /// * `rpc_api` - The RPC client used to communicate with the node.
     /// * `note_screener` - The note screener used to check the relevance of notes.
     /// * `tx_discard_delta` - Number of blocks after which pending transactions are discarded.
-    /// * `validator_config` - The validator set and quorum the chain tip header must be signed by.
     pub fn new(
         rpc_api: Arc<dyn NodeRpcClient>,
         note_screener: Arc<dyn OnNoteReceived>,
         tx_discard_delta: Option<u32>,
-        validator_config: ValidatorConfig,
     ) -> Self {
         Self {
             rpc_api,
@@ -230,7 +226,6 @@ impl StateSync {
             note_observers: Vec::new(),
             tx_discard_delta,
             sync_nullifiers: true,
-            validator_config,
         }
     }
 
@@ -282,6 +277,9 @@ impl StateSync {
     /// mutable reference so callers can keep it in memory across syncs; it is only modified once
     /// every check has passed.
     ///
+    /// `current_block_header` is the header of the block that `current_partial_mmr` is at. The
+    /// caller must trust this header, see [`Self::fetch_state`].
+    ///
     /// During the sync process, the following steps are performed:
     /// 1. Fetch sync data from the node (MMR delta, note inclusions, transactions).
     /// 2. Update account states (fetch updated public accounts, flag mismatched private ones).
@@ -298,12 +296,11 @@ impl StateSync {
     /// [`Self::fetch_nullifiers`] and 7 [`Self::build_update`]; each can be driven separately.
     pub async fn sync_state(
         &self,
+        current_block_header: &BlockHeader,
         current_partial_mmr: &mut PartialMmr,
         input: StateSyncInput,
     ) -> Result<StateSyncUpdate, ClientError> {
-        let block_num = block_num_from_forest(current_partial_mmr)?;
-
-        let mut chain_sync_data = self.fetch_state(block_num, input).await?;
+        let mut chain_sync_data = self.fetch_state(current_block_header, input).await?;
         self.derive_state_updates(&mut chain_sync_data).await?;
         self.fetch_nullifiers(&mut chain_sync_data).await?;
 
@@ -315,8 +312,13 @@ impl StateSync {
         Ok(update)
     }
 
-    /// Fetches the node's view of everything that changed since `block_from`: the MMR delta, the
-    /// note inclusions, the transactions, and the account states.
+    /// Fetches the node's view of everything that changed since the block of
+    /// `current_block_header`: the MMR delta, the note inclusions, the transactions, and the
+    /// account states.
+    ///
+    /// The caller must trust `current_block_header`. Its validator configuration must sign the
+    /// chain tip block header. If the node reports no new blocks, the header that the node returns
+    /// must be `current_block_header`.
     ///
     /// Every node call that does not depend on note screening happens here, so a caller can run
     /// this concurrently with another sync's fetch. Interpreting the response is
@@ -325,9 +327,10 @@ impl StateSync {
     /// and check nullifiers once across all of them.
     pub async fn fetch_state(
         &self,
-        block_from: BlockNumber,
+        current_block_header: &BlockHeader,
         input: StateSyncInput,
     ) -> Result<ChainSyncData, ClientError> {
+        let block_from = current_block_header.block_num();
         let StateSyncInput {
             accounts,
             note_tags,
@@ -343,7 +346,8 @@ impl StateSync {
         let transaction_updates = TransactionUpdateTracker::new(uncommitted_transactions);
         let mut account_updates = AccountUpdateTracker::default();
 
-        let Some(sync_data) = self.fetch_sync_data(block_from, &account_ids, &note_tags).await?
+        let Some(sync_data) =
+            self.fetch_sync_data(current_block_header, &account_ids, &note_tags).await?
         else {
             // No progress — already at the tip.
             return Ok(ChainSyncData {
@@ -627,10 +631,12 @@ impl StateSync {
     /// Returns `None` when the client is already at the chain tip (no progress).
     async fn fetch_sync_data(
         &self,
-        current_block_num: BlockNumber,
+        current_block_header: &BlockHeader,
         account_ids: &[AccountId],
         note_tags: &Arc<BTreeSet<NoteTag>>,
     ) -> Result<Option<FetchedSyncData>, ClientError> {
+        let current_block_num = current_block_header.block_num();
+
         // Step 1: Fetch the MMR delta and chain tip header.
         let chain_mmr_info = self
             .rpc_api
@@ -638,12 +644,8 @@ impl StateSync {
             .await?;
         let chain_tip = chain_mmr_info.block_to;
 
-        // Validate the response covers the range we requested and is signed by the validator set.
-        Self::validate_chain_mmr_response(
-            &chain_mmr_info,
-            current_block_num,
-            &self.validator_config,
-        )?;
+        // Validate that the response covers the requested range and that its header is authentic.
+        Self::validate_chain_mmr_response(&chain_mmr_info, current_block_header)?;
 
         // No progress — already at the tip.
         if chain_tip == current_block_num {
@@ -659,7 +661,7 @@ impl StateSync {
 
         // Steps 2 and 3: note inclusions and transaction records are independent given the chain
         // tip, so both are driven concurrently and the first failure aborts the pass.
-        let (note_blocks, transaction_records) = futures::try_join!(
+        let (note_blocks, mut transaction_records) = futures::try_join!(
             self.fetch_note_blocks(current_block_num + 1, chain_tip, note_tags),
             self.fetch_transactions(current_block_num + 1, chain_tip, account_ids),
         )?;
@@ -679,6 +681,8 @@ impl StateSync {
             current_block_num,
             chain_tip,
         )?;
+        sort_in_commit_order(&mut transaction_records);
+        Self::validate_transaction_records_order(&transaction_records)?;
 
         Ok(Some(FetchedSyncData {
             mmr_delta: chain_mmr_info.mmr_delta,
@@ -732,13 +736,18 @@ impl StateSync {
             .map_err(ClientError::RpcError)
     }
 
-    /// Validates that a `sync_chain_mmr` response covers the requested range and that the chain tip
-    /// block header carries the signatures of `validator_config`.
+    /// Validates that a `sync_chain_mmr` response covers the requested range and that its block
+    /// header is authentic.
+    ///
+    /// The header of a response with new blocks must carry the signatures of the validator
+    /// configuration of `current_block_header`. The header of a response without new blocks must be
+    /// `current_block_header`.
     fn validate_chain_mmr_response(
         chain_mmr_info: &ChainMmrInfo,
-        current_block_num: BlockNumber,
-        validator_config: &ValidatorConfig,
+        current_block_header: &BlockHeader,
     ) -> Result<(), ClientError> {
+        let current_block_num = current_block_header.block_num();
+
         if chain_mmr_info.block_header.block_num() != chain_mmr_info.block_to {
             return Err(ClientError::ChainValidationError(format!(
                 "sync_chain_mmr block_header.block_num ({}) does not match block_to ({})",
@@ -759,10 +768,25 @@ impl StateSync {
             )));
         }
 
+        // The validator configuration of the parent block signs a block. The client does not always
+        // hold that configuration for its current block, so it does not check the signatures of a
+        // response without new blocks.
+        if chain_mmr_info.block_to == current_block_num {
+            if chain_mmr_info.block_header.commitment() != current_block_header.commitment() {
+                return Err(ClientError::ChainValidationError(format!(
+                    "sync_chain_mmr returned a header of block {current_block_num} that is not the header that the client holds for that block"
+                )));
+            }
+            return Ok(());
+        }
+
         // Check that the validator set signed the chain tip block header.
         chain_mmr_info
             .block_signatures
-            .verify_against(chain_mmr_info.block_header.commitment(), validator_config)
+            .verify_against(
+                chain_mmr_info.block_header.commitment(),
+                current_block_header.validator_config(),
+            )
             .map_err(|err| {
                 ClientError::ChainValidationError(format!(
                     "chain tip block header {} does not carry valid validator signatures: {err}",
@@ -806,6 +830,42 @@ impl StateSync {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Validates the transaction positions that the node reports in `sync_transactions` records. In
+    /// position order, each transaction of an account must start from the final state of the
+    /// previous transaction of that account.
+    ///
+    /// The records must be in commit order.
+    fn validate_transaction_records_order(
+        records: &[RpcTransactionRecord],
+    ) -> Result<(), ClientError> {
+        let mut latest_states: BTreeMap<AccountId, Word> = BTreeMap::new();
+        let mut previous_position = None;
+
+        for record in records {
+            let block_num = record.block_num;
+            let transaction_index = record.transaction_index;
+            if previous_position == Some((block_num, transaction_index)) {
+                return Err(ClientError::ChainValidationError(format!(
+                    "sync_transactions returned more than one transaction at position {transaction_index} of block {block_num}"
+                )));
+            }
+            previous_position = Some((block_num, transaction_index));
+
+            let header = &record.transaction_header;
+            let previous_state =
+                latest_states.insert(header.account_id(), header.final_state_commitment());
+            if previous_state.is_some_and(|state| state != header.initial_state_commitment()) {
+                return Err(ClientError::ChainValidationError(format!(
+                    "transaction {} at position {transaction_index} of block {block_num} does not start from the state of the previous transaction of account {}",
+                    header.id(),
+                    header.account_id()
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -946,7 +1006,7 @@ impl StateSync {
         note_updates: &mut NoteUpdateTracker,
         transaction_updates: &mut TransactionUpdateTracker,
     ) -> Result<(), ClientError> {
-        note_updates.extend_nullifiers(compute_ordered_nullifiers(transactions));
+        note_updates.record_nullifier_positions(consumed_nullifier_positions(transactions));
 
         for record in transactions {
             transaction_updates.apply_transaction_inclusion(
@@ -1517,7 +1577,7 @@ struct ChainAdvance {
     /// Note blocks as the node returned them. [`StateSync::derive_state_updates`] drains these into
     /// `relevant_note_blocks`, so this is empty by the time the update is built.
     note_blocks_awaiting_screening: Vec<ResolvedSyncNotesBlock>,
-    /// Transaction records as the node returned them, read by [`StateSync::derive_state_updates`].
+    /// Transaction records in commit order, read by [`StateSync::derive_state_updates`].
     transactions: Vec<RpcTransactionRecord>,
     /// Screened blocks holding a client-relevant note, each with its `sync_notes` MMR path.
     relevant_note_blocks: Vec<RelevantNoteBlock>,
@@ -1572,114 +1632,47 @@ pub(crate) fn block_num_from_forest(partial_mmr: &PartialMmr) -> Result<BlockNum
         .into())
 }
 
-/// Groups transaction records by `(account_id, block_num)`.
-fn group_txs_by_account_block(
-    transaction_records: &[RpcTransactionRecord],
-) -> BTreeMap<(AccountId, BlockNumber), Vec<&RpcTransactionRecord>> {
-    let mut groups: BTreeMap<(AccountId, BlockNumber), Vec<&RpcTransactionRecord>> =
-        BTreeMap::new();
-    for record in transaction_records {
-        let account_id = record.transaction_header.account_id();
-        groups.entry((account_id, record.block_num)).or_default().push(record);
-    }
-    groups
+/// Sorts the transaction records in the order they were committed to the chain.
+///
+/// Records are ordered by block number and then by their position within the block, both reported
+/// by the node.
+fn sort_in_commit_order(transaction_records: &mut [RpcTransactionRecord]) {
+    transaction_records.sort_by_key(|record| (record.block_num, record.transaction_index));
 }
 
-/// Walks a group of transaction records in execution order.
+/// Derives account commitment updates from transaction records in commit order.
 ///
-/// Same-block transactions for the same account form an execution chain: each tx's
-/// `final_state_commitment` is the next tx's `initial_state_commitment`. This finds the chain start
-/// and walks forward, yielding each tx in execution order.
-fn walk_execution_chain<'a>(
-    txs: &'a [&'a RpcTransactionRecord],
-) -> impl Iterator<Item = &'a RpcTransactionRecord> + 'a {
-    let (self_loops, chained): (Vec<&RpcTransactionRecord>, Vec<&RpcTransactionRecord>) =
-        txs.iter().copied().partition(|tx| {
-            tx.transaction_header.initial_state_commitment()
-                == tx.transaction_header.final_state_commitment()
-        });
-
-    let final_states: BTreeSet<Word> = chained
-        .iter()
-        .map(|tx| tx.transaction_header.final_state_commitment())
-        .collect();
-
-    let mut init_to_tx: BTreeMap<Word, &RpcTransactionRecord> = chained
-        .iter()
-        .map(|tx| (tx.transaction_header.initial_state_commitment(), *tx))
-        .collect();
-
-    let start = chained
-        .iter()
-        .find(|tx| !final_states.contains(&tx.transaction_header.initial_state_commitment()))
-        .copied();
-
-    assert!(start.is_some() || chained.is_empty(), "cannot walk cyclic execution chain");
-
-    let mut current =
-        start.and_then(|tx| init_to_tx.remove(&tx.transaction_header.initial_state_commitment()));
-    let mut self_loops_iter = self_loops.into_iter();
-
-    core::iter::from_fn(move || {
-        if let Some(tx) = current {
-            current = init_to_tx.remove(&tx.transaction_header.final_state_commitment());
-            return Some(tx);
-        }
-        self_loops_iter.next()
-    })
-}
-
-/// Derives account commitment updates from transaction records.
-///
-/// For each unique account, returns the `final_state_commitment` from the final transaction with
-/// the highest `block_num`.
+/// For each unique account, returns the `final_state_commitment` of its last committed transaction.
 fn derive_account_commitments(
     transaction_records: &[RpcTransactionRecord],
 ) -> Vec<(AccountId, Word)> {
-    let mut latest_by_account: BTreeMap<AccountId, (BlockNumber, Word)> = BTreeMap::new();
+    let latest_by_account: BTreeMap<AccountId, Word> = transaction_records
+        .iter()
+        .map(|record| {
+            (
+                record.transaction_header.account_id(),
+                record.transaction_header.final_state_commitment(),
+            )
+        })
+        .collect();
 
-    for ((account_id, block_num), txs) in &group_txs_by_account_block(transaction_records) {
-        let terminal_state = walk_execution_chain(txs)
-            .last()
-            .expect("account must have a final state")
-            .transaction_header
-            .final_state_commitment();
-
-        latest_by_account
-            .entry(*account_id)
-            .and_modify(|(existing_block, existing_state)| {
-                if *block_num > *existing_block {
-                    *existing_block = *block_num;
-                    *existing_state = terminal_state;
-                }
-            })
-            .or_insert((*block_num, terminal_state));
-    }
-
-    latest_by_account
-        .into_iter()
-        .map(|(account_id, (_, state))| (account_id, state))
-        .collect()
+    latest_by_account.into_iter().collect()
 }
 
-/// Returns nullifiers ordered by consuming transaction position, per account.
-///
-/// Groups RPC transaction records by (`account_id`, `block_num`), chains them using
-/// `initial_state_commitment` / `final_state_commitment`, and collects each transaction's input
-/// note nullifiers in execution order. Nullifiers from the same account are in execution order;
-/// ordering across different accounts is arbitrary.
-fn compute_ordered_nullifiers(transaction_records: &[RpcTransactionRecord]) -> Vec<Nullifier> {
-    let mut result = Vec::new();
-
-    for txs in group_txs_by_account_block(transaction_records).values() {
-        for tx in walk_execution_chain(txs) {
-            for commitment in tx.transaction_header.input_notes().iter() {
-                result.push(commitment.nullifier());
-            }
-        }
-    }
-
-    result
+/// Returns each input note nullifier with the position of its consuming transaction in the block.
+fn consumed_nullifier_positions(
+    transaction_records: &[RpcTransactionRecord],
+) -> Vec<(Nullifier, u32)> {
+    transaction_records
+        .iter()
+        .flat_map(|record| {
+            record
+                .transaction_header
+                .input_notes()
+                .iter()
+                .map(|input| (input.nullifier(), record.transaction_index))
+        })
+        .collect()
 }
 
 #[cfg(all(test, feature = "testing"))]
@@ -1762,9 +1755,10 @@ mod tests {
         }
     }
 
-    /// The validator configuration committed by the mock chain's genesis block header.
-    fn genesis_validator_config(mock_rpc: &MockRpcApi) -> ValidatorConfig {
-        mock_rpc.mock_chain.read().block_header(0).validator_config().clone()
+    /// The header of the mock chain block that `partial_mmr` is at.
+    fn current_header(mock_rpc: &MockRpcApi, partial_mmr: &PartialMmr) -> BlockHeader {
+        let block_num = block_num_from_forest(partial_mmr).unwrap();
+        mock_rpc.mock_chain.read().block_header(block_num.as_usize())
     }
 
     /// The signatures the mock chain produced for `block_num`.
@@ -1824,9 +1818,7 @@ mod tests {
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         // Local state is at a higher nonce than the node's snapshot (our own tx isn't committed
         // there yet), so the node snapshot must be ignored.
@@ -1863,9 +1855,7 @@ mod tests {
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         // Local state is at the same nonce as the node's but with a different commitment: a fork
         // where the local transaction lost the race and must be discarded.
@@ -1930,6 +1920,85 @@ mod tests {
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
     }
 
+    /// Builds an RPC transaction record moving `account_id` from `init_state` to `final_state` at
+    /// the given position.
+    fn make_positioned_tx_record(
+        account_id: AccountId,
+        init_state: u64,
+        final_state: u64,
+        block_num: u32,
+        transaction_index: u32,
+    ) -> RpcTransactionRecord {
+        RpcTransactionRecord::new(
+            BlockNumber::from(block_num),
+            transaction_index,
+            TransactionHeader::new(
+                account_id,
+                word(init_state),
+                word(final_state),
+                InputNotes::new_unchecked(vec![]),
+                vec![],
+                Word::empty(),
+                CodePatch::default().commitment(),
+            )
+            .unwrap(),
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn validate_transaction_records_order_accepts_chained_positions() {
+        let account_a: AccountId =
+            ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into().unwrap();
+        let account_b: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap();
+
+        // Account A chains 1 -> 2 -> 3 within block 5 and 3 -> 4 in block 6, interleaved with
+        // account B. A transaction that leaves the state unchanged also chains. Records arrive out
+        // of order.
+        let mut records = [
+            make_positioned_tx_record(account_a, 3, 4, 6, 0),
+            make_positioned_tx_record(account_b, 10, 20, 5, 1),
+            make_positioned_tx_record(account_a, 2, 3, 5, 2),
+            make_positioned_tx_record(account_a, 1, 2, 5, 0),
+            make_positioned_tx_record(account_b, 20, 20, 6, 1),
+        ];
+
+        sort_in_commit_order(&mut records);
+        StateSync::validate_transaction_records_order(&records).unwrap();
+        StateSync::validate_transaction_records_order(&[]).unwrap();
+    }
+
+    #[test]
+    fn validate_transaction_records_order_rejects_misreported_positions() {
+        let account_a: AccountId =
+            ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into().unwrap();
+        let account_b: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap();
+
+        // Swapped positions within a block.
+        let swapped = [
+            make_positioned_tx_record(account_a, 1, 2, 5, 1),
+            make_positioned_tx_record(account_a, 2, 3, 5, 0),
+        ];
+        // The earlier transaction reported in a later block.
+        let swapped_blocks = [
+            make_positioned_tx_record(account_a, 1, 2, 6, 0),
+            make_positioned_tx_record(account_a, 2, 3, 5, 0),
+        ];
+        // Two transactions of different accounts at the same position.
+        let duplicated = [
+            make_positioned_tx_record(account_a, 1, 2, 5, 0),
+            make_positioned_tx_record(account_b, 10, 20, 5, 0),
+        ];
+
+        for mut records in [swapped, swapped_blocks, duplicated] {
+            sort_in_commit_order(&mut records);
+            let result = StateSync::validate_transaction_records_order(&records);
+            assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
+        }
+    }
+
     /// A forged `sync_transactions` commitment must not lock the account when the witness proves
     /// the on-chain commitment still matches the local one.
     #[tokio::test]
@@ -1939,9 +2008,7 @@ mod tests {
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
         let on_chain_commitment = account.to_commitment();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         let result = state_sync
             .verify_private_account_mismatch(account.id(), on_chain_commitment, &chain_tip_header)
@@ -1963,9 +2030,7 @@ mod tests {
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let chain_tip_header = rpc_api.mock_chain.read().latest_block_header();
         let on_chain_commitment = account.to_commitment();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
         let stale_local_commitment = word(0xdead_beef);
 
         let result = state_sync
@@ -1992,9 +2057,7 @@ mod tests {
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
         let real_header = rpc_api.mock_chain.read().latest_block_header();
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         // Same block number so the request resolves, but a tampered account root the witness cannot
         // verify against.
@@ -2059,9 +2122,7 @@ mod tests {
                 .to_commitment(),
             local_header.to_commitment()
         );
-        let validator_config = genesis_validator_config(&rpc_api);
-        let state_sync =
-            StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None, validator_config);
+        let state_sync = StateSync::new(Arc::new(rpc_api), Arc::new(MockScreener), None);
 
         let current_public_accounts = vec![&local_header];
         let commitment_updates = vec![(account.id(), account.to_commitment())];
@@ -2284,32 +2345,32 @@ mod tests {
         );
     }
 
-    // COMPUTE NULLIFIER TX ORDER TESTS
+    // CONSUMED NULLIFIER POSITION TESTS
     // --------------------------------------------------------------------------------------------
 
-    mod compute_nullifiers_tests {
+    mod consumed_nullifier_positions_tests {
         use alloc::vec;
 
         use miden_protocol::Word;
+        use miden_protocol::account::AccountId;
         use miden_protocol::block::BlockNumber;
         use miden_protocol::block::code_tree::CodePatch;
         use miden_protocol::note::Nullifier;
+        use miden_protocol::testing::account_id::{
+            ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
+            ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
+        };
         use miden_protocol::transaction::{InputNoteCommitment, InputNotes, TransactionHeader};
 
         use super::word;
         use crate::rpc::domain::transaction::TransactionRecord as RpcTransactionRecord;
 
         fn make_rpc_tx(
-            init_state: u64,
-            final_state: u64,
+            account_id: AccountId,
             nullifier_vals: &[u64],
             block_number: u32,
+            transaction_index: u32,
         ) -> RpcTransactionRecord {
-            let account_id = miden_protocol::account::AccountId::try_from(
-                miden_protocol::testing::account_id::ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
-            )
-            .unwrap();
-
             let input_notes = InputNotes::new_unchecked(
                 nullifier_vals
                     .iter()
@@ -2319,10 +2380,11 @@ mod tests {
 
             RpcTransactionRecord::new(
                 BlockNumber::from(block_number),
+                transaction_index,
                 TransactionHeader::new(
                     account_id,
-                    word(init_state),
-                    word(final_state),
+                    word(1),
+                    word(2),
                     input_notes,
                     vec![],
                     Word::empty(),
@@ -2335,87 +2397,42 @@ mod tests {
             )
         }
 
-        #[test]
-        fn chains_rpc_transactions_by_state_commitment() {
-            // Chain: tx_a (state 1->2) -> tx_b (state 2->3) -> tx_c (state 3->4)
-            //
-            // Passed in reverse order to verify chaining uses state, not insertion order.
-            let tx_a = make_rpc_tx(1, 2, &[10], 5);
-            let tx_b = make_rpc_tx(2, 3, &[20], 5);
-            let tx_c = make_rpc_tx(3, 4, &[30], 5);
+        fn account_a() -> AccountId {
+            ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into().unwrap()
+        }
 
-            let result = super::super::compute_ordered_nullifiers(&[tx_c, tx_a, tx_b]);
+        fn account_b() -> AccountId {
+            ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap()
+        }
 
-            assert_eq!(result[0], Nullifier::from_raw(word(10)));
-            assert_eq!(result[1], Nullifier::from_raw(word(20)));
-            assert_eq!(result[2], Nullifier::from_raw(word(30)));
+        fn nullifier(val: u64) -> Nullifier {
+            Nullifier::from_raw(word(val))
         }
 
         #[test]
-        fn groups_independently_by_account_and_block() {
-            // Account A, block 5: two chained txs.
-            let tx_a1 = make_rpc_tx(1, 2, &[10], 5);
-            let tx_a2 = make_rpc_tx(2, 3, &[20], 5);
+        fn pairs_each_nullifier_with_its_transaction_position() {
+            let tx_a_b5_1 = make_rpc_tx(account_a(), &[10], 5, 1);
+            let tx_a_b6_0 = make_rpc_tx(account_a(), &[30], 6, 0);
+            let tx_b_b5_2 = make_rpc_tx(account_b(), &[40], 5, 2);
 
-            // Account A, block 6: independent chain.
-            let tx_a3 = make_rpc_tx(3, 4, &[30], 6);
+            let result =
+                super::super::consumed_nullifier_positions(&[tx_a_b5_1, tx_a_b6_0, tx_b_b5_2]);
 
-            // Account B, block 5: independent chain.
-            let account_b = miden_protocol::account::AccountId::try_from(
-                miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
-            )
-            .unwrap();
-
-            let tx_b1 = RpcTransactionRecord::new(
-                BlockNumber::from(5u32),
-                TransactionHeader::new(
-                    account_b,
-                    word(100),
-                    word(200),
-                    InputNotes::new_unchecked(vec![InputNoteCommitment::from(
-                        Nullifier::from_raw(word(40)),
-                    )]),
-                    vec![],
-                    Word::empty(),
-                    CodePatch::default().commitment(),
-                )
-                .unwrap(),
-                vec![],
-                vec![],
-                vec![],
-            );
-
-            let result = super::super::compute_ordered_nullifiers(&[tx_a2, tx_b1, tx_a3, tx_a1]);
-
-            // Nullifiers are ordered by chain position within each (account, block) group. The
-            // exact global indices depend on BTreeMap iteration order of the groups.
-            let pos = |val: u64| -> usize {
-                result.iter().position(|n| *n == Nullifier::from_raw(word(val))).unwrap()
-            };
-
-            // Within the same group, chain order is preserved.
-            assert!(pos(10) < pos(20)); // A, block 5: pos 0 < pos 1
-            // Nullifiers from different groups are all present.
-            assert!(result.contains(&Nullifier::from_raw(word(30)))); // A, block 6
-            assert!(result.contains(&Nullifier::from_raw(word(40)))); // B, block 5
+            assert_eq!(result, vec![(nullifier(10), 1), (nullifier(30), 0), (nullifier(40), 2)]);
         }
 
         #[test]
-        fn multiple_nullifiers_per_transaction_are_consecutive() {
-            // Single tx consuming 3 notes — all should appear consecutively.
-            let tx = make_rpc_tx(1, 2, &[10, 20, 30], 5);
+        fn nullifiers_of_one_transaction_share_its_position() {
+            let tx = make_rpc_tx(account_a(), &[10, 20, 30], 5, 4);
 
-            let result = super::super::compute_ordered_nullifiers(&[tx]);
+            let result = super::super::consumed_nullifier_positions(&[tx]);
 
-            assert_eq!(result.len(), 3);
-            assert!(result.contains(&Nullifier::from_raw(word(10))));
-            assert!(result.contains(&Nullifier::from_raw(word(20))));
-            assert!(result.contains(&Nullifier::from_raw(word(30))));
+            assert_eq!(result, vec![(nullifier(10), 4), (nullifier(20), 4), (nullifier(30), 4)]);
         }
 
         #[test]
         fn empty_input_returns_empty_vec() {
-            let result = super::super::compute_ordered_nullifiers(&[]);
+            let result = super::super::consumed_nullifier_positions(&[]);
             assert!(result.is_empty());
         }
     }
@@ -2423,18 +2440,24 @@ mod tests {
     // DERIVE ACCOUNT COMMITMENTS TESTS
     // --------------------------------------------------------------------------------------------
 
-    /// `derive_account_commitments` must walk the execution chain to get the final commitment when
-    /// several transactions for the same account land in the same block.
+    /// `derive_account_commitments` must return the final commitment of each account's last
+    /// committed transaction, including when several transactions of an account land in the same
+    /// block.
     ///
     /// Test scenario:
-    /// - Account A, block 5: chain 1 - 2 - 3 (older group; must be dominated by block 6).
-    /// - Account A, block 6: chain 3 - 4 - 5 (final state = 5).
-    /// - Account B, block 6: single tx 10 - 20 (final state = 20).
+    /// - Account A, block 5: positions 0 and 2 (older block; must be dominated by block 6).
+    /// - Account A, block 6: positions 1 and 3 (final state = 5).
+    /// - Account B, block 6: position 2 (final state = 20).
     #[test]
-    fn derive_account_commitments_walks_chains_per_account() {
-        let make_tx = |account: AccountId, init_state: u64, final_state: u64, block_num: u32| {
+    fn derive_account_commitments_uses_last_committed_transaction() {
+        let make_tx = |account: AccountId,
+                       init_state: u64,
+                       final_state: u64,
+                       block_num: u32,
+                       transaction_index: u32| {
             RpcTransactionRecord::new(
                 BlockNumber::from(block_num),
+                transaction_index,
                 TransactionHeader::new(
                     account,
                     word(init_state),
@@ -2455,21 +2478,21 @@ mod tests {
             ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into().unwrap();
         let account_b: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap();
 
-        let tx_a_b5_1 = make_tx(account_a, 1, 2, 5);
-        let tx_a_b5_2 = make_tx(account_a, 2, 3, 5);
-        let tx_a_b6_1 = make_tx(account_a, 3, 4, 6);
-        let tx_a_b6_2 = make_tx(account_a, 4, 5, 6);
-        let tx_b_b6 = make_tx(account_b, 10, 20, 6);
+        let tx_a_b5_1 = make_tx(account_a, 1, 2, 5, 0);
+        let tx_a_b5_2 = make_tx(account_a, 2, 3, 5, 2);
+        let tx_a_b6_1 = make_tx(account_a, 3, 4, 6, 1);
+        let tx_a_b6_2 = make_tx(account_a, 4, 5, 6, 3);
+        let tx_b_b6 = make_tx(account_b, 10, 20, 6, 2);
 
-        // Insert transactions not ordered by execution order.
-        let result = super::derive_account_commitments(&[
-            tx_a_b6_1, tx_b_b6, tx_a_b5_2, tx_a_b6_2, tx_a_b5_1,
-        ]);
+        // Insert transactions ordered by commit order.
+        let mut records = [tx_a_b6_1, tx_b_b6, tx_a_b5_2, tx_a_b6_2, tx_a_b5_1];
+        super::sort_in_commit_order(&mut records);
+        let result = super::derive_account_commitments(&records);
 
         assert_eq!(result.len(), 2, "one entry per account");
         assert!(
             result.contains(&(account_a, word(5))),
-            "account A: must walk block 6's chain, not return block 5 or an intermediate",
+            "account A: must use block 6's last transaction, not block 5 or an intermediate",
         );
         assert!(
             result.contains(&(account_b, word(20))),
@@ -2551,12 +2574,8 @@ mod tests {
         let (chain, account, [note1, note2, note3]) = build_chain_with_chained_consume_txs().await;
 
         let mock_rpc = MockRpcApi::new(chain);
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(CommitAllScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync =
+            StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(CommitAllScreener), None);
 
         let genesis_peaks =
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
@@ -2579,7 +2598,8 @@ mod tests {
             uncommitted_transactions: vec![],
         };
 
-        let update = state_sync.sync_state(&mut partial_mmr, sync_input).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, sync_input).await.unwrap();
 
         let updated_notes = update.note_updates().input_notes();
 
@@ -2614,12 +2634,7 @@ mod tests {
         mock_rpc.advance_blocks(3);
         let chain_tip_1 = mock_rpc.get_chain_tip_block_num();
 
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync = StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(MockScreener), None);
 
         // Build the initial PartialMmr from genesis (only 1 leaf).
         let genesis_peaks =
@@ -2628,7 +2643,8 @@ mod tests {
         assert_eq!(partial_mmr.forest().num_leaves(), 1);
 
         // First sync
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, empty()).await.unwrap();
 
         assert_eq!(update.block_num(), chain_tip_1);
         let forest_1 = partial_mmr.forest();
@@ -2639,7 +2655,8 @@ mod tests {
         mock_rpc.advance_blocks(2);
         let chain_tip_2 = mock_rpc.get_chain_tip_block_num();
 
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, empty()).await.unwrap();
 
         assert_eq!(update.block_num(), chain_tip_2);
         let forest_2 = partial_mmr.forest();
@@ -2647,7 +2664,8 @@ mod tests {
         assert_eq!(forest_2.num_leaves(), chain_tip_2.as_u32() as usize + 1);
 
         // Third sync (no new blocks)
-        let update = state_sync.sync_state(&mut partial_mmr, empty()).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, empty()).await.unwrap();
 
         assert_eq!(update.block_num(), chain_tip_2);
         assert_eq!(partial_mmr.forest(), forest_2);
@@ -2772,14 +2790,13 @@ mod tests {
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
         let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
 
-        let validator_config = genesis_validator_config(&mock_rpc);
+        let genesis_header = mock_rpc.mock_chain.read().block_header(0);
         let mut input = empty();
-        let state_sync =
-            StateSync::new(Arc::new(mock_rpc), Arc::new(MockScreener), None, validator_config)
-                .with_note_observer(Arc::new(AlwaysRelevantObserver));
+        let state_sync = StateSync::new(Arc::new(mock_rpc), Arc::new(MockScreener), None)
+            .with_note_observer(Arc::new(AlwaysRelevantObserver));
         input.note_tags = note_tags;
 
-        let update = state_sync.sync_state(&mut partial_mmr, input).await.unwrap();
+        let update = state_sync.sync_state(&genesis_header, &mut partial_mmr, input).await.unwrap();
         let observed_non_tip_block = BlockNumber::from(1u32);
 
         assert!(
@@ -2828,19 +2845,18 @@ mod tests {
 
         // Test that fetch_sync_data returns note blocks with valid MMR paths that can be used to
         // track blocks in the partial MMR.
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync = StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(MockScreener), None);
 
         let genesis_peaks =
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
         let mut partial_mmr = PartialMmr::from_peaks(genesis_peaks);
 
         let sync_data = state_sync
-            .fetch_sync_data(BlockNumber::GENESIS, &[], &Arc::new(note_tags.clone()))
+            .fetch_sync_data(
+                &current_header(&mock_rpc, &partial_mmr),
+                &[],
+                &Arc::new(note_tags.clone()),
+            )
             .await
             .unwrap()
             .expect("should have progressed past genesis");
@@ -3047,12 +3063,7 @@ mod tests {
         let network_header =
             AccountHeader::new(network_account_id, ZERO, EMPTY_WORD, EMPTY_WORD, EMPTY_WORD);
 
-        let state_sync = StateSync::new(
-            Arc::new(mock_rpc.clone()),
-            Arc::new(MockScreener),
-            None,
-            genesis_validator_config(&mock_rpc),
-        );
+        let state_sync = StateSync::new(Arc::new(mock_rpc.clone()), Arc::new(MockScreener), None);
 
         let genesis_peaks =
             mock_rpc.get_mmr().peaks_at(Forest::new(1).expect("valid forest")).unwrap();
@@ -3066,7 +3077,8 @@ mod tests {
             uncommitted_transactions: vec![],
         };
 
-        let update = state_sync.sync_state(&mut partial_mmr, sync_input).await.unwrap();
+        let header = current_header(&mock_rpc, &partial_mmr);
+        let update = state_sync.sync_state(&header, &mut partial_mmr, sync_input).await.unwrap();
 
         // The output note record should transition to consumed.
         let updated_output = update
@@ -3110,28 +3122,29 @@ mod tests {
         mock_rpc.advance_blocks(3);
         let chain_tip = mock_rpc.get_chain_tip_block_num();
         let current = BlockNumber::GENESIS;
-        let validator_config = genesis_validator_config(&mock_rpc);
 
         let header_of =
             |block_num: u32| mock_rpc.mock_chain.read().block_header(block_num as usize);
+        let genesis_header = header_of(0);
+        let tip_header = header_of(chain_tip.as_u32());
         let chain_mmr_response = || async {
             mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap()
         };
 
         // Sanity check: the untampered response passes validation.
         let response = chain_mmr_response().await;
-        StateSync::validate_chain_mmr_response(&response, current, &validator_config).unwrap();
+        StateSync::validate_chain_mmr_response(&response, &genesis_header).unwrap();
 
         // The returned block header doesn't correspond to `block_to`.
         let mut response = chain_mmr_response().await;
         response.block_header = header_of(chain_tip.as_u32() - 1);
-        let result = StateSync::validate_chain_mmr_response(&response, current, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&response, &genesis_header);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
 
         // `block_from` doesn't match the block the sync was requested from.
         let mut response = chain_mmr_response().await;
         response.block_from = current + 1;
-        let result = StateSync::validate_chain_mmr_response(&response, current, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&response, &genesis_header);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
 
         // `block_to` (and its header) regress behind the client's current block.
@@ -3139,8 +3152,19 @@ mod tests {
         response.block_from = chain_tip;
         response.block_to = BlockNumber::GENESIS;
         response.block_header = header_of(0);
-        let result =
-            StateSync::validate_chain_mmr_response(&response, chain_tip, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&response, &tip_header);
+        assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
+
+        // A response without new blocks passes validation if its header is the header of the
+        // client. The validation does not check the signatures of this response.
+        let mut response =
+            mock_rpc.sync_chain_mmr(chain_tip, SyncTarget::CommittedChainTip).await.unwrap();
+        response.block_signatures = BlockSignatures::new(Vec::new()).unwrap();
+        StateSync::validate_chain_mmr_response(&response, &tip_header).unwrap();
+
+        // A response without new blocks returns another header for the block of the client.
+        response.block_header = header_with_account_root(&tip_header, word(1));
+        let result = StateSync::validate_chain_mmr_response(&response, &tip_header);
         assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
     }
 
@@ -3176,21 +3200,22 @@ mod tests {
         let chain_tip = mock_rpc.get_chain_tip_block_num();
         let current = BlockNumber::GENESIS;
 
-        let validator_config = genesis_validator_config(&mock_rpc);
-        assert!(!validator_config.is_empty(), "the mock chain must commit a validator set");
+        let genesis_header = mock_rpc.mock_chain.read().block_header(0);
+        assert!(
+            !genesis_header.validator_config().is_empty(),
+            "the mock chain must commit a validator set"
+        );
 
         // The signatures the validator set produced for the chain tip are accepted.
         let mut chain_mmr_info =
             mock_rpc.sync_chain_mmr(current, SyncTarget::CommittedChainTip).await.unwrap();
-        StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config)
-            .unwrap();
+        StateSync::validate_chain_mmr_response(&chain_mmr_info, &genesis_header).unwrap();
 
         let parent = BlockNumber::from(chain_tip.as_u32() - 1);
         // Override the chain_mmr_info with the signatures of a different block
         chain_mmr_info.block_signatures = block_signatures(&mock_rpc, parent);
         // `validate_chain_mmr_response` returns an error when the signature verification fails
-        let result =
-            StateSync::validate_chain_mmr_response(&chain_mmr_info, current, &validator_config);
+        let result = StateSync::validate_chain_mmr_response(&chain_mmr_info, &genesis_header);
         assert!(
             matches!(result, Err(ClientError::ChainValidationError(_))),
             "signatures of another block must be rejected, got {result:?}"
@@ -3242,6 +3267,7 @@ mod tests {
     fn make_tx_record(account_id: AccountId, block_num: u32) -> RpcTransactionRecord {
         RpcTransactionRecord::new(
             BlockNumber::from(block_num),
+            0,
             TransactionHeader::new(
                 account_id,
                 word(1),

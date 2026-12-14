@@ -122,7 +122,7 @@ pub(super) fn render_call_trace(
 
     let max_kind = FrameKind::shown_at(verbose);
 
-    let scope = package.map(PackageScope::new).unwrap_or_default();
+    let scope = package.map_or_default(PackageScope::new);
     let mut renderer = TreeRenderer {
         out,
         entry,

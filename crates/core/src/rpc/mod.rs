@@ -573,17 +573,14 @@ pub trait NodeRpcClient: Send + Sync {
             }
             // Syncing from genesis merges the full history of each slot into its absolute current
             // entries, so the result is the complete map content.
-            let entries: Vec<StorageMapEntry> = info
-                .map_entries
-                .get(&map_details.slot_name)
-                .map(|entries| {
+            let entries: Vec<StorageMapEntry> =
+                info.map_entries.get(&map_details.slot_name).map_or_default(|entries| {
                     entries
                         .as_map()
                         .iter()
                         .map(|(key, value)| StorageMapEntry { key: *key, value: *value })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             map_details.entries = StorageMapEntries::AllEntries(entries);
         }
         Ok(())

@@ -698,12 +698,7 @@ async fn sync_persists_auth_nodes_for_skipped_blocks() {
     partial_mmr.add(genesis.commitment(), true).unwrap(); // track genesis
 
     // Create a StateSync that discards all notes so intermediate blocks are skipped
-    let state_sync = StateSync::new(
-        Arc::new(rpc_api.clone()),
-        Arc::new(DiscardAllNotes),
-        None,
-        genesis.validator_config().clone(),
-    );
+    let state_sync = StateSync::new(Arc::new(rpc_api.clone()), Arc::new(DiscardAllNotes), None);
 
     // Use the note tag from the prebuilt chain (tag 0) so the mock RPC returns blocks step-by-step
     // (block 1, then block 4, then the chain tip) instead of jumping directly to the chain tip.
@@ -711,6 +706,7 @@ async fn sync_persists_auth_nodes_for_skipped_blocks() {
 
     let state_sync_update = state_sync
         .sync_state(
+            &genesis,
             &mut partial_mmr,
             StateSyncInput {
                 accounts: vec![],
@@ -795,12 +791,7 @@ async fn sync_state_no_redundant_get_account_calls() {
     let mut partial_mmr = PartialMmr::from_peaks(MmrPeaks::new(Forest::empty(), vec![]).unwrap());
     partial_mmr.add(genesis.commitment(), true).unwrap();
 
-    let state_sync = StateSync::new(
-        Arc::new(rpc_api.clone()),
-        Arc::new(DiscardAllNotes),
-        None,
-        genesis.validator_config().clone(),
-    );
+    let state_sync = StateSync::new(Arc::new(rpc_api.clone()), Arc::new(DiscardAllNotes), None);
 
     // Use tag 0 to force multiple sync steps (notes exist in blocks 1 and 4)
     let note_tags = BTreeSet::from([NoteTag::new(0)]);
@@ -812,7 +803,7 @@ async fn sync_state_no_redundant_get_account_calls() {
         output_notes: vec![],
         uncommitted_transactions: vec![],
     };
-    let state_sync_update = state_sync.sync_state(&mut partial_mmr, input).await.unwrap();
+    let state_sync_update = state_sync.sync_state(&genesis, &mut partial_mmr, input).await.unwrap();
 
     // Only 1 updated public account entry, not N duplicates
     assert_eq!(
@@ -831,12 +822,8 @@ async fn apply_state_sync_rejects_update_built_from_another_sync_height() {
 
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
 
-    let state_sync = StateSync::new(
-        Arc::new(rpc_api.clone()),
-        Arc::new(client.note_screener()),
-        None,
-        client.get_validator_config().await.unwrap(),
-    );
+    let state_sync =
+        StateSync::new(Arc::new(rpc_api.clone()), Arc::new(client.note_screener()), None);
 
     // Build two updates from the same client state.
     let block_from = client.get_sync_height().await.unwrap();
@@ -844,7 +831,8 @@ async fn apply_state_sync_rejects_update_built_from_another_sync_height() {
     for _ in 0..2 {
         let mut partial_mmr = client.get_current_partial_mmr().await.unwrap();
         let input = client.build_sync_input().await.unwrap();
-        let update = state_sync.sync_state(&mut partial_mmr, input).await.unwrap();
+        let block_header = client.get_latest_block_header().await.unwrap();
+        let update = state_sync.sync_state(&block_header, &mut partial_mmr, input).await.unwrap();
         assert_eq!(update.block_from(), block_from);
         updates.push(update);
     }

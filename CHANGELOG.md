@@ -4,6 +4,7 @@
 
 ### Features
 
+* [FEATURE][rust] Added support for storing the code registry and the code tree in `SqliteStore` ([#2818](https://github.com/0xMiden/rust-sdk/pull/2818)).
 * [FEATURE][cli] `network-note-status` shows the fee sponsorship notes that the node binds to the network note, with their fee asset, reclaim height, commit block and last execution error ([#2804](https://github.com/0xMiden/rust-sdk/pull/2804)).
 * [FEATURE][rust] `miden-client-proto` implements `ProtobufValue` for `ExecutedTransaction`. The `TransactionResult` and `TransactionStoreUpdate` messages hold it as an `ExecutedTransaction` message, because the protocol removed the native serialization of the type ([#2804](https://github.com/0xMiden/rust-sdk/pull/2804)).
 * [FEATURE][rust] Added `NodeRpcClient::get_transaction_logs` and the `miden_client_grpc::v1::GetTransactionLogs` method, which fetch the logs of a committed transaction from the node's `GetTransactionLogs` endpoint. The result is a `TransactionLogsInfo`, with the logs of a public account or the logs commitment of a private account ([#2808](https://github.com/0xMiden/rust-sdk/pull/2808)).
@@ -18,10 +19,12 @@
 * [FEATURE][cli] Added `call --trace`, which prints the hierarchy of procedure calls the execution made, with the arguments, return value and cycle count of each call. By default only the contract's own procedures are shown; `-v` adds library functions and `-vv` shows every frame that has a name. It requires `--package`, which names the frames. Behind the new `trace` cargo feature ([#2791](https://github.com/0xMiden/rust-sdk/pull/2791)).
 * [FEATURE][rust] Added `Client::execute_program_with_trace` and the `trace` feature, which records a program execution against the transaction host. `replay_call_trace` replays the recording through the debug engine to produce a `CallTrace`. The replay blocks the thread, so the caller chooses where it runs ([#2791](https://github.com/0xMiden/rust-sdk/pull/2791)).
 * [FEATURE][rust] `miden-client-grpc` holds the gRPC note transport client and the remote prover client, as `miden_client_grpc::note_transport::GrpcNoteTransportClient` and `miden_client_grpc::remote_prover::RemoteTransactionProver`. `miden-client` re-exports both at their previous paths under the `tonic` feature (#TBD).
+* [FEATURE][rust] Added `Client::execute_for_summary`, which executes a transaction that needs signatures and returns the `TransactionSummary` to sign without changing the store. It returns `ClientError::NoSignaturesRequired` when the transaction needs no signatures ([#2820](https://github.com/0xMiden/rust-sdk/pull/2820)).
 
 ### Fixes
 
 * [FIX][cli] `timeout_ms` is optional in the `[rpc]` and `[note_transport]` sections of the config file. A missing value defaults to `10000` milliseconds, so a `[note_transport]` section added by hand with only `endpoint` loads ([#2790](https://github.com/0xMiden/rust-sdk/pull/2790)).
+* [FIX][store] Updated `rusqlite` to `0.43`.
 
 ### Enhancements
 
@@ -46,8 +49,13 @@
 
 ### Breaking Changes
 
+* [BREAKING][type][rust] Added `Store::get_procedure`, `Store::insert_procedures`, `Store::get_code_witnesses` and `Store::get_code_tree_root`, which implementations of `Store` must implement ([#2818](https://github.com/0xMiden/rust-sdk/pull/2818)).
 * [BREAKING][type][rust,store] Added the `StoreError::StaleUpdate` variant and the `StaleUpdate` enum, so exhaustive matches on `StoreError` must handle it. `SqliteStore` returns it instead of `StoreError::DatabaseError` when an account update is not based on the stored account state ([#2538](https://github.com/0xMiden/rust-sdk/pull/2538)).
 * [BREAKING][param][rust] `StateSyncUpdate::from_parts` takes `block_from`, the sync height that the update was built from, as its first argument. `Client::apply_state_sync` and `Client::apply_chain_updates` return `StaleUpdate::SyncHeightMismatch` if the store is at a different sync height ([#2538](https://github.com/0xMiden/rust-sdk/pull/2538)).
+* [BREAKING][behavior][rust] `NoteScreener::check_notes_consumability` reports a note as successful when the trial execution reaches the account's authentication. Before, it reported the note as failed with `TransactionExecutorError::MissingAuthenticator` ([#2843](https://github.com/0xMiden/rust-sdk/pull/2843)).
+* [BREAKING][behavior][rust,cli] Note screening keeps a note that the account can consume but cannot pay the fee for, with the new `NoteConsumptionStatus::InsufficientFee` status. Before, sync dropped the note. `notes --list consumable` lists them as "Consumable when the account can pay the fee" ([#2843](https://github.com/0xMiden/rust-sdk/pull/2843)).
+* [BREAKING][param][rust] `TransactionRecord::new` takes the position of the transaction in its block. Sync orders transactions by this position ([#2832](https://github.com/0xMiden/rust-sdk/pull/2832)).
+* [BREAKING][behavior][rust] The consumed transaction order of an input note is the position of the consuming transaction in its block. Before, it was a counter that was only valid within one sync ([#2832](https://github.com/0xMiden/rust-sdk/pull/2832)).
 * [BREAKING][removal][rust] Removed `ChainAnchor`, `ChainAnchorError`, `Client::execute_transaction_at`, `Client::chain_anchor_for_request`, `ClientDataStore::with_chain_anchor` and `ClientError::ChainAnchorError`. A transaction always executes against the sync height of the client.
 * [BREAKING][arch][all] Moved hashing and Falcon signatures to Eidos, which changes commitments, account IDs, note IDs and nullifiers. The client requires a new store and a new keystore, and there is no migration from the old format ([#2813](https://github.com/0xMiden/rust-sdk/pull/2813)).
 * [BREAKING][rename][rust,cli] Renamed the Falcon scheme from Poseidon2 to Eidos: the `Falcon512Poseidon2` variants are `Falcon512Eidos`, `AuthSecretKey::new_falcon512_poseidon2` is `new_falcon512_eidos`, `RPO_FALCON_SCHEME_ID` is `FALCON512_EIDOS_SCHEME_ID`, `miden_client::crypto::rpo_falcon512` is `falcon512_eidos`, and the `--falcon512-poseidon2` CLI option is `--falcon512-eidos`. `miden_client::crypto` exports `Hasher` instead of `Rpo256` and `Poseidon2` ([#2813](https://github.com/0xMiden/rust-sdk/pull/2813)).
@@ -124,6 +132,7 @@
 * [BREAKING][arch][rust] Moved the `NoteTransportClient` trait, `NoteTransportPage`, `NoteInfo`, `TransportNote` and `NoteTransportError` to `miden-client-core`. `miden_client::note_transport` re-exports them, so their paths keep working. Removed the `miden_client::note_transport::errors` module ([#2749](https://github.com/0xMiden/rust-sdk/pull/2749)).
 * [BREAKING][removal][rust] Removed the public `miden_client::note_transport::generated` module with the protobuf bindings of the note transport API. `miden-client-grpc` keeps the bindings private (#TBD).
 * [BREAKING][type][rust] `RemoteTransactionProver::prove` reports `RemoteProverClientError` instead of `TransactionProverError`. The `TransactionProver` implementation still reports `TransactionProverError`, with the remote prover error as its source (#TBD).
+* [BREAKING][param][rust] `StateSync::sync_state` and `StateSync::fetch_state` take the header of the block that the sync starts from, and `StateSync::new` no longer takes a `ValidatorConfig`. The sync verifies the chain tip block header with the validator configuration of that header. If the node reports no new blocks, the sync does not check the block signatures. It fails if the node returns a different header for that block ([#2858](https://github.com/0xMiden/rust-sdk/pull/2858)).
 
 ### Features
 
@@ -160,6 +169,14 @@
 ### Fixes
 
 * [FIX][store] `SqliteStore` now compares nonces as unsigned values when it prunes account history. Before, it deleted the wrong historical states when a nonce was above `i64::MAX` ([#2669](https://github.com/0xMiden/rust-sdk/pull/2669)).
+
+## 0.19.0 (2026-12-02)
+
+### Breaking Changes
+
+* [BREAKING][behavior][rust,cli] State sync follows the validator configuration changes of the network. The client syncs the chain MMR with the `SyncChainMmrV2` endpoint, which stops at each block that changes the validator configuration. The client verifies that block against the configuration that it trusts, and continues to the chain tip with the new configuration. If the node does not serve `SyncChainMmrV2`, the client uses `SyncChainMmr`, as before. A sync that makes no progress does not verify block signatures. A client before this version cannot sync after the first change of the validator configuration ([#2849](https://github.com/0xMiden/rust-sdk/pull/2849)).
+* [BREAKING][type][rust] Added `NodeRpcClient::sync_chain_mmr_v2`, which calls the `SyncChainMmrV2` endpoint and which implementations of `NodeRpcClient` must implement, and the `RpcEndpoint::SyncChainMmrV2` variant. `ChainMmrInfo` has a `chain_tip` field. `NodeRpcClient::sync_chain_mmr` still calls `SyncChainMmr`, which does not stop at a change of the validator configuration ([#2849](https://github.com/0xMiden/rust-sdk/pull/2849)).
+* [BREAKING][arch][all] Updated the protocol dependencies to `0.19` and `miden-node-proto-build` to `0.18.4`, which adds `SyncChainMmrV2` and raises the MSRV to 1.100.1 ([#2849](https://github.com/0xMiden/rust-sdk/pull/2849)).
 
 ## 0.18.2 (2026-11-13)
 

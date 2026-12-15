@@ -10,6 +10,10 @@ repository.workspace   = true
 rust-version.workspace = true
 version.workspace      = true
 
+[[bin]]
+name = "miden-client-integration-tests"
+path = "src/main.rs"
+
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
@@ -25,10 +29,13 @@ miden-protocol            = { default-features = false, features = ["testing"], 
 anyhow             = { features = ["std"], workspace = true }
 assert_matches     = { version = "1.5.0" }
 async-trait        = { workspace = true }
+clap               = { features = ["derive", "env"], workspace = true }
 futures            = { workspace = true }
 hex                = { workspace = true }
+num_cpus           = { version = "1.0" }
 rand               = { workspace = true }
 rand_chacha        = { workspace = true }
+regex              = { workspace = true }
 reqwest            = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { features = ["arbitrary_precision"], workspace = true }

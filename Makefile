@@ -34,7 +34,7 @@ AGGLAYER_ACCOUNTS_DIR?=$(CURDIR)/data
 # needs.
 MIDEN_FUNDING_SERVICE_URL?=http://127.0.0.1:50401
 
-integration-test integration-test-non-agglayer integration-test-agglayer integration-test-allowlist integration-test-miden-bench integration-test-dev: export MIDEN_FUNDING_SERVICE_URL := $(MIDEN_FUNDING_SERVICE_URL)
+integration-test integration-test-non-agglayer integration-test-agglayer integration-test-allowlist integration-test-miden-bench integration-test-dev integration-test-binary: export MIDEN_FUNDING_SERVICE_URL := $(MIDEN_FUNDING_SERVICE_URL)
 
 # Sequencer administration API, which the account allowlist tests create their invitation codes
 # through. `start-test-node.sh` binds it when it is started with `MIDEN_ACCOUNT_ALLOWLIST=1`.
@@ -180,6 +180,9 @@ test-dev: ## Run tests with debug assertions enabled via test-dev profile
 integration-test-dev: ## Run integration tests with debug assertions enabled via test-dev profile
 	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) cargo nextest run --workspace --cargo-profile test-dev --test=integration $(FEATURES_INTEGRATION) -E 'not test(/allowlist/)'
 
+.PHONY: integration-test-binary
+integration-test-binary: ## Run the integration tests using the standalone binary (requires note transport service)
+	TEST_MIDEN_NOTE_TRANSPORT_URL=$(TEST_MIDEN_NOTE_TRANSPORT_URL) AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) cargo run --package miden-client-integration-tests --release --locked -- --exclude allowlist
 
 # --- Installing ----------------------------------------------------------------------------------
 
@@ -188,6 +191,9 @@ install: ## Install the CLI binary
 
 install-bench: ## Install the benchmark binary
 	cargo install --path bin/miden-bench --locked
+
+install-tests: ## Install the tests binary
+	cargo install --path bin/integration-tests --locked
 
 
 # --- Building ------------------------------------------------------------------------------------

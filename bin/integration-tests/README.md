@@ -20,9 +20,43 @@ To run a subset directly, use a nextest filter expression:
 cargo nextest run --workspace --release --test=integration -E 'test(/fpi/)'
 ```
 
+## Standalone Binary
+
+The `miden-client-integration-tests` binary runs the same tests without cargo, for example against
+a deployed network. It runs each test in its own process, retries the tests that fail, and prints
+a summary. The AggLayer tests share their accounts, so the binary runs them one at a time.
+
+```bash
+make install-tests                                 # install the binary
+miden-client-integration-tests --list              # list the tests
+miden-client-integration-tests --network devnet    # run all tests against devnet
+make integration-test-binary                       # run from source against the local node
+```
+
+Options:
+
+- `-n, --network <NETWORK>` - Network preset: `devnet`, `testnet`, `localhost`, or a custom RPC endpoint (default: `localhost`). Sets defaults for all components (RPC, prover, note transport)
+- `--rpc-url <URL>` - Overrides the RPC endpoint from the network preset
+- `--prover-url <URL>` - Overrides the prover: `devnet`, `testnet`, `localhost`, or a custom URL
+- `--note-transport-url <URL>` - Overrides note transport: `devnet`, `testnet`, or a custom URL
+- `--funding-service <URL>` - Funding service base URL (see [Fees](#fees)). Unset or empty leaves the run without a funder
+- `-t, --timeout <MILLISECONDS>` - Timeout for RPC requests (default: `10000`)
+- `-j, --jobs <NUMBER>` - Number of tests to run in parallel (default: number of CPU cores)
+- `-f, --filter <REGEX>` - Runs only the tests whose names match the pattern
+- `--contains <STRING>` - Runs only the tests whose names contain the string
+- `--exclude <REGEX>` - Skips the tests whose names match the pattern
+- `--retry-count <NUMBER>` - Number of times to retry a failed test (default: `3`)
+- `--list` - Lists the tests without running them
+- `-v, --verbose` - Prints info-level logs from the tests and the client
+
+Test names keep the `test_` prefix, for example `--contains test_fpi`. The allowlist tests need a
+node that enforces the account allowlist, so exclude them on any other node with
+`--exclude allowlist`.
+
 ## Environment Variables
 
-The following environment variables configure the generated test wrappers:
+The following environment variables configure both the standalone binary and the generated test
+wrappers:
 
 - `TEST_MIDEN_NETWORK` - Network preset: `devnet`, `testnet`, `localhost`, or a custom RPC endpoint URL (default: `localhost`). Sets defaults for **all** components
 - `TEST_MIDEN_RPC_URL` - Overrides the RPC endpoint from the network preset
@@ -172,8 +206,10 @@ transaction, one asserting on what a sync reports for instance, should call
 ## Test Case Generation
 
 The build script scans `src/tests/` recursively for functions named `test_*` and generates a
-`#[tokio::test]` wrapper for each in `OUT_DIR/integration_tests.rs`. A new test needs no
-registration.
+`#[tokio::test]` wrapper for each in `OUT_DIR/integration_tests.rs`. It also generates the list of
+tests that the standalone binary runs, in `OUT_DIR/test_registry.rs`. A new test needs no
+registration. A new top-level module under `src/tests/` needs a new `TestCategory` variant in
+`src/main.rs`.
 
 ## Writing Tests
 

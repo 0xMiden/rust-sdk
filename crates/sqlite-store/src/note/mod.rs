@@ -176,29 +176,35 @@ impl SqliteStore {
         conn: &mut Connection,
         notes: &[InputNoteRecord],
     ) -> Result<(), StoreError> {
-        with_write_tx(conn, |tx| {
-            let mut scripts: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-            let mut serialized = Vec::with_capacity(notes.len());
+        with_write_tx(conn, |tx| Self::upsert_input_notes_tx(tx, notes))
+    }
 
-            for note in notes {
-                // A note that carries an inclusion proof makes its block relevant to the client.
-                if let Some(inclusion_proof) = note.inclusion_proof() {
-                    set_block_header_has_client_notes(
-                        tx,
-                        inclusion_proof.location().block_num().as_u64(),
-                        true,
-                    )?;
-                }
+    /// Writes `notes` within the provided database transaction. Does not commit.
+    pub(crate) fn upsert_input_notes_tx(
+        tx: &Transaction<'_>,
+        notes: &[InputNoteRecord],
+    ) -> Result<(), StoreError> {
+        let mut scripts: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut serialized = Vec::with_capacity(notes.len());
 
-                let note_data = serialize_input_note(note);
-                scripts.insert(note_data.script_root.clone(), note_data.script.clone());
-                serialized.push(note_data);
+        for note in notes {
+            // A note that carries an inclusion proof makes its block relevant to the client.
+            if let Some(inclusion_proof) = note.inclusion_proof() {
+                set_block_header_has_client_notes(
+                    tx,
+                    inclusion_proof.location().block_num().as_u64(),
+                    true,
+                )?;
             }
 
-            // Scripts must be written before the notes that reference them by foreign key.
-            batch_upsert_scripts(tx, &scripts)?;
-            batch_insert_input_notes(tx, &serialized)
-        })
+            let note_data = serialize_input_note(note);
+            scripts.insert(note_data.script_root.clone(), note_data.script.clone());
+            serialized.push(note_data);
+        }
+
+        // Scripts must be written before the notes that reference them by foreign key.
+        batch_upsert_scripts(tx, &scripts)?;
+        batch_insert_input_notes(tx, &serialized)
     }
 
     pub(crate) fn get_unspent_input_note_nullifiers(

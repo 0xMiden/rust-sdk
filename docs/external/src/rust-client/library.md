@@ -232,7 +232,17 @@ let tx_id = client.submit_new_transaction(sender_account_id, transaction_request
 
 A successful submission means the node accepted the transaction. Run `client.sync_state().await?` to update its status after the node commits it.
 
-For separate execution, proving, and submission steps, use `execute_transaction`, `prove_transaction`, and `submit_proven_transaction`. Then call `apply_transaction` with the execution result and the submission height to store the effects locally.
+For separate execution, proving, and submission steps, use `execute_transaction`, `prove_transaction`, and `submit_proven_transaction`. `submit_proven_transaction` also stores the effects of the transaction locally.
+
+#### Submissions without a definite outcome
+
+The node can accept a transaction even if the client does not get its answer, for example after a timeout. The client applies the transaction as pending before it submits it, so it keeps data that only the client holds, such as the details of private output notes and the new state of a private account:
+
+- If the node accepts the transaction, it stays pending until a sync commits it.
+- If the submission has no definite outcome, the client returns `ClientError::SubmissionOutcomeUnknown`. The transaction stays pending. A sync commits it if the network includes it, or discards it and rolls back the account if the network does not.
+- If the node rejects the transaction, the client discards it with `DiscardCause::Rejected` and rolls back the account.
+
+If the client stops during a submission, the transaction stays pending, and a sync settles it in the same way. Calling `apply_transaction` for a transaction that the client already tracks does nothing. Batch submissions with `submit_transaction_batch` work as before.
 
 You can decide whether you want the note details to be public or private through the `note_type` parameter.
 You may also customize the transaction request with the other `TransactionRequestBuilder` methods. This allows you to run custom code, with custom note arguments and additional output/input notes as well.

@@ -49,6 +49,7 @@ enum DiscardCause {
   DISCARD_CAUSE_DISCARDED_INITIAL_STATE = 3;
   DISCARD_CAUSE_STALE = 4;
   DISCARD_CAUSE_SUPERSEDED = 5;
+  DISCARD_CAUSE_REJECTED = 6;
 }
 
 // Facts about a transaction the client executed.

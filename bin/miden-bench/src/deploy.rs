@@ -165,12 +165,8 @@ pub async fn deploy_account(client: &mut TestClient, maps: usize) -> anyhow::Res
         println!("  Prove: {:.2?} (tx size: {})", prove_elapsed, format_size(tx_size));
 
         let t = Instant::now();
-        let submission_height = client.submit_proven_transaction(proven_tx, &tx_result).await?;
+        client.submit_proven_transaction(proven_tx, &tx_result).await?;
         println!("  Submit: {:.2?}", t.elapsed());
-
-        let t = Instant::now();
-        client.apply_transaction(&tx_result, submission_height).await?;
-        println!("  Apply: {:.2?}", t.elapsed());
 
         println!("  Total: {:.2?}", deploy_t.elapsed());
     }

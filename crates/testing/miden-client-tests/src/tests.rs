@@ -3032,11 +3032,7 @@ async fn input_note_checks() {
     }
 
     let proven_transaction = client.prove_transaction(&transaction_result).await.unwrap();
-    let submission_height = client
-        .submit_proven_transaction(proven_transaction, &transaction_result)
-        .await
-        .unwrap();
-    Box::pin(client.apply_transaction(&transaction_result, submission_height))
+    Box::pin(client.submit_proven_transaction(proven_transaction, &transaction_result))
         .await
         .unwrap();
     mock_rpc_api.prove_block();

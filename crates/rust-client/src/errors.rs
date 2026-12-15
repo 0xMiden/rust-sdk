@@ -21,7 +21,7 @@ use miden_protocol::errors::{
     ProvenBatchError,
 };
 use miden_protocol::note::NoteId;
-use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
+use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 // RE-EXPORTS
 // ================================================================================================
 pub use miden_standards::errors::CodeBuilderError;
@@ -205,32 +205,17 @@ pub enum ClientError {
         source: RpcError,
     },
     #[error(
-        "transaction {} was accepted into the node's mempool at block {} but the local store \
-         update failed. The pending store update is attached and can be re-applied later via \
-         `apply_transaction_update`. Resubmitting the same transaction will be rejected if the \
-         original is still in the mempool or has been finalized in a block, because the \
-         account (and network) state has already been mutated by the accepted copy.",
-        pending_update.executed_transaction().id(),
-        pending_update.submission_height()
-    )]
-    ApplyTransactionAfterSubmitFailed {
-        pending_update: Box<crate::transaction::TransactionStoreUpdate>,
-        #[source]
-        source: Box<ClientError>,
-    },
-    #[error(
         "submission of transaction {} came back without a definite outcome, so the node may or \
-         may not have accepted it; nothing was recorded locally",
+         may not have accepted it; the transaction stays pending locally",
         transaction.id()
     )]
     SubmissionOutcomeUnknown {
         /// The transaction as submitted. Pass it back to
-        /// [`Client::submit_proven_transaction`](crate::Client::submit_proven_transaction)
-        /// alongside `transaction_inputs` to retry, or track `transaction.id()` instead.
+        /// [`Client::submit_proven_transaction`](crate::Client::submit_proven_transaction) with
+        /// `transaction_result` to retry, or track `transaction.id()` instead.
         transaction: Box<ProvenTransaction>,
-        /// The inputs the submission sealed. Required to retry: they cannot be recovered from the
-        /// proven transaction, which only commits to them.
-        transaction_inputs: Box<TransactionInputs>,
+        /// The execution result of the transaction. Required to retry.
+        transaction_result: Box<crate::transaction::TransactionResult>,
         #[source]
         source: RpcError,
     },
@@ -355,32 +340,17 @@ impl From<&ClientError> for Option<ErrorHint> {
                           or provide the seed when importing.".to_string(),
                 docs_url: Some(TROUBLESHOOTING_DOC),
             }),
-            ClientError::ApplyTransactionAfterSubmitFailed { pending_update, .. } => {
-                let tx_id = pending_update.executed_transaction().id();
-                let submission_height = pending_update.submission_height();
-                Some(ErrorHint {
-                    message: format!(
-                        "Transaction {tx_id} was accepted into the node's mempool at block \
-                         {submission_height} but the local store update failed. The pending \
-                         update is attached to this error as `pending_update`; you can re-apply \
-                         it later via `Client::apply_transaction_update`. Do NOT resubmit the \
-                         same transaction: if the original is still in the mempool or has been \
-                         finalized in a block, the account (and network) state has already been \
-                         mutated by the accepted copy, so the node will reject the retry."
-                    ),
-                    docs_url: Some(TROUBLESHOOTING_DOC),
-                })
-            },
             ClientError::SubmissionOutcomeUnknown { transaction, .. } => {
                 let tx_id = transaction.id();
                 Some(ErrorHint {
                     message: format!(
                         "Do not build and submit a replacement for {tx_id}: that would be a \
                          different transaction, and it would be rejected as a conflict if the \
-                         original landed. Either retry with the `transaction` and \
-                         `transaction_inputs` attached to this error, whose id is fixed so it \
-                         cannot double spend, or keep syncing and check `get_transactions` for \
-                         {tx_id} until it commits or expires."
+                         original landed. The client keeps {tx_id} as a pending transaction, so a \
+                         sync commits it once it is included, or discards it and rolls the account \
+                         back if it is not. You can also retry with the `transaction` and \
+                         `transaction_result` attached to this error, whose id is fixed so it \
+                         cannot double spend."
                     ),
                     docs_url: Some(TROUBLESHOOTING_DOC),
                 })

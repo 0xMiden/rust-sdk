@@ -18,6 +18,7 @@
 * [FEATURE][rust] Added the protobuf encoding of `TransactionStoreUpdate` to `miden-client-proto`, and `ProtobufValue` implementations for `InputNoteRecord`, `OutputNoteRecord` and `NoteTagRecord` ([#2768](https://github.com/0xMiden/rust-sdk/pull/2768)).
 * [FEATURE][cli] Added `call --trace`, which prints the hierarchy of procedure calls the execution made, with the arguments, return value and cycle count of each call. By default only the contract's own procedures are shown; `-v` adds library functions and `-vv` shows every frame that has a name. It requires `--package`, which names the frames. Behind the new `trace` cargo feature ([#2791](https://github.com/0xMiden/rust-sdk/pull/2791)).
 * [FEATURE][rust] Added `Client::execute_program_with_trace` and the `trace` feature, which records a program execution against the transaction host. `replay_call_trace` replays the recording through the debug engine to produce a `CallTrace`. The replay blocks the thread, so the caller chooses where it runs ([#2791](https://github.com/0xMiden/rust-sdk/pull/2791)).
+* [FEATURE][rust] `Client::submit_proven_transaction` applies the transaction as pending before it submits it, so the client keeps the private data of a transaction that the node accepts when the response is lost or the client stops.
 * [FEATURE][rust] Added `Client::execute_for_summary`, which executes a transaction that needs signatures and returns the `TransactionSummary` to sign without changing the store. It returns `ClientError::NoSignaturesRequired` when the transaction needs no signatures ([#2820](https://github.com/0xMiden/rust-sdk/pull/2820)).
 
 ### Fixes
@@ -48,6 +49,10 @@
 
 ### Breaking Changes
 
+* [BREAKING][behavior][rust,cli] `Client::submit_proven_transaction` applies the transaction itself, at the chain tip of the node, and discards it with the new `DiscardCause::Rejected` if the node rejects it. `Client::apply_transaction` and `Client::apply_transaction_update` do nothing for a transaction that the client tracks as pending or committed.
+* [BREAKING][param][rust] `Client::submit_proven_transaction` takes a `&TransactionResult` instead of the transaction inputs. `ClientError::SubmissionOutcomeUnknown` carries the `TransactionResult` instead of the `TransactionInputs`.
+* [BREAKING][type][rust,store] Added `Store::discard_transaction`, which discards a rejected pending transaction and rolls the account back.
+* [BREAKING][removal][rust] Removed `ClientError::ApplyTransactionAfterSubmitFailed`. `Client::submit_proven_transaction` applies the transaction before it submits it, so this error cannot occur.
 * [BREAKING][type][rust] Added `Store::get_procedure`, `Store::insert_procedures`, `Store::get_code_witnesses` and `Store::get_code_tree_root`, which implementations of `Store` must implement ([#2818](https://github.com/0xMiden/rust-sdk/pull/2818)).
 * [BREAKING][type][rust,store] Added the `StoreError::StaleUpdate` variant and the `StaleUpdate` enum, so exhaustive matches on `StoreError` must handle it. `SqliteStore` returns it instead of `StoreError::DatabaseError` when an account update is not based on the stored account state ([#2538](https://github.com/0xMiden/rust-sdk/pull/2538)).
 * [BREAKING][param][rust] `StateSyncUpdate::from_parts` takes `block_from`, the sync height that the update was built from, as its first argument. `Client::apply_state_sync` and `Client::apply_chain_updates` return `StaleUpdate::SyncHeightMismatch` if the store is at a different sync height ([#2538](https://github.com/0xMiden/rust-sdk/pull/2538)).

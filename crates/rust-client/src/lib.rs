@@ -412,7 +412,8 @@ pub struct Client<AUTH> {
     /// Cached [`PartialMmr`] for the chain's MMR. Lazily built from the store and kept in sync
     /// across sync/prune operations. `None` forces a rebuild on next access.
     partial_mmr: Option<CachedPartialMmr>,
-    /// Observers fired by `apply_transaction`. See [`Client::with_transaction_observer`].
+    /// Observers that run when the client stores a transaction. See
+    /// [`Client::with_transaction_observer`].
     transaction_observers: Vec<Arc<dyn transaction::TransactionObserver>>,
 }
 

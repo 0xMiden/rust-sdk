@@ -5,7 +5,7 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_client_core::store::{TransactionFilter, TransactionFilterQuery};
+use miden_client_core::store::{InputNoteRecord, TransactionFilter, TransactionFilterQuery};
 use miden_client_core::transaction::{
     BatchStoreUpdate,
     TransactionDetails,
@@ -231,6 +231,23 @@ impl SqliteStore {
         with_write_tx(conn, |tx| {
             let mut forest = ScopedAccountForest::new(SqliteForestBackend::new(tx))?;
             Self::apply_transaction_in_txn(tx, &mut forest, tx_update)
+        })
+    }
+
+    pub(crate) fn discard_transaction(
+        conn: &mut Connection,
+        transaction: &TransactionRecord,
+        released_notes: &[InputNoteRecord],
+    ) -> Result<(), StoreError> {
+        with_write_tx(conn, |tx| {
+            upsert_transaction_record(tx, transaction)?;
+
+            let mut forest = ScopedAccountForest::new(SqliteForestBackend::new(tx))?;
+            let discarded_state =
+                [(transaction.details.account_id, transaction.details.final_account_state)];
+            Self::undo_account_state(tx, &mut forest, &discarded_state)?;
+
+            Self::upsert_input_notes_tx(tx, released_notes)
         })
     }
 

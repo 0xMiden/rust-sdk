@@ -55,6 +55,7 @@ use super::{create_test_client, seed_mock_transaction_encryption_key};
 const VERIFICATION_BASE_FEE: u32 = 500;
 const FEE_ASSET_BALANCE: u64 = 1_000_000;
 const APPROVAL_EXPIRATION_DELTA: u32 = 100;
+const TX_DISCARD_DELTA: u32 = 20;
 
 fn fee_faucet_id() -> AccountId {
     ACCOUNT_ID_FEE_FAUCET.try_into().unwrap()
@@ -64,6 +65,15 @@ fn fee_faucet_id() -> AccountId {
 /// The keystore holds the keys of the approver and of the guardian.
 async fn guarded_multisig_client(
     account_type: AccountType,
+) -> (TestClient, Arc<MockRpcApi>, Account) {
+    Box::pin(guarded_multisig_client_with_discard_delta(account_type, None)).await
+}
+
+/// Like [`guarded_multisig_client`], with the client discarding pending transactions as stale
+/// `tx_discard_delta` blocks after their submission.
+async fn guarded_multisig_client_with_discard_delta(
+    account_type: AccountType,
+    tx_discard_delta: Option<u32>,
 ) -> (TestClient, Arc<MockRpcApi>, Account) {
     let approver_key = AuthSecretKey::new_falcon512_poseidon2();
     let guardian_key = AuthSecretKey::new_falcon512_poseidon2();
@@ -100,7 +110,7 @@ async fn guarded_multisig_client(
             .rpc(rpc_api.clone())
             .sqlite_store(create_test_store_path())
             .authenticator(Arc::new(keystore))
-            .tx_discard_delta(None)
+            .tx_discard_delta(tx_discard_delta)
             .build()
             .await
             .unwrap(),
@@ -239,6 +249,47 @@ async fn pending_summary_commits_on_sync(#[case] account_type: AccountType) {
         .pop()
         .unwrap();
     assert!(output.inclusion_proof().is_some());
+}
+
+/// A pending summary is not discarded as stale, only at its expiration.
+#[tokio::test]
+async fn pending_summary_is_never_stale_and_expires_at_its_approval_expiration() {
+    let (mut client, rpc_api, account) = Box::pin(guarded_multisig_client_with_discard_delta(
+        AccountType::Private,
+        Some(TX_DISCARD_DELTA),
+    ))
+    .await;
+    let auth_args = auth_args(&client, true).await;
+    let (request, note) = payment_to_self(account.id(), &auth_args);
+    let summary = summary_of(&mut client, account.id(), request).await;
+    let chain_tip = rpc_api.get_chain_tip_block_num();
+
+    let tx_id = client.insert_pending_transaction(&summary).await.unwrap();
+
+    let record = transaction_record(&client, tx_id).await;
+    assert_eq!(record.details.submission_height, BlockNumber::MAX);
+    let output = client
+        .get_output_notes(NoteFilter::List(vec![note.id()]))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(output.expected_height(), chain_tip);
+
+    rpc_api.advance_blocks(TX_DISCARD_DELTA + 1);
+    client.sync_state().await.unwrap();
+    assert!(matches!(
+        transaction_record(&client, tx_id).await.status,
+        TransactionStatus::Pending
+    ));
+
+    let expiration = record.details.expiration_block_num.as_u32();
+    rpc_api.advance_blocks(expiration - rpc_api.get_chain_tip_block_num().as_u32());
+    client.sync_state().await.unwrap();
+    assert!(matches!(
+        transaction_record(&client, tx_id).await.status,
+        TransactionStatus::Discarded(DiscardCause::Expired)
+    ));
 }
 
 #[tokio::test]

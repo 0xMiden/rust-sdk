@@ -929,7 +929,19 @@ where
         tx_result: &TransactionResult,
         submission_height: BlockNumber,
     ) -> Result<TransactionStoreUpdate, TransactionStoreUpdateError> {
-        let note_updates = self.get_note_updates(submission_height, tx_result).await?;
+        self.transaction_store_update(tx_result, submission_height, submission_height)
+            .await
+    }
+
+    /// Builds a [`TransactionStoreUpdate`] whose output notes are expected from `note_height` and
+    /// whose record carries `submission_height`.
+    async fn transaction_store_update(
+        &self,
+        tx_result: &TransactionResult,
+        note_height: BlockNumber,
+        submission_height: BlockNumber,
+    ) -> Result<TransactionStoreUpdate, TransactionStoreUpdateError> {
+        let note_updates = self.get_note_updates(note_height, tx_result).await?;
 
         // Only expected input notes need tags; output notes are committed (with proofs) via
         // account-matched transaction sync.
@@ -967,8 +979,13 @@ where
         let tx_update = self.get_transaction_store_update(tx_result, submission_height).await?;
 
         self.apply_transaction_update(tx_update).await?;
+        self.notify_transaction_observers(tx_result).await;
 
-        // Fire transaction observers. Per-observer failures are logged.
+        Ok(())
+    }
+
+    /// Runs the transaction observers on an applied transaction. Per-observer failures are logged.
+    async fn notify_transaction_observers(&self, tx_result: &TransactionResult) {
         for observer in &self.transaction_observers {
             if let Err(err) = observer.apply(tx_result).await {
                 tracing::warn!(
@@ -978,8 +995,6 @@ where
                 );
             }
         }
-
-        Ok(())
     }
 
     /// Records the transaction of a guarded multisig `summary`, which another party (for example
@@ -987,10 +1002,11 @@ where
     /// account and note changes to the store and runs the transaction observers, like
     /// [`Client::apply_transaction`].
     ///
-    /// A later sync commits or discards it like a transaction the client submitted. The account
-    /// must be at the state the summary was built against, and the call must happen before the
-    /// transaction can be included in a block. The client cannot check the summary's signatures, so
-    /// only insert a summary that is sent to be executed.
+    /// A later sync commits or discards it like a transaction the client submitted, but never as
+    /// stale: its submission height is set to [`BlockNumber::MAX`]. The account must be at the
+    /// state the summary was built against, and the call must happen before the transaction can
+    /// be included in a block. The client cannot check the summary's signatures, so only insert a
+    /// summary that is sent to be executed.
     ///
     /// # Errors
     ///
@@ -1016,7 +1032,11 @@ where
         let tx_result = Box::new(self.pending_transaction_result(account, pending).await?);
 
         let (chain_tip, _) = self.rpc_api.get_block_header_by_number(None, false).await?;
-        self.apply_transaction(&tx_result, chain_tip.block_num()).await?;
+        let tx_update = self
+            .transaction_store_update(&tx_result, chain_tip.block_num(), BlockNumber::MAX)
+            .await?;
+        self.apply_transaction_update(tx_update).await?;
+        self.notify_transaction_observers(&tx_result).await;
 
         Ok(tx_result.id())
     }

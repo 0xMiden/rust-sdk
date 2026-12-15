@@ -92,7 +92,9 @@ pub struct TransactionDetails {
     pub output_notes: RawOutputNotes,
     /// Block number for the block against which the transaction was executed.
     pub block_num: BlockNumber,
-    /// Block number at which the transaction was submitted.
+    /// Block number at which the transaction was submitted. [`BlockNumber::MAX`] for a transaction
+    /// recorded with [`insert_pending_transaction`](crate::Client::insert_pending_transaction), so
+    /// it is never discarded as stale.
     pub submission_height: BlockNumber,
     /// Block number at which the transaction is set to expire.
     pub expiration_block_num: BlockNumber,

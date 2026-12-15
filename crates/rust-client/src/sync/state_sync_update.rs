@@ -349,6 +349,7 @@ impl TransactionUpdateTracker {
         new_sync_height: BlockNumber,
         tx_discard_delta: Option<u32>,
     ) {
+        // Skips transactions recorded with `insert_pending_transaction` (submission height MAX).
         if let Some(tx_discard_delta) = tx_discard_delta {
             self.discard_transaction_with_predicate(
                 |transaction| {

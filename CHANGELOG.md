@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.2 (TBD)
+
+### Fixes
+
+* [FIX][rust] Transactions recorded with `Client::insert_pending_transaction` are no longer discarded as stale. Their submission height is set to `BlockNumber::MAX`.
+
 ## 0.19.1 (2026-12-11)
 
 ### Features

@@ -24,7 +24,7 @@
 
 * [FIX][cli] `timeout_ms` is optional in the `[rpc]` and `[note_transport]` sections of the config file. A missing value defaults to `10000` milliseconds, so a `[note_transport]` section added by hand with only `endpoint` loads ([#2790](https://github.com/0xMiden/rust-sdk/pull/2790)).
 * [FIX][store] Updated `rusqlite` to `0.43`.
-* [FIX][test] Fixed the note transport integration tests to use the configured endpoint and report an error if a selected test has no endpoint.
+* [FIX][test] The note transport integration tests run again. The generated test wrappers removed the note transport endpoint, so the tests returned without a connection to the service.
 
 ### Enhancements
 

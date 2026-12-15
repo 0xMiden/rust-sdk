@@ -9,8 +9,10 @@ the environment the tests need:
 
 ```bash
 make start-node-background
-make integration-test-non-agglayer   # everything except agglayer
+make start-note-transport-background
+make integration-test-non-agglayer   # includes note transport, excludes AggLayer and allowlist
 make integration-test-agglayer       # only agglayer, serialized
+make stop-note-transport
 make stop-node
 ```
 
@@ -18,6 +20,20 @@ To run a subset directly, use a nextest filter expression:
 
 ```bash
 cargo nextest run --workspace --release --test=integration -E 'test(/fpi/)'
+```
+
+### Note transport
+
+Only the transport tests connect to the note transport service. Each test requires a transport
+endpoint. `make integration-test-non-agglayer` uses the local service by default.
+`make integration-test` and `make integration-test-dev` exclude these tests unless you set
+`TEST_MIDEN_NOTE_TRANSPORT_URL` or select the `devnet` or `testnet` preset.
+
+To run only the transport tests against the local node and transport service, use
+
+```bash
+TEST_MIDEN_NOTE_TRANSPORT_URL=http://127.0.0.1:57292 MIDEN_FUNDING_SERVICE_URL=http://127.0.0.1:50401 \
+  cargo nextest run -p miden-client-integration-tests --release --test=integration -E 'test(/^transport_/)'
 ```
 
 ## Environment Variables

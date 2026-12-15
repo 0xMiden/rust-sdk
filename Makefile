@@ -22,7 +22,18 @@ FEATURES_LINT=--features "testing std dap trace"
 FEATURES_INTEGRATION=--features miden-client-cli/trace
 WARNINGS=RUSTDOCFLAGS="-D warnings"
 
-TEST_MIDEN_NOTE_TRANSPORT_URL?=http://127.0.0.1:57292
+# CI reports each nextest run before the next run replaces its JUnit report.
+NEXTEST_RUN ?= cargo nextest run
+TRANSPORT_TESTS := package(=miden-client-integration-tests) and test(/^transport_/)
+
+# A local node can run without note transport. Exclude the transport tests from the default and
+# development runs unless the user configures the service.
+INTEGRATION_TEST_FILTER := not test(/allowlist/)
+ifeq ($(strip $(TEST_MIDEN_NOTE_TRANSPORT_URL) $(filter devnet testnet,$(TEST_MIDEN_NETWORK))),)
+INTEGRATION_TEST_FILTER += and not ($(TRANSPORT_TESTS))
+# CI starts a local transport service for this target.
+integration-test-non-agglayer: export TEST_MIDEN_NOTE_TRANSPORT_URL := http://127.0.0.1:57292
+endif
 
 # Pre-deployed agglayer accounts the agglayer tests transact with, written here by
 # `start-test-node.sh`. Against a deployed network, point this at the accounts deployed there.
@@ -102,11 +113,11 @@ serve-docs: ## Serves the docs
 
 .PHONY: test
 test: ## Run tests
-	cargo nextest run --workspace --release --lib $(FEATURES_CLIENT)
+	$(NEXTEST_RUN) --workspace --release --lib $(FEATURES_CLIENT)
 
 .PHONY: test-miden-bench
 test-miden-bench: ## Run miden-bench CLI tests
-	cargo nextest run --package miden-client-bench --release --test=integration
+	$(NEXTEST_RUN) --package miden-client-bench --release --test=integration
 
 .PHONY: test-docs
 test-docs: ## Run documentation tests
@@ -146,18 +157,20 @@ start-note-transport:
 
 .PHONY: integration-test
 integration-test: ## Run integration tests
-	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) cargo nextest run --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'not test(/allowlist/)'
+	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) $(NEXTEST_RUN) --workspace --release --test=integration $(FEATURES_INTEGRATION) -E '$(INTEGRATION_TEST_FILTER)'
 
 # The agglayer tests run in their own job against their own node: they spend most of their time
 # waiting on network transactions, so sharing a node with the rest only stretches everyone out.
 .PHONY: integration-test-non-agglayer
 integration-test-non-agglayer: ## Run every integration test except the agglayer ones, ignored tests included (requires note transport service)
-	TEST_MIDEN_NOTE_TRANSPORT_URL=$(TEST_MIDEN_NOTE_TRANSPORT_URL) cargo nextest run --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'not test(/agglayer/) and not test(/allowlist/)'
-	cargo nextest run --workspace --release --test=integration $(FEATURES_INTEGRATION) --run-ignored ignored-only -- import_genesis_accounts_can_be_used_for_transactions
+	# Run transport separately so the job fails if discovery misses the entire group.
+	$(NEXTEST_RUN) --workspace --release --test=integration $(FEATURES_INTEGRATION) -E '$(TRANSPORT_TESTS)' --no-tests=fail --status-level=pass
+	$(NEXTEST_RUN) --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'not test(/agglayer/) and not test(/allowlist/) and not ($(TRANSPORT_TESTS))'
+	$(NEXTEST_RUN) --workspace --release --test=integration $(FEATURES_INTEGRATION) --run-ignored ignored-only -- import_genesis_accounts_can_be_used_for_transactions
 
 .PHONY: integration-test-agglayer
 integration-test-agglayer: ## Run only the agglayer integration tests
-	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) cargo nextest run --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'test(/agglayer/)'
+	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) $(NEXTEST_RUN) --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'test(/agglayer/)'
 
 # The allowlist tests need a node that enforces the account allowlist, which rejects the account
 # creations every other test does. They run in their own job against their own node, started with
@@ -166,7 +179,7 @@ integration-test-agglayer: ## Run only the agglayer integration tests
 # they create through the same service.
 .PHONY: integration-test-allowlist
 integration-test-allowlist: ## Run only the account allowlist integration tests (requires MIDEN_ACCOUNT_ALLOWLIST=1 on the node)
-	MIDEN_NODE_ADMIN_URL=$(MIDEN_NODE_ADMIN_URL) cargo nextest run --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'test(/allowlist/)'
+	MIDEN_NODE_ADMIN_URL=$(MIDEN_NODE_ADMIN_URL) $(NEXTEST_RUN) --workspace --release --test=integration $(FEATURES_INTEGRATION) -E 'test(/allowlist/)'
 
 .PHONY: integration-test-miden-bench
 integration-test-miden-bench: install-bench ## Run miden-bench smoke tests
@@ -174,11 +187,11 @@ integration-test-miden-bench: install-bench ## Run miden-bench smoke tests
 
 .PHONY: test-dev
 test-dev: ## Run tests with debug assertions enabled via test-dev profile
-	cargo nextest run --workspace --cargo-profile test-dev --lib $(FEATURES_CLIENT)
+	$(NEXTEST_RUN) --workspace --cargo-profile test-dev --lib $(FEATURES_CLIENT)
 
 .PHONY: integration-test-dev
 integration-test-dev: ## Run integration tests with debug assertions enabled via test-dev profile
-	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) cargo nextest run --workspace --cargo-profile test-dev --test=integration $(FEATURES_INTEGRATION) -E 'not test(/allowlist/)'
+	AGGLAYER_ACCOUNTS_DIR=$(AGGLAYER_ACCOUNTS_DIR) $(NEXTEST_RUN) --workspace --cargo-profile test-dev --test=integration $(FEATURES_INTEGRATION) -E '$(INTEGRATION_TEST_FILTER)'
 
 
 # --- Installing ----------------------------------------------------------------------------------

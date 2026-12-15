@@ -30,14 +30,7 @@ const TOKIO_TEST_WRAPPER: &str = r#"/// Auto-generated tokio test wrapper for {O
 async fn {TEST_FUNCTION_NAME}() -> Result<()> {{
     miden_client_integration_tests::init_tracing();
 
-    // ClientConfig::default() resolves TEST_MIDEN_NETWORK, TEST_MIDEN_RPC_URL,
-    // TEST_MIDEN_PROVER_URL, TEST_MIDEN_NOTE_TRANSPORT_URL, and MIDEN_TEST_TIMEOUT.
-    // Note transport is cleared here to avoid eager gRPC connections for every test;
-    // transport tests configure their own transport via TEST_MIDEN_NOTE_TRANSPORT_URL.
-    // The funding service comes from MIDEN_FUNDING_SERVICE_URL, since a `#[tokio::test]` wrapper
-    // has no arguments of its own to read.
-    let client_config = ClientConfig::default()
-        .with_note_transport_endpoint(None)
+    let client_config = {CLIENT_CONFIG}
         .with_funding_service(funding::funding_service_from_env().as_deref())?;
     {ORIGINAL_FUNCTION_NAME}(client_config).await
 }}"#;
@@ -248,7 +241,7 @@ fn parse_test_function_name(line: &str) -> Option<String> {
 /// - `TEST_MIDEN_RPC_URL` - Overrides the RPC endpoint from the network preset
 /// - `TEST_MIDEN_PROVER_URL` - Overrides the prover: "devnet", "testnet", "local", or a custom URL
 ///   (default: derived from network)
-/// - `TEST_MIDEN_NOTE_TRANSPORT_URL` - Used by transport tests directly (not in generated wrappers)
+/// - `TEST_MIDEN_NOTE_TRANSPORT_URL` - Overrides the network preset for the transport tests.
 /// - `MIDEN_TEST_TIMEOUT` - Test timeout in milliseconds (default: 10000)
 /// - `RUST_LOG` - Filters the `tracing` output of the tests (default: info)
 fn generate_integration_tests(test_cases: &[TestCaseInfo]) -> String {
@@ -282,8 +275,16 @@ fn generate_integration_tests(test_cases: &[TestCaseInfo]) -> String {
         // "test_" prefix
         let test_fn_name = test_case.function_name.strip_prefix(TEST_PREFIX).unwrap().to_string();
 
+        // Only transport tests need a connection to the note transport service.
+        let client_config = if test_case.module_path == "transport" {
+            "ClientConfig::default()"
+        } else {
+            "ClientConfig::default().with_note_transport_endpoint(None)"
+        };
+
         // Use template and substitute placeholders
         let test_wrapper = TOKIO_TEST_WRAPPER
+            .replace("{CLIENT_CONFIG}", client_config)
             .replace("{ORIGINAL_FUNCTION_NAME}", &test_case.function_name)
             .replace("{TEST_FUNCTION_NAME}", &test_fn_name);
 

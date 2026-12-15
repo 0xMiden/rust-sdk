@@ -8,7 +8,7 @@ miden_bench=false
 
 while IFS= read -r -d '' path; do
   case "$path" in
-    Cargo.toml|Cargo.lock|Makefile|rust-toolchain.toml|.cargo/*|.config/nextest.toml|.github/workflows/test.yml|.github/actions/cleanup-runner/*|.github/scripts/select-system-tests*.sh|scripts/testdata/insecure-golden-storage-key/*)
+    Cargo.toml|Cargo.lock|Makefile|rust-toolchain.toml|.cargo/*|.config/nextest.toml|.github/workflows/test.yml|.github/actions/cleanup-runner/*|.github/scripts/select-system-tests*.sh|.github/scripts/run-nextest.py|scripts/testdata/insecure-golden-storage-key/*)
       agglayer=true
       integration=true
       miden_bench=true

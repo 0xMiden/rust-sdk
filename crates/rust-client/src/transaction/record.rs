@@ -7,11 +7,7 @@ use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::{RawOutputNotes, TransactionId, TransactionScript};
 use miden_tx::utils::serde::{
-    ByteReader,
-    ByteWriter,
-    Deserializable,
-    DeserializationError,
-    Serializable,
+    ByteReader, ByteWriter, Deserializable, DeserializationError, Serializable,
 };
 
 // TRANSACTION RECORD
@@ -92,9 +88,7 @@ pub struct TransactionDetails {
     pub output_notes: RawOutputNotes,
     /// Block number for the block against which the transaction was executed.
     pub block_num: BlockNumber,
-    /// Block number at which the transaction was submitted. [`BlockNumber::MAX`] for a transaction
-    /// recorded with [`insert_pending_transaction`](crate::Client::insert_pending_transaction), so
-    /// it is never discarded as stale.
+    /// Block number at which the transaction was submitted.
     pub submission_height: BlockNumber,
     /// Block number at which the transaction is set to expire.
     pub expiration_block_num: BlockNumber,

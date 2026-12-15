@@ -36,6 +36,7 @@
 * [test] The integration tests no longer fund accounts that never submit a transaction ([#2839](https://github.com/0xMiden/rust-sdk/pull/2839)).
 * [test] The integration tests fund each account with enough of the native asset to pay for at least 10 transactions at the chain's base fee, instead of a fixed 10,000,000 base units ([#2838](https://github.com/0xMiden/rust-sdk/pull/2838)).
 * [rust] `miden-client` has no build script and no direct dependency on `tonic` or `prost`. Its `tonic` feature only turns on `miden-client-grpc` ([#2845](https://github.com/0xMiden/rust-sdk/pull/2845)).
+* [test] The integration tests drop or merge tests that repeat the flow of another test, and the custom prover error check moves to the unit tests ([#2841](https://github.com/0xMiden/rust-sdk/pull/2841)).
 
 ### Features
 

@@ -24,7 +24,7 @@ use thiserror::Error;
 use crate::ClientError;
 use crate::rpc::NodeRpcClient;
 use crate::rpc::domain::note::CommittedNote;
-use crate::store::data_store::{ClientDataStore, MastForestCache};
+use crate::store::data_store::ClientDataStore;
 use crate::store::{InputNoteRecord, NoteFilter, Store, StoreError};
 use crate::sync::{NoteTagSource, NoteUpdateAction, OnNoteReceived};
 use crate::transaction::{
@@ -58,8 +58,7 @@ fn is_relevant(consumption_status: &NoteConsumptionStatus) -> bool {
 /// combination of script root and note inputs. For example, a P2ID note is relevant for a specific
 /// account ID if this ID is its first note input.
 ///
-/// Screening calls share the MAST forest cache. Each call reads current execution inputs from the
-/// store.
+/// Each call reads current execution inputs from the store.
 #[derive(Clone)]
 pub struct NoteScreener {
     /// A reference to the client's store, used to fetch necessary data to check consumability.
@@ -68,28 +67,11 @@ pub struct NoteScreener {
     tx_args: Option<TransactionArgs>,
     /// RPC client used for lazy-loading foreign account data during note screening.
     rpc_api: Arc<dyn NodeRpcClient>,
-    /// MAST forests shared by the data stores of this screener.
-    mast_forest_cache: Arc<MastForestCache>,
 }
 
 impl NoteScreener {
     pub fn new(store: Arc<dyn Store>, rpc_api: Arc<dyn NodeRpcClient>) -> Self {
-        Self {
-            store,
-            tx_args: None,
-            rpc_api,
-            mast_forest_cache: Arc::new(MastForestCache::default()),
-        }
-    }
-
-    /// Uses `mast_forest_cache` for the MAST forests of the screening executions, so that they
-    /// share it with the other data stores of the client.
-    pub(crate) fn with_mast_forest_cache(
-        mut self,
-        mast_forest_cache: Arc<MastForestCache>,
-    ) -> Self {
-        self.mast_forest_cache = mast_forest_cache;
-        self
+        Self { store, tx_args: None, rpc_api }
     }
 
     /// Sets the transaction arguments to use when checking note consumability. If not set, a
@@ -107,12 +89,7 @@ impl NoteScreener {
     }
 
     fn data_store(&self) -> ClientDataStore {
-        ClientDataStore::new(
-            self.store.clone(),
-            self.rpc_api.clone(),
-            self.mast_forest_cache.clone(),
-        )
-        .with_execution_input_cache()
+        ClientDataStore::new(self.store.clone(), self.rpc_api.clone()).with_execution_input_cache()
     }
 
     /// Checks whether the provided note could be consumed by any of the accounts tracked by this

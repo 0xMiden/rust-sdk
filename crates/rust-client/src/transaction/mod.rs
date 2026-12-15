@@ -462,11 +462,7 @@ where
 
         let prep = self.prepare_transaction(&account, transaction_request).await?;
 
-        let data_store = ClientDataStore::new(
-            self.store.clone(),
-            self.rpc_api.clone(),
-            self.mast_forest_cache.clone(),
-        );
+        let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
         data_store.register_note_scripts(prep.output_note_scripts());
         data_store.register_block_numbers(prep.block_numbers.iter().copied());
         for fpi_account in &prep.foreign_account_inputs {
@@ -1263,11 +1259,7 @@ where
             .await?
             .ok_or(ClientError::AccountDataNotFound(account_id))?;
 
-        let data_store = ClientDataStore::new(
-            self.store.clone(),
-            self.rpc_api.clone(),
-            self.mast_forest_cache.clone(),
-        );
+        let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
 
         // Ensure code is loaded on MAST store
         data_store.account_code().load_account_code(&account_code);

@@ -13,8 +13,7 @@ use crate::utils::RwLock;
 /// procedures.
 ///
 /// The code registry does not necessarily hold account code, so the data store keeps it in memory
-/// for the duration of its executions. It is kept apart from the client's MAST forest cache, so
-/// that it is never evicted during an execution.
+/// for the duration of its executions.
 #[derive(Default)]
 pub struct AccountCodeStore {
     forests: RwLock<BTreeMap<Word, LoadedMastForest>>,

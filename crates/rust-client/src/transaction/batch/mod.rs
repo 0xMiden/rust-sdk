@@ -181,11 +181,7 @@ where
     ///
     /// See the module-level docs for usage and constraints.
     pub fn new_transaction_batch(&self) -> BatchBuilder {
-        let inner_data_store = ClientDataStore::new(
-            self.store.clone(),
-            self.rpc_api.clone(),
-            self.mast_forest_cache.clone(),
-        );
+        let inner_data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
         BatchBuilder {
             data_store: InMemoryBatchDataStore::new(inner_data_store),
             pushed_txs: Vec::new(),

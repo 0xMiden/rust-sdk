@@ -2585,7 +2585,7 @@ async fn note_screening_is_skipped_for_user_tags() {
 /// separated per account so one account never receives another's state.
 #[tokio::test]
 async fn execution_input_cache_matches_uncached_reads() {
-    use miden_client::testing::{ClientDataStore, DataStore, MastForestCache};
+    use miden_client::testing::{ClientDataStore, DataStore};
 
     let (mut client, _mock_rpc_api) = Box::pin(create_test_client()).await;
 
@@ -2599,11 +2599,8 @@ async fn execution_input_cache_matches_uncached_reads() {
     let store = client.test_store().clone();
     let rpc_api = client.test_rpc_api().clone();
 
-    let cached =
-        ClientDataStore::new(store.clone(), rpc_api.clone(), Arc::new(MastForestCache::default()))
-            .with_execution_input_cache();
-    let uncached =
-        ClientDataStore::new(store.clone(), rpc_api, Arc::new(MastForestCache::default()));
+    let cached = ClientDataStore::new(store.clone(), rpc_api.clone()).with_execution_input_cache();
+    let uncached = ClientDataStore::new(store.clone(), rpc_api);
 
     let miss = cached.get_transaction_inputs(first, blocks.clone()).await.unwrap();
     let fresh = uncached.get_transaction_inputs(first, blocks.clone()).await.unwrap();
@@ -2622,24 +2619,20 @@ async fn execution_input_cache_matches_uncached_reads() {
     assert_eq!(other.0.id(), second);
 }
 
-/// A MAST forest that is not in memory is read from the code registry of the store and added to the
-/// client's cache. The transaction kernel and the libraries are served from memory with their debug
-/// info. Account code is served from the data store. Neither is added to the cache.
+/// A MAST forest that is not in memory is read from the code registry of the store. The transaction
+/// kernel and the libraries are served from memory with their debug info. Account code is served
+/// from the data store.
 #[tokio::test]
-async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
-    use miden_client::testing::{ClientDataStore, DataStore, MastForestCache};
+async fn data_store_reads_mast_forests_from_the_store() {
+    use miden_client::testing::{ClientDataStore, DataStore};
     use miden_protocol::ProtocolLib;
     use miden_protocol::block::code_tree::CodeTree;
     use miden_protocol::code::ProcedureRoot;
 
     let (mut client, _mock_rpc_api) = Box::pin(create_test_client()).await;
     let (wallet, _faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
-    let cache = Arc::new(MastForestCache::default());
-    let data_store = ClientDataStore::new(
-        client.test_store().clone(),
-        client.test_rpc_api().clone(),
-        cache.clone(),
-    );
+    let data_store =
+        ClientDataStore::new(client.test_store().clone(), client.test_rpc_api().clone());
 
     let protocol_root =
         ProtocolLib::default().mast_forest().local_procedure_digests().next().unwrap();
@@ -2649,7 +2642,6 @@ async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
         .unwrap()
         .unwrap();
     assert!(forest.package_debug_info().unwrap().is_some());
-    assert!(cache.get(&protocol_root).is_none());
 
     let registered = client
         .code_builder()
@@ -2666,7 +2658,6 @@ async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
         .await
         .unwrap();
     let registered_root = registered.local_procedure_digests().next().unwrap();
-    assert!(cache.get(&registered_root).is_none());
 
     let forest = data_store
         .get_mast_forest(ProcedureRoot::from_raw(registered_root))
@@ -2674,7 +2665,6 @@ async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
         .unwrap()
         .unwrap();
     assert_eq!(forest.mast_forest().commitment(), registered.commitment());
-    assert!(cache.get(&registered_root).is_some());
 
     let account_code = wallet.code();
     let account_root = account_code.mast().local_procedure_digests().next().unwrap();
@@ -2685,9 +2675,9 @@ async fn data_store_reads_mast_forests_from_the_store_into_the_cache() {
         .unwrap()
         .unwrap();
     assert_eq!(forest.mast_forest().commitment(), account_code.mast().commitment());
-    assert!(cache.get(&account_root).is_none_or(|cached| {
-        cached.mast_forest().commitment() != account_code.mast().commitment()
-    }));
+
+    let missing_root = ProcedureRoot::from_raw(Word::from([1u32, 2, 3, 4]));
+    assert!(data_store.get_mast_forest(missing_root).await.unwrap().is_none());
 }
 
 #[tokio::test]

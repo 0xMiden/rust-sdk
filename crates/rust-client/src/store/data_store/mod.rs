@@ -49,10 +49,8 @@ use crate::utils::LazyLock;
 
 mod account_code_store;
 mod cache;
-mod mast_forest_cache;
 pub use account_code_store::AccountCodeStore;
 use cache::DataStoreCache;
-pub use mast_forest_cache::MastForestCache;
 
 /// The transaction kernel and the libraries that the client is built with, with their debug info.
 ///
@@ -70,24 +68,16 @@ pub struct ClientDataStore {
     cache: DataStoreCache,
     /// RPC client used to lazy-load foreign account data on cache miss.
     rpc_api: Arc<dyn NodeRpcClient>,
-    /// The client's MAST forests, shared by all its data stores. A forest read from the store is
-    /// added to it.
-    mast_forest_cache: Arc<MastForestCache>,
 }
 
 impl ClientDataStore {
-    /// Creates a data store over `store` that reads the MAST forests it does not have in
-    /// `mast_forest_cache` from the code registry of `store`, and adds them to the cache.
-    pub fn new(
-        store: Arc<dyn Store>,
-        rpc_api: Arc<dyn NodeRpcClient>,
-        mast_forest_cache: Arc<MastForestCache>,
-    ) -> Self {
+    /// Creates a data store over `store` that resolves registered MAST forests from the code
+    /// registry of `store`.
+    pub fn new(store: Arc<dyn Store>, rpc_api: Arc<dyn NodeRpcClient>) -> Self {
         Self {
             store,
             cache: DataStoreCache::new(),
             rpc_api,
-            mast_forest_cache,
         }
     }
 
@@ -633,8 +623,7 @@ impl DataStore for ClientDataStore {
     }
 
     /// Returns the MAST forest from the account code of this data store, from the transaction
-    /// kernel and the libraries, or from the client's MAST forest cache, or else from the code
-    /// registry of the store. A forest read from the store is added to the cache.
+    /// kernel and the libraries, or else from the code registry of the store.
     fn get_mast_forest(
         &self,
         procedure_root: ProcedureRoot,
@@ -643,16 +632,14 @@ impl DataStore for ClientDataStore {
             .cache
             .account_code
             .get(&procedure_root.as_word())
-            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()))
-            .or_else(|| self.mast_forest_cache.get(&procedure_root.as_word()));
-        let mast_forest_cache = self.mast_forest_cache.clone();
+            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()));
         let store = self.store.clone();
 
         async move {
             if in_memory.is_some() {
                 return Ok(in_memory);
             }
-            let stored = store
+            store
                 .get_procedure(procedure_root)
                 .await
                 .map_err(|err| {
@@ -660,12 +647,8 @@ impl DataStore for ClientDataStore {
                         format!("failed to get procedure {procedure_root} from the store"),
                         err,
                     )
-                })?
-                .map(LoadedMastForest::new);
-            if let Some(forest) = &stored {
-                mast_forest_cache.insert(forest);
-            }
-            Ok(stored)
+                })
+                .map(|forest| forest.map(LoadedMastForest::new))
         }
     }
 }

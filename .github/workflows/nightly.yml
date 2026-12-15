@@ -48,8 +48,6 @@ jobs:
         with:
           tool: nextest@0.9.122
       - name: Run tests
-        env:
-          NEXTEST_RUN: python3 .github/scripts/run-nextest.py
         run: make test
 
   # Check that our MSRV complies with our specified rust version.

@@ -49,7 +49,6 @@ assert_selection "AggLayer Foundry source" "$all_systems" \
 assert_selection "AggLayer Foundry configuration" "$all_systems" \
   "bin/integration-tests/foundry-vectors/foundry.toml"
 assert_selection "Nextest configuration" "$all_systems" ".config/nextest.toml"
-assert_selection "Nextest runner" "$all_systems" ".github/scripts/run-nextest.py"
 assert_selection "validator fixture" "$all_systems" \
   "scripts/testdata/insecure-golden-storage-key/storage-key.bundle"
 assert_selection "selector" "$all_systems" ".github/scripts/select-system-tests.sh"

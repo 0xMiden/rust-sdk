@@ -24,7 +24,6 @@ env:
   NODE_OPTIONS: --use-openssl-ca
   SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
   CARGO_PROFILE_DEV_DEBUG: 0
-  NEXTEST_RUN: python3 .github/scripts/run-nextest.py
   RUST_CACHE_KEY: rust-cache-2026.02.18
 
 jobs:
@@ -74,8 +73,6 @@ jobs:
           persist-credentials: false
       - name: Cleanup large tools for build space
         uses: ./.github/actions/cleanup-runner
-      - name: Check nextest failure reporting
-        run: python3 .github/scripts/test-run-nextest.py
       - name: Install Rust
         run: rustup update --no-self-update
       - name: Add Rust Cache

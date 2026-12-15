@@ -25,6 +25,7 @@
 
 * [FIX][cli] `timeout_ms` is optional in the `[rpc]` and `[note_transport]` sections of the config file. A missing value defaults to `10000` milliseconds, so a `[note_transport]` section added by hand with only `endpoint` loads ([#2790](https://github.com/0xMiden/rust-sdk/pull/2790)).
 * [FIX][store] Updated `rusqlite` to `0.43`.
+* [FIX][rust] `miden-client-grpc` builds for native targets without the `std` feature. It enables `tokio` and the native transport of `tonic` by target instead of with the `std` feature ([#2845](https://github.com/0xMiden/rust-sdk/pull/2845)).
 
 ### Enhancements
 

@@ -18,15 +18,7 @@ crate-type = ["lib"]
 
 [features]
 default = ["std"]
-std = [
-  "dep:tokio",
-  "miden-client-core/std",
-  "miden-objects/std",
-  "miden-protocol/std",
-  "tonic/tls-native-roots",
-  "tonic/tls-ring",
-  "tonic/transport",
-]
+std     = ["miden-client-core/std", "miden-objects/std", "miden-protocol/std"]
 
 [dependencies]
 # Miden dependencies
@@ -39,11 +31,15 @@ async-trait  = { workspace = true }
 futures      = { workspace = true }
 prost        = { features = ["derive"], workspace = true }
 thiserror    = { workspace = true }
-tokio        = { features = ["sync", "time"], optional = true, workspace = true }
 tonic        = { features = ["codegen"], workspace = true }
 tonic-health = { workspace = true }
 tonic-prost  = { workspace = true }
 tracing      = { workspace = true }
+
+# The clients pick their transport by target, so the native transport is enabled by target too.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { features = ["sync", "time"], workspace = true }
+tonic = { features = ["tls-native-roots", "tls-ring", "transport"], workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gloo-timers           = { workspace = true }

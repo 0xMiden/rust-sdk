@@ -1004,8 +1004,8 @@ where
     ///
     /// A later sync commits or discards it like a transaction the client submitted, but never as
     /// stale: its submission height is set to [`BlockNumber::MAX`]. The account must be at the
-    /// state the summary was built against, and the call must happen before the transaction can
-    /// be included in a block. The client cannot check the summary's signatures, so only insert a
+    /// state the summary was built against, and the call must happen before the transaction can be
+    /// included in a block. The client cannot check the summary's signatures, so only insert a
     /// summary that is sent to be executed.
     ///
     /// # Errors

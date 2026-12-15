@@ -2,9 +2,19 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use miden_protocol::account::{
-    Account, AccountCode, AccountCodePatch, AccountHeader, AccountId, AccountPatch,
-    AccountStoragePatch, AccountVaultPatch, StorageMapPatch, StorageMapPatchEntries,
-    StorageSlotName, StorageSlotPatch, StorageValuePatch,
+    Account,
+    AccountCode,
+    AccountCodePatch,
+    AccountHeader,
+    AccountId,
+    AccountPatch,
+    AccountStoragePatch,
+    AccountVaultPatch,
+    StorageMapPatch,
+    StorageMapPatchEntries,
+    StorageSlotName,
+    StorageSlotPatch,
+    StorageValuePatch,
 };
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -588,7 +598,10 @@ mod tests {
     use miden_protocol::account::{AccountCode, StorageMapKey, StorageMapPatchEntries};
     use miden_protocol::testing::account_id::ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE;
     use miden_protocol::transaction::{
-        InputNoteCommitment, InputNotes, RawOutputNotes, TransactionHeader,
+        InputNoteCommitment,
+        InputNotes,
+        RawOutputNotes,
+        TransactionHeader,
     };
 
     use super::*;

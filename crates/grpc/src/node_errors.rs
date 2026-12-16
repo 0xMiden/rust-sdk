@@ -114,106 +114,91 @@ pub(crate) fn parse_node_error(
 
 /// Decode the node's `google.rpc.ErrorInfo`. Keep the gRPC status for unknown reasons and domains.
 fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<EndpointError> {
-    use ErrorReason as Reason;
-    use RpcEndpoint as Endpoint;
+    use ErrorReason::{
+        AccountNotPublic,
+        FutureTarget,
+        HistoryUnavailable,
+        InternalError,
+        InvalidPrefixLength,
+        InvalidRange,
+        MissingTarget,
+    };
+    use RpcEndpoint::{
+        GetBlockByNumber,
+        GetBlockHeaderByNumber,
+        GetNoteScriptByRoot,
+        GetNotesById,
+        GetTransactionsById,
+        SubmitProvenBatch,
+        SubmitProvenTx,
+        SyncAccountVault,
+        SyncChainMmr,
+        SyncNotes,
+        SyncNullifiers,
+        SyncStorageMaps,
+        SyncTransactions,
+    };
 
     let info = status.get_details_error_info()?;
     if info.domain != NODE_ERROR_DOMAIN {
         return None;
     }
-    let reason = Reason::from_str_name(&info.reason)?;
+    let reason = ErrorReason::from_str_name(&info.reason)?;
     Some(match (endpoint, reason) {
-        (Endpoint::SubmitProvenTx | Endpoint::SubmitProvenBatch, reason) => {
-            use AddTransactionError as Error;
-
-            let error = match reason {
-                Reason::InternalError => Error::Internal,
-                Reason::TransactionExpired => Error::Expired,
-                Reason::TransactionStateConflict | Reason::AccountCommitmentMismatch => {
-                    Error::StateConflict { message: status.message().into() }
-                },
-                Reason::TransactionAuthenticationFailed => {
-                    Error::AuthenticationFailed { message: status.message().into() }
-                },
-                Reason::MempoolCapacityExceeded => Error::CapacityExceeded,
-                Reason::MissingFee => Error::MissingFee,
-                Reason::InvalidFeeAsset => Error::InvalidFeeAsset,
-                Reason::InflightFeeNote => Error::ConsumesInflightFeeNotes,
-                _ => return None,
-            };
-            error.into()
+        (SubmitProvenTx | SubmitProvenBatch, reason) => {
+            parse_v2_submission_error(reason, status.message())?.into()
         },
-        (Endpoint::GetBlockHeaderByNumber, Reason::InternalError) => {
-            GetBlockHeaderError::Internal.into()
-        },
-        (Endpoint::GetBlockByNumber, Reason::InternalError) => {
-            GetBlockByNumberError::Internal.into()
-        },
-        (Endpoint::GetNotesById, Reason::InternalError) => GetNotesByIdError::Internal.into(),
-        (Endpoint::GetNoteScriptByRoot, Reason::InternalError) => {
-            GetNoteScriptByRootError::Internal.into()
-        },
-        (Endpoint::GetTransactionsById, Reason::InternalError) => {
-            GetTransactionsByIdError::Internal.into()
-        },
-        (Endpoint::GetTransactionsById, Reason::MissingTarget) => {
-            GetTransactionsByIdError::MissingTarget.into()
-        },
-        (Endpoint::GetTransactionsById, Reason::FutureTarget) => {
-            GetTransactionsByIdError::FutureTarget.into()
-        },
-        (Endpoint::SyncChainMmr, Reason::InternalError) => SyncChainMmrError::Internal.into(),
-        (Endpoint::SyncChainMmr, Reason::FutureTarget) => SyncChainMmrError::FutureBlock.into(),
-        (Endpoint::SyncNotes, Reason::InternalError) => NoteSyncError::Internal.into(),
-        (Endpoint::SyncNotes, Reason::FutureTarget) => NoteSyncError::FutureBlock.into(),
-        (Endpoint::SyncNotes, Reason::InvalidRange) => NoteSyncError::InvalidBlockRange.into(),
-        (Endpoint::SyncNullifiers, Reason::InternalError) => SyncNullifiersError::Internal.into(),
-        (Endpoint::SyncNullifiers, Reason::FutureTarget) => SyncNullifiersError::FutureBlock.into(),
-        (Endpoint::SyncNullifiers, Reason::InvalidRange) => {
-            SyncNullifiersError::InvalidBlockRange.into()
-        },
-        (Endpoint::SyncNullifiers, Reason::InvalidPrefixLength) => {
-            SyncNullifiersError::InvalidPrefixLength.into()
-        },
-        (Endpoint::SyncTransactions, Reason::InternalError) => {
-            SyncTransactionsError::Internal.into()
-        },
-        (Endpoint::SyncTransactions, Reason::FutureTarget) => {
-            SyncTransactionsError::FutureBlock.into()
-        },
-        (Endpoint::SyncTransactions, Reason::InvalidRange) => {
-            SyncTransactionsError::InvalidBlockRange.into()
-        },
-        (Endpoint::SyncAccountVault, Reason::InternalError) => {
-            SyncAccountVaultError::Internal.into()
-        },
-        (Endpoint::SyncAccountVault, Reason::FutureTarget) => {
-            SyncAccountVaultError::FutureBlock.into()
-        },
-        (Endpoint::SyncAccountVault, Reason::InvalidRange) => {
-            SyncAccountVaultError::InvalidBlockRange.into()
-        },
-        (Endpoint::SyncAccountVault, Reason::HistoryUnavailable) => {
-            SyncAccountVaultError::HistoryUnavailable.into()
-        },
-        (Endpoint::SyncAccountVault, Reason::AccountNotPublic) => {
-            SyncAccountVaultError::AccountNotPublic.into()
-        },
-        (Endpoint::SyncStorageMaps, Reason::InternalError) => {
-            SyncAccountStorageMapsError::Internal.into()
-        },
-        (Endpoint::SyncStorageMaps, Reason::FutureTarget) => {
-            SyncAccountStorageMapsError::FutureBlock.into()
-        },
-        (Endpoint::SyncStorageMaps, Reason::InvalidRange) => {
-            SyncAccountStorageMapsError::InvalidBlockRange.into()
-        },
-        (Endpoint::SyncStorageMaps, Reason::HistoryUnavailable) => {
+        (GetBlockHeaderByNumber, InternalError) => GetBlockHeaderError::Internal.into(),
+        (GetBlockByNumber, InternalError) => GetBlockByNumberError::Internal.into(),
+        (GetNotesById, InternalError) => GetNotesByIdError::Internal.into(),
+        (GetNoteScriptByRoot, InternalError) => GetNoteScriptByRootError::Internal.into(),
+        (GetTransactionsById, InternalError) => GetTransactionsByIdError::Internal.into(),
+        (GetTransactionsById, MissingTarget) => GetTransactionsByIdError::MissingTarget.into(),
+        (GetTransactionsById, FutureTarget) => GetTransactionsByIdError::FutureTarget.into(),
+        (SyncChainMmr, InternalError) => SyncChainMmrError::Internal.into(),
+        (SyncChainMmr, FutureTarget) => SyncChainMmrError::FutureBlock.into(),
+        (SyncNotes, InternalError) => NoteSyncError::Internal.into(),
+        (SyncNotes, FutureTarget) => NoteSyncError::FutureBlock.into(),
+        (SyncNotes, InvalidRange) => NoteSyncError::InvalidBlockRange.into(),
+        (SyncNullifiers, InternalError) => SyncNullifiersError::Internal.into(),
+        (SyncNullifiers, FutureTarget) => SyncNullifiersError::FutureBlock.into(),
+        (SyncNullifiers, InvalidRange) => SyncNullifiersError::InvalidBlockRange.into(),
+        (SyncNullifiers, InvalidPrefixLength) => SyncNullifiersError::InvalidPrefixLength.into(),
+        (SyncTransactions, InternalError) => SyncTransactionsError::Internal.into(),
+        (SyncTransactions, FutureTarget) => SyncTransactionsError::FutureBlock.into(),
+        (SyncTransactions, InvalidRange) => SyncTransactionsError::InvalidBlockRange.into(),
+        (SyncAccountVault, InternalError) => SyncAccountVaultError::Internal.into(),
+        (SyncAccountVault, FutureTarget) => SyncAccountVaultError::FutureBlock.into(),
+        (SyncAccountVault, InvalidRange) => SyncAccountVaultError::InvalidBlockRange.into(),
+        (SyncAccountVault, HistoryUnavailable) => SyncAccountVaultError::HistoryUnavailable.into(),
+        (SyncAccountVault, AccountNotPublic) => SyncAccountVaultError::AccountNotPublic.into(),
+        (SyncStorageMaps, InternalError) => SyncAccountStorageMapsError::Internal.into(),
+        (SyncStorageMaps, FutureTarget) => SyncAccountStorageMapsError::FutureBlock.into(),
+        (SyncStorageMaps, InvalidRange) => SyncAccountStorageMapsError::InvalidBlockRange.into(),
+        (SyncStorageMaps, HistoryUnavailable) => {
             SyncAccountStorageMapsError::HistoryUnavailable.into()
         },
-        (Endpoint::SyncStorageMaps, Reason::AccountNotPublic) => {
-            SyncAccountStorageMapsError::AccountNotPublic.into()
+        (SyncStorageMaps, AccountNotPublic) => SyncAccountStorageMapsError::AccountNotPublic.into(),
+        _ => return None,
+    })
+}
+
+fn parse_v2_submission_error(reason: ErrorReason, message: &str) -> Option<AddTransactionError> {
+    use AddTransactionError as Error;
+
+    Some(match reason {
+        ErrorReason::InternalError => Error::Internal,
+        ErrorReason::TransactionExpired => Error::Expired,
+        ErrorReason::TransactionStateConflict | ErrorReason::AccountCommitmentMismatch => {
+            Error::StateConflict { message: message.into() }
         },
+        ErrorReason::TransactionAuthenticationFailed => {
+            Error::AuthenticationFailed { message: message.into() }
+        },
+        ErrorReason::MempoolCapacityExceeded => Error::CapacityExceeded,
+        ErrorReason::MissingFee => Error::MissingFee,
+        ErrorReason::InvalidFeeAsset => Error::InvalidFeeAsset,
+        ErrorReason::InflightFeeNote => Error::ConsumesInflightFeeNotes,
         _ => return None,
     })
 }

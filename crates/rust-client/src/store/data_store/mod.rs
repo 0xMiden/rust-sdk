@@ -18,8 +18,8 @@ use miden_protocol::asset::{AssetId, AssetWitness};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
+use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrPeaks, PartialMmr};
-use miden_protocol::crypto::merkle::{MerkleError, MerklePath};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
@@ -545,21 +545,16 @@ impl DataStore for ClientDataStore {
             .await
     }
 
-    /// Fetches proofs from the node if the local code tree is at a different root.
     async fn get_code_witnesses(
         &self,
         code_tree_root: CodeTreeRoot,
         procedure_roots: Vec<ProcedureRoot>,
     ) -> Result<Vec<CodeWitness>, DataStoreError> {
-        match self.store.get_code_witnesses(code_tree_root, procedure_roots.clone()).await {
-            Ok(witnesses) => Ok(witnesses),
-            Err(StoreError::MerkleStoreError(MerkleError::ConflictingRoots { .. })) => {
-                self.rpc_api.get_code_witnesses(code_tree_root, &procedure_roots).await.map_err(
-                    |err| DataStoreError::other_with_source("failed to fetch code witnesses", err),
-                )
-            },
-            Err(err) => Err(store_to_data_store_error(err)),
-        }
+        // TODO: Fetch code witnesses from the local store when the code tree roots match.
+        self.rpc_api
+            .get_code_witnesses(code_tree_root, &procedure_roots)
+            .await
+            .map_err(|err| DataStoreError::other_with_source("failed to fetch code witnesses", err))
     }
 
     /// The executor includes new public account code and expected public note scripts. Do not

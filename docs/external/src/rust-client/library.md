@@ -241,7 +241,7 @@ You may also customize the transaction request with the other `TransactionReques
 
 ### Upgrade account code
 
-> The [node revision used by the SDK](https://github.com/0xMiden/node/blob/64babdb204c390073c293e4ae693e917023a1efe/crates/block-producer/src/domain/transaction.rs) rejects code upgrades on existing public accounts. This includes upgrades through network notes. Use the examples below for local execution only.
+> The [node release used by the SDK](https://github.com/0xMiden/node/releases/tag/v1.0.0-alpha.1) rejects code upgrades on existing public accounts. This includes upgrades through network notes. Use the examples below for local execution only.
 
 An account with the `UpgradeManager` component can replace its code. An upgrade does not change the account storage, so the new code must use the same storage layout as the current code. Otherwise, the account can become unusable.
 

@@ -30,10 +30,6 @@ pub struct SyncChainMmr {
 
 impl SyncChainMmr {
     /// Returns an error if the explicit target is below the block height of the client.
-    ///
-    /// The node answers this request with the error code for a client height above the chain tip.
-    /// The client error for that code says that a retry can succeed, but no retry of this request
-    /// can succeed.
     fn check_target(&self) -> Result<(), RpcError> {
         match self.target_block_num {
             Some(target) if target < self.current_block_height => Err(RpcError::RequestError {
@@ -95,10 +91,16 @@ impl RpcMethod for SyncChainMmr {
     fn validate(&self, response: &Self::Output) -> Result<(), RpcError> {
         let output = &response.checkpoint;
         let target = self.target_block_num.unwrap_or(response.chain_tip);
-        if target > response.chain_tip || output.block_to > target {
+        if target > response.chain_tip {
             return Err(RpcError::InvalidResponse(format!(
-                "checkpoint {} exceeds target {target} or target exceeds chain tip {}",
-                output.block_to, response.chain_tip
+                "target {target} exceeds chain tip {}",
+                response.chain_tip
+            )));
+        }
+        if output.block_to > target {
+            return Err(RpcError::InvalidResponse(format!(
+                "checkpoint {} exceeds target {target}",
+                output.block_to
             )));
         }
         if output.block_to < target && output.block_to == self.current_block_height {

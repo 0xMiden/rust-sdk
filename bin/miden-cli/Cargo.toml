@@ -55,6 +55,7 @@ async-trait                    = { workspace = true }
 miden-client                   = { features = ["testing"], workspace = true }
 miden-client-integration-tests = { workspace = true }
 miden-mast-package             = { features = ["std"], workspace = true }
+miden-processor                = { workspace = true }
 midenc-hir-type                = { version = "=1.0.0-rc.2" }
 predicates                     = { workspace = true }
 regex                          = { workspace = true }

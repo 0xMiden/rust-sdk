@@ -38,17 +38,6 @@ impl NoteSyncError {
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
-
-    /// Parses an error code from `miden.node.v2.NodeService/SyncNotes`.
-    pub fn from_v2_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::InvalidBlockRange,
-            3 => Self::FutureBlock,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
 }
 
 // SYNC NULLIFIERS ERROR
@@ -88,18 +77,6 @@ impl SyncNullifiersError {
             2 => Self::InvalidPrefixLength,
             3 => Self::DeserializationFailed,
             4 => Self::FutureBlock,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
-
-    /// Parses an error code from `miden.node.v2.NodeService/SyncNullifiers`.
-    pub fn from_v2_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::InvalidBlockRange,
-            3 => Self::FutureBlock,
-            6 => Self::InvalidPrefixLength,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
@@ -148,19 +125,6 @@ impl SyncAccountVaultError {
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
-
-    /// Parses an error code from `miden.node.v2.NodeService/SyncAccountVault`.
-    pub fn from_v2_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::InvalidBlockRange,
-            3 => Self::FutureBlock,
-            4 => Self::HistoryUnavailable,
-            6 => Self::AccountNotPublic,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
 }
 
 // SYNC ACCOUNT STORAGE MAPS ERROR
@@ -206,19 +170,6 @@ impl SyncAccountStorageMapsError {
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
-
-    /// Parses an error code from `miden.node.v2.NodeService/SyncAccountStorageMaps`.
-    pub fn from_v2_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::InvalidBlockRange,
-            3 => Self::FutureBlock,
-            4 => Self::HistoryUnavailable,
-            6 => Self::AccountNotPublic,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
 }
 
 // SYNC TRANSACTIONS ERROR
@@ -254,17 +205,6 @@ impl SyncTransactionsError {
             1 => Self::InvalidBlockRange,
             2 => Self::DeserializationFailed,
             5 => Self::FutureBlock,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
-
-    /// Parses an error code from `miden.node.v2.NodeService/SyncTransactions`.
-    pub fn from_v2_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::InvalidBlockRange,
-            3 => Self::FutureBlock,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }

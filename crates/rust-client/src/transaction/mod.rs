@@ -667,7 +667,7 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns a [`ClientError::TransactionProvingError`] if the result has no valid execution witness or the prover fails to produce a proof.
+    /// - Returns [`ClientError::TransactionProvingError`] for an invalid witness or a proof failure.
     /// - Returns a [`ClientError::MismatchedProvenTransaction`] if the prover returns a proof of a
     ///   transaction other than the requested one.
     pub async fn prove_transaction_with(

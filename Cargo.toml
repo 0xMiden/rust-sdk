@@ -102,6 +102,7 @@ tonic                 = { default-features = false, version = "0.14" }
 tonic-health          = { version = "0.14" }
 tonic-prost           = { version = "0.14" }
 tonic-prost-build     = { version = "0.14" }
+tonic-types           = { version = "0.14" }
 tonic-web-wasm-client = { default-features = false, version = "0.9" }
 tracing               = { version = "0.1" }
 tracing-subscriber    = { default-features = false, version = "0.3" }

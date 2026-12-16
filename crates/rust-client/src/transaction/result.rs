@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(decoded.transaction_witness().unwrap().effects().transaction_id(), result.id());
 
         let mut encoded = result.to_proto();
-        encoded.execution_witness = Some(Default::default());
+        encoded.execution_witness = Some(super::primitives::ExecutionWitness::default());
         assert!(TransactionResult::from_proto(encoded).is_err());
 
         let mut encoded = result.to_proto();

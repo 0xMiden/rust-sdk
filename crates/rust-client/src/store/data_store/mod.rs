@@ -564,11 +564,11 @@ impl DataStore for ClientDataStore {
 
     /// The executor includes new public account code and expected public note scripts. Do not
     /// publish other code from the execution cache.
-    async fn get_code_to_register(
+    fn get_code_to_register(
         &self,
         _procedure_roots: BTreeSet<ProcedureRoot>,
-    ) -> Result<Vec<Arc<MastForest>>, DataStoreError> {
-        Ok(Vec::new())
+    ) -> impl FutureMaybeSend<Result<Vec<Arc<MastForest>>, DataStoreError>> {
+        core::future::ready(Ok(Vec::new()))
     }
 
     /// Returns the MAST forest from the account code of this data store, from the transaction

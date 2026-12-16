@@ -53,7 +53,7 @@ let response = client
     .await?;
 ```
 
-The `v2` module has the endpoints of the `miden.node.v2` API. Its `SyncChainMmr` accepts an explicit block to sync up to:
+The `v2` module has the endpoints of the `miden.node.v2` API. `SyncChainMmr` returns a checkpoint at the first validator configuration change or at the target. Verify each checkpoint before continuing from `checkpoint.block_to`. If the first request omitted the target, use the returned `chain_tip` as the target for the remaining calls.
 
 ```rust
 use miden_client_core::rpc::domain::sync::SyncTarget;
@@ -61,7 +61,7 @@ use miden_client_grpc::{Endpoint, GrpcClient, v2};
 use miden_protocol::block::BlockNumber;
 
 let client = GrpcClient::new(&Endpoint::testnet(), 10_000);
-let chain_mmr_info = client
+let response = client
     .call(v2::SyncChainMmr {
         current_block_height: BlockNumber::GENESIS,
         upper_bound: SyncTarget::CommittedChainTip,

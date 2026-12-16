@@ -339,6 +339,8 @@ mod tests {
 
     use miden_client::assembly::{Assembler, DefaultSourceManager};
     use miden_client::transaction::trace::{ReplaySnapshot, replay_call_trace};
+    use miden_client::vm::AdviceInputs;
+    use miden_processor::{ExecutionOptions, StackInputs};
     use midenc_hir_type::{CallConv, FunctionType, Type};
 
     use super::*;
@@ -381,9 +383,9 @@ mod tests {
             .unwrap();
         let mut replay = replay_call_trace(ReplaySnapshot {
             package: Arc::from(package),
-            stack_inputs: Default::default(),
-            advice_inputs: Default::default(),
-            options: Default::default(),
+            stack_inputs: StackInputs::default(),
+            advice_inputs: AdviceInputs::default(),
+            options: ExecutionOptions::default(),
             event_log: Vec::new(),
             mast_forests: Vec::new(),
         });

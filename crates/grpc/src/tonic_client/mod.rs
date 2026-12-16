@@ -697,9 +697,8 @@ fn rpc_error_from_status(
     let error_kind = grpc_error_from_status(&status);
 
     // Parse the application-level error from the status details
-    let endpoint_error =
-        parse_node_error_for_version(version, endpoint, status.details(), status.message())
-            .or_else(|| parse_status_error(endpoint, &error_kind, status.message()));
+    let endpoint_error = parse_node_error_for_version(version, endpoint, &status)
+        .or_else(|| parse_status_error(endpoint, &error_kind, status.message()));
 
     let source = Box::new(status) as Box<dyn Error + Send + Sync + 'static>;
 

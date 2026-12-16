@@ -35,8 +35,8 @@ pub enum AddTransactionError {
     /// The code patch exceeds the size limit of the node.
     #[error("transaction code patch is too large: {message}")]
     CodePatchTooLarge { message: String },
-    /// The node does not accept transactions that upgrade account code.
-    #[error("the node does not support account code upgrades")]
+    /// The node rejects code upgrades on existing public accounts.
+    #[error("the node does not support public account code upgrades")]
     CodeUpgradeUnsupported,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
@@ -99,35 +99,13 @@ impl GetTransactionLogsError {
 // GET TRANSACTIONS BY ID ERROR
 // ================================================================================================
 
-// Error codes match `GetTransactionsByIdErrorCode` in
-// `miden-node/crates/rpc/src/server/api/error_codes.rs`.
+/// Errors from the v2 transaction lookup stream.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GetTransactionsByIdError {
-    /// Internal server error (code 0).
     #[error("internal server error")]
     Internal,
-    /// Failed to deserialize data.
-    #[error("deserialization failed")]
-    DeserializationFailed,
-    /// The request omitted the target block number.
     #[error("missing target block number")]
     MissingTarget,
-    /// Requested target block is ahead of the node's chain tip.
     #[error("requested target block is ahead of the node's chain tip")]
     FutureTarget,
-    /// Error code not recognized by this client version.
-    #[error("unknown error code {code}: {message}")]
-    Unknown { code: u8, message: String },
-}
-
-impl GetTransactionsByIdError {
-    pub fn from_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::MissingTarget,
-            3 => Self::FutureTarget,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
 }

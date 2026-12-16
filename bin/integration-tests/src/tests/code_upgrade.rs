@@ -230,7 +230,7 @@ async fn network_account_code_upgrade_via_upgrade_note(
 
 /// The owner of a network account sends an upgrade note to it. The network transaction builder
 /// consumes the note and upgrades the code. The client syncs the account and stores the new code.
-// ignore: The node rejects code upgrades. See https://github.com/0xMiden/protocol/issues/4132
+#[ignore = "The node rejects public code upgrades. https://github.com/0xMiden/protocol/issues/4132"]
 pub async fn test_network_account_code_upgrade_via_upgrade_note(
     client_config: ClientConfig,
 ) -> Result<()> {
@@ -240,7 +240,7 @@ pub async fn test_network_account_code_upgrade_via_upgrade_note(
 /// The owner of a network account sends an upgrade note with new code that does not fit into one
 /// note attachment. The note carries the code in two attachments. The network transaction builder
 /// consumes the note and upgrades the code. The client syncs the account and stores the new code.
-// ignore: The node rejects code upgrades. See https://github.com/0xMiden/protocol/issues/4132
+#[ignore = "The node rejects public code upgrades. https://github.com/0xMiden/protocol/issues/4132"]
 pub async fn test_network_account_code_upgrade_via_two_chunk_upgrade_note(
     client_config: ClientConfig,
 ) -> Result<()> {

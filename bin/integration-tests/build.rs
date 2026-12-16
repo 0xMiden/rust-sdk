@@ -4,7 +4,8 @@
 //! `#[tokio::test]` wrappers in `OUT_DIR/integration_tests.rs`, one per discovered test.
 //!
 //! The generated files are included via `include!()` macro to keep them out of the source tree.
-//! Test functions are discovered by looking for functions named `test_*`.
+//! Test functions are discovered by looking for functions named `test_*`. Put `// ignore: reason`
+//! immediately above a function to ignore its generated test.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -82,6 +83,7 @@ struct TestCaseInfo {
     /// Module path relative to `tests` (e.g., "agglayer::ger")
     module_path: String,
     function_name: String,
+    ignore_reason: Option<String>,
 }
 
 // HELPERS
@@ -134,6 +136,7 @@ fn collect_test_cases_from_file(file_path: &Path) -> Vec<TestCaseInfo> {
         Err(_) => return test_cases,
     };
 
+    let mut previous = "";
     for line in content.lines() {
         let trimmed = line.trim();
 
@@ -142,8 +145,10 @@ fn collect_test_cases_from_file(file_path: &Path) -> Vec<TestCaseInfo> {
             test_cases.push(TestCaseInfo {
                 module_path: module_path.clone(),
                 function_name,
+                ignore_reason: previous.strip_prefix("// ignore: ").map(str::to_owned),
             });
         }
+        previous = trimmed;
     }
 
     test_cases
@@ -287,6 +292,9 @@ fn generate_integration_tests(test_cases: &[TestCaseInfo]) -> String {
             .replace("{ORIGINAL_FUNCTION_NAME}", &test_case.function_name)
             .replace("{TEST_FUNCTION_NAME}", &test_fn_name);
 
+        if let Some(reason) = &test_case.ignore_reason {
+            result.push_str(&format!("#[ignore = {reason:?}]\n"));
+        }
         result.push_str(&test_wrapper);
         result.push_str("\n\n");
     }

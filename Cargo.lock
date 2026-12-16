@@ -3258,7 +3258,8 @@ dependencies = [
 [[package]]
 name = "miden-node-proto-build"
 version = "1.0.0-alpha.1"
-source = "git+https://github.com/0xMiden/node?rev=64babdb204c390073c293e4ae693e917023a1efe#64babdb204c390073c293e4ae693e917023a1efe"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ceb465d9f8b83fc0437bf9de5ed7ecb95e147820ba21b5a9758e9fd3ef2fc23"
 dependencies = [
  "build-rs",
  "codegen",
@@ -6072,9 +6073,9 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "tonic"
-version = "0.14.6"
+version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac2a5518c70fa84342385732db33fb3f44bc4cc748936eb5833d2df34d6445ef"
+checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6094,6 +6095,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",

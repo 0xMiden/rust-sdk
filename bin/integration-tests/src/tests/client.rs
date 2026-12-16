@@ -613,7 +613,9 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
         })
     };
 
-    let info = sync(Some(target)).await?;
+    let response = sync(Some(target)).await?;
+    assert!(response.chain_tip >= target);
+    let info = response.checkpoint;
     assert_eq!(info.block_from, BlockNumber::GENESIS);
     assert_eq!(info.block_to, target);
     assert!(info.protocol_config.is_some(), "a sync from genesis returns the configuration");
@@ -643,10 +645,11 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
     assert_eq!(first_block.block.header().commitment(), expected_header.commitment());
 
     // Without an explicit block, the node syncs up to the chain tip.
-    let info = sync(None).await?;
-    assert!(info.block_to >= chain_tip);
+    let response = sync(None).await?;
+    assert!(response.chain_tip >= chain_tip);
+    assert!(response.checkpoint.block_to <= response.chain_tip);
 
-    let above_tip = BlockNumber::from(info.block_to.as_u32() + 1_000_000);
+    let above_tip = BlockNumber::from(response.chain_tip.as_u32() + 1_000_000);
     assert_matches!(
         sync(Some(above_tip)).await.map(|_| ()),
         Err(RpcError::RequestError { error_kind: GrpcError::OutOfRange, .. })

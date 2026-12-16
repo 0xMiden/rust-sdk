@@ -41,7 +41,7 @@ pub use submit_proven_tx::SubmitProvenTx;
 pub use submit_proven_tx_batch::SubmitProvenTxBatch;
 pub use sync_account_storage_maps::{StorageMapChange, StorageMapUpdate, SyncAccountStorageMaps};
 pub use sync_account_vault::{AccountVaultUpdate, SyncAccountVault};
-pub use sync_chain_mmr::SyncChainMmr;
+pub use sync_chain_mmr::{ChainMmrResponse, SyncChainMmr};
 pub use sync_notes::{NoteBlockStart, SyncNoteRecord, SyncNotes, SyncNotesItem};
 pub use sync_nullifiers::SyncNullifiers;
 pub use sync_range::SyncRange;

@@ -17,7 +17,7 @@ use miden_client::account::{
 use miden_client::assembly::CodeBuilder;
 use miden_client::auth::FALCON512_EIDOS_SCHEME_ID;
 use miden_client::note::{AccountCodeUpgradeAttachment, NoteScriptRoot, P2idNote, UpgradeNote};
-use miden_client::rpc::{AddTransactionError, EndpointError, GrpcError, RpcError};
+use miden_client::rpc::{AddTransactionError, EndpointError};
 use miden_client::testing::common::{AccountSetup, TestClient, auth_component};
 use miden_client::testing::standards::account_component::MockProceduresComponent;
 use miden_client::transaction::{TransactionRequest, TransactionRequestBuilder};
@@ -136,9 +136,11 @@ async fn upgradeable_network_components(
         .collect())
 }
 
-/// The owner sends an upgrade note with the specified number of attachments. The node accepts the
-/// note and rejects the transaction that tries to upgrade the network account.
-async fn check_network_account_upgrade_rejection(
+/// Deploys a network account that a new wallet owns. The owner sends an upgrade note whose new code
+/// adds `extra_components`. The note must carry the code in `expected_num_chunks` attachments. The
+/// network transaction builder consumes the note and upgrades the code. The client syncs the
+/// account and stores the new code.
+async fn network_account_code_upgrade_via_upgrade_note(
     client_config: ClientConfig,
     extra_components: Vec<AccountComponent>,
     expected_num_chunks: usize,
@@ -167,7 +169,7 @@ async fn check_network_account_upgrade_rejection(
     let upgrade_note = UpgradeNote::builder()
         .sender(owner.id())
         .target(network_account.id())
-        .code(upgraded_code)
+        .code(upgraded_code.clone())
         .generate_serial_number(client.rng())
         .build()
         .context("failed to build the upgrade note")?;
@@ -192,38 +194,32 @@ async fn check_network_account_upgrade_rejection(
     );
     client.execute_tx_and_sync(owner.id(), request).await?;
 
-    // The network transaction builder indexes the note after the node commits it.
-    let mut last_error = None;
+    // Wait until the network transaction builder consumes the upgrade note.
+    let mut upgraded = false;
     for _ in 0..15 {
-        match client.test_rpc_api().get_network_note_status(note.id()).await {
-            Ok(status) if status.last_error.is_some() => {
-                last_error = status.last_error;
-                break;
-            },
-            Ok(_) | Err(RpcError::RequestError { error_kind: GrpcError::NotFound, .. }) => {},
-            Err(err) => return Err(err.into()),
+        client.sync_state().await?;
+        if client.account_reader(network_account.id()).code_commitment().await?
+            == upgraded_code.commitment()
+        {
+            upgraded = true;
+            break;
         }
         client.wait_for_blocks(1).await?;
     }
-    let error = last_error.context("the network transaction builder did not report a rejection")?;
-    ensure!(
-        error.contains("attempts to upgrade account code"),
-        "unexpected network transaction failure: {error}"
-    );
+    ensure!(upgraded, "the network account should have the upgraded code after sync");
 
-    client.sync_state().await?;
     let stored = client
         .get_account(network_account.id())
         .await?
         .with_context(|| format!("account {} is not tracked", network_account.id()))?;
-    assert_eq!(stored.code().commitment(), network_account.code().commitment());
+    assert_eq!(stored.code(), &upgraded_code);
 
     let node_account = client
         .test_rpc_api()
         .get_account_details(network_account.id())
         .await?
         .context("the node should return the details of the public account")?;
-    assert_eq!(node_account.code().commitment(), network_account.code().commitment());
+    assert_eq!(node_account.code().commitment(), upgraded_code.commitment());
     assert_eq!(stored.to_commitment(), node_account.to_commitment());
 
     Ok(())
@@ -232,16 +228,23 @@ async fn check_network_account_upgrade_rejection(
 // TESTS
 // ================================================================================================
 
-/// The node rejects a network account upgrade with one code attachment.
-pub async fn test_network_account_code_upgrade_rejected(client_config: ClientConfig) -> Result<()> {
-    check_network_account_upgrade_rejection(client_config, vec![], 1).await
-}
-
-/// The node rejects a network account upgrade with two code attachments.
-pub async fn test_network_account_code_upgrade_with_two_attachments_rejected(
+/// The owner of a network account sends an upgrade note to it. The network transaction builder
+/// consumes the note and upgrades the code. The client syncs the account and stores the new code.
+// ignore: The node rejects code upgrades. See https://github.com/0xMiden/protocol/issues/4132
+pub async fn test_network_account_code_upgrade_via_upgrade_note(
     client_config: ClientConfig,
 ) -> Result<()> {
-    check_network_account_upgrade_rejection(
+    network_account_code_upgrade_via_upgrade_note(client_config, vec![], 1).await
+}
+
+/// The owner of a network account sends an upgrade note with new code that does not fit into one
+/// note attachment. The note carries the code in two attachments. The network transaction builder
+/// consumes the note and upgrades the code. The client syncs the account and stores the new code.
+// ignore: The node rejects code upgrades. See https://github.com/0xMiden/protocol/issues/4132
+pub async fn test_network_account_code_upgrade_via_two_chunk_upgrade_note(
+    client_config: ClientConfig,
+) -> Result<()> {
+    network_account_code_upgrade_via_upgrade_note(
         client_config,
         vec![MockProceduresComponent::new(150).into()],
         2,

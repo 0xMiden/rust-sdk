@@ -3,10 +3,18 @@ use miden_client_core::rpc::RpcEndpoint;
 use miden_client_core::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
 use miden_protocol::block::BlockNumber;
 
-use crate::validation::verify_block_num;
 use crate::{GrpcClient, RpcMethod, generated as proto};
 
-/// Fetches the chain MMR updates from the client's block height up to the target.
+/// The node stops at the first validator configuration change or at the requested target.
+pub struct ChainMmrResponse {
+    /// Verify this checkpoint with the trusted quorum before advancing to the next one.
+    pub checkpoint: ChainMmrInfo,
+    /// The tip for the selected finality level. Use this as the target for subsequent calls if the
+    /// first request omitted the target.
+    pub chain_tip: BlockNumber,
+}
+
+/// Fetches one chain MMR checkpoint from the current block height toward the target.
 pub struct SyncChainMmr {
     /// The block height of the client.
     pub current_block_height: BlockNumber,
@@ -46,7 +54,7 @@ impl SyncChainMmr {
 }
 
 impl RpcMethod for SyncChainMmr {
-    type Output = ChainMmrInfo;
+    type Output = ChainMmrResponse;
 
     async fn execute(&self, client: &GrpcClient) -> Result<Self::Output, RpcError> {
         self.check_target()?;
@@ -65,10 +73,37 @@ impl RpcMethod for SyncChainMmr {
             })
             .await?;
 
-        proto::node::v1::SyncChainMmrResponse::from(response.into_inner()).try_into()
+        let proto::node::v2::SyncChainMmrResponse {
+            block_range,
+            mmr_delta,
+            block_header,
+            block_signatures,
+            protocol_config,
+            chain_tip,
+        } = response.into_inner();
+        let checkpoint = proto::node::v1::SyncChainMmrResponse {
+            block_range: block_range.map(Into::into),
+            mmr_delta,
+            block_header,
+            block_signatures,
+            protocol_config,
+        }
+        .try_into()?;
+        Ok(ChainMmrResponse { checkpoint, chain_tip: chain_tip.into() })
     }
 
-    fn validate(&self, output: &Self::Output) -> Result<(), RpcError> {
+    fn validate(&self, response: &Self::Output) -> Result<(), RpcError> {
+        let output = &response.checkpoint;
+        let target = self.target_block_num.unwrap_or(response.chain_tip);
+        if target > response.chain_tip || output.block_to > target {
+            return Err(RpcError::InvalidResponse(format!(
+                "checkpoint {} exceeds target {target} or target exceeds chain tip {}",
+                output.block_to, response.chain_tip
+            )));
+        }
+        if output.block_to < target && output.block_to == self.current_block_height {
+            return Err(RpcError::InvalidResponse("chain checkpoint did not advance".into()));
+        }
         if output.block_from != self.current_block_height {
             return Err(RpcError::InvalidResponse(format!(
                 "node returned block_from {} for current block height {}",
@@ -88,10 +123,6 @@ impl RpcMethod for SyncChainMmr {
                 output.block_to
             )));
         }
-
-        // The caller authenticates the header of an explicit target and then reads state at that
-        // block, so a response for a different block is unusable.
-        verify_block_num(self.target_block_num, output.block_to)?;
 
         if self.current_block_height == BlockNumber::GENESIS && output.protocol_config.is_none() {
             return Err(RpcError::ExpectedDataMissing(
@@ -113,7 +144,7 @@ mod tests {
     use miden_protocol::protocol_config::ProtocolConfig;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
 
-    use super::SyncChainMmr;
+    use super::{ChainMmrResponse, SyncChainMmr};
     use crate::{Endpoint, GrpcClient, RpcMethod};
 
     /// Returns a request from `current_block_height` up to `target_block_num`.
@@ -163,8 +194,8 @@ mod tests {
         block_to: u32,
         header_block_num: u32,
         include_config: bool,
-    ) -> ChainMmrInfo {
-        ChainMmrInfo {
+    ) -> ChainMmrResponse {
+        let checkpoint = ChainMmrInfo {
             block_from: block_from.into(),
             block_to: block_to.into(),
             mmr_delta: MmrDelta {
@@ -174,7 +205,8 @@ mod tests {
             block_header: BlockHeader::mock(header_block_num, None, None, &[]),
             protocol_config: include_config.then(protocol_config),
             block_signatures: BlockSignatures::new(Vec::new()).unwrap(),
-        }
+        };
+        ChainMmrResponse { checkpoint, chain_tip: block_to.into() }
     }
 
     #[test]
@@ -188,8 +220,16 @@ mod tests {
         method(3, Some(5)).validate(&response(3, 5, 5, false)).unwrap();
         method(3, None).validate(&response(3, 7, 7, false)).unwrap();
 
+        let mut intermediate = response(0, 4, 4, true);
+        intermediate.chain_tip = 7u32.into();
+        method(0, Some(5)).validate(&intermediate).unwrap();
+        method(0, None).validate(&intermediate).unwrap();
+
+        let mut stalled = response(3, 3, 3, false);
+        stalled.chain_tip = 5u32.into();
         let invalid = [
-            // Explicit target mismatches.
+            (method(3, None), stalled),
+            (method(0, Some(5)), response(0, 6, 6, true)),
             (method(0, Some(5)), response(0, 6, 5, true)),
             (method(0, Some(5)), response(0, 5, 6, true)),
             (method(0, Some(5)), response(0, 4, 4, true)),

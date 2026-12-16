@@ -285,11 +285,8 @@ impl MockV2Service {
     }
 
     fn range_error(reason: ErrorReason) -> Status {
-        let details = ErrorDetails::with_error_info(
-            reason.as_str_name(),
-            "miden.node.v2.NodeService",
-            [],
-        );
+        let details =
+            ErrorDetails::with_error_info(reason.as_str_name(), "miden.node.v2.NodeService", []);
         Status::with_error_details(Code::OutOfRange, "out of range", details)
     }
 

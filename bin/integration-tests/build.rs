@@ -3,8 +3,8 @@
 //! This build script automatically discovers integration test functions and generates:
 //! `#[tokio::test]` wrappers in `OUT_DIR/integration_tests.rs`, one per discovered test.
 //!
-//! The generated files are included via `include!()` macro to keep them out of the source tree.
-//! The generated wrappers copy the `#[ignore]` attribute from each `test_*` function.
+//! The generated files are included via `include!()` macro to keep them out of the source tree. The
+//! generated wrappers copy the `#[ignore]` attribute from each `test_*` function.
 
 use std::collections::HashSet;
 use std::path::Path;

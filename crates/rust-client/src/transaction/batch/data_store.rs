@@ -23,7 +23,6 @@ use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::smt::{PartialSmt, SmtProof};
-use miden_protocol::note::{NoteScript, NoteScriptRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, ExecutedTransaction, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
@@ -279,12 +278,6 @@ impl InMemoryBatchDataStore {
         self.inner.register_block_numbers(block_numbers);
     }
 
-    /// Registers note scripts on the inner [`ClientDataStore`] so the executor can resolve the
-    /// request's output note scripts during transaction execution.
-    pub(crate) fn register_note_scripts(&self, note_scripts: impl IntoIterator<Item = NoteScript>) {
-        self.inner.register_note_scripts(note_scripts);
-    }
-
     /// Returns the in-batch account state if a transaction earlier in the batch cached one. `None`
     /// means the caller should fall back to the account's persisted state.
     pub(crate) fn cached_account(&self, account_id: AccountId) -> Option<PartialAccount> {
@@ -450,13 +443,6 @@ impl DataStore for InMemoryBatchDataStore {
         ref_block: BlockNumber,
     ) -> Result<AccountInputs, DataStoreError> {
         self.inner.get_foreign_account_inputs(foreign_account_id, ref_block).await
-    }
-
-    fn get_note_script(
-        &self,
-        script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        self.inner.get_note_script(script_root)
     }
 
     fn get_code_witnesses(

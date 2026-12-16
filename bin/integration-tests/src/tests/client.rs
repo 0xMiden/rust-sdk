@@ -659,6 +659,7 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
     assert_eq!(limits.nullifiers_limit, v1_limits.nullifiers_limit);
     assert_eq!(limits.account_ids_limit, v1_limits.account_ids_limit);
     assert!(limits.transaction_ids_limit > 0);
+    assert!(limits.procedure_roots_limit > 0);
 
     Ok(())
 }

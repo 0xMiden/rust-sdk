@@ -97,6 +97,7 @@ pub(crate) fn parse_node_error(
         )),
         // These endpoints don't have typed errors from the node
         RpcEndpoint::Status
+        | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey
@@ -166,6 +167,7 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::GetAccount
         | RpcEndpoint::SyncChainMmr
         | RpcEndpoint::Status
+        | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey
@@ -185,6 +187,22 @@ pub(crate) fn parse_status_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submissions_report_code_patch_and_upgrade_errors() {
+        for endpoint in [RpcEndpoint::SubmitProvenTx, RpcEndpoint::SubmitProvenBatch] {
+            assert_eq!(
+                parse_node_error(endpoint, &[9], "size limit exceeded"),
+                Some(EndpointError::AddTransaction(AddTransactionError::CodePatchTooLarge {
+                    message: "size limit exceeded".to_string(),
+                }))
+            );
+            assert_eq!(
+                parse_node_error(endpoint, &[10], "unsupported upgrade"),
+                Some(EndpointError::AddTransaction(AddTransactionError::CodeUpgradeUnsupported))
+            );
+        }
+    }
 
     /// `RegisterAccount` is the only endpoint that classifies a status code into a typed error. The
     /// other endpoints must return `None` for the same code, so a rejection from one of them is

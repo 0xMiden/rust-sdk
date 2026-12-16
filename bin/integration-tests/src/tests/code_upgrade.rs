@@ -17,10 +17,11 @@ use miden_client::account::{
 use miden_client::assembly::CodeBuilder;
 use miden_client::auth::FALCON512_EIDOS_SCHEME_ID;
 use miden_client::note::{AccountCodeUpgradeAttachment, NoteScriptRoot, P2idNote, UpgradeNote};
+use miden_client::rpc::{AddTransactionError, EndpointError, GrpcError, RpcError};
 use miden_client::testing::common::{AccountSetup, TestClient, auth_component};
 use miden_client::testing::standards::account_component::MockProceduresComponent;
 use miden_client::transaction::{TransactionRequest, TransactionRequestBuilder};
-use miden_client::{Felt, Word, ZERO};
+use miden_client::{ClientError, Word};
 use rand::Rng;
 
 use super::network_transaction::{COUNTER_CONTRACT, COUNTER_SLOT_NAME, zero_fee_policy_manager};
@@ -135,11 +136,9 @@ async fn upgradeable_network_components(
         .collect())
 }
 
-/// Deploys a network account that a new wallet owns. The owner sends an upgrade note whose new code
-/// adds `extra_components`. The note must carry the code in `expected_num_chunks` attachments. The
-/// network transaction builder consumes the note and upgrades the code. The client syncs the
-/// account and stores the new code.
-async fn network_account_code_upgrade_via_upgrade_note(
+/// The owner sends an upgrade note with the specified number of attachments. The node accepts the
+/// note and rejects the transaction that tries to upgrade the network account.
+async fn check_network_account_upgrade_rejection(
     client_config: ClientConfig,
     extra_components: Vec<AccountComponent>,
     expected_num_chunks: usize,
@@ -168,7 +167,7 @@ async fn network_account_code_upgrade_via_upgrade_note(
     let upgrade_note = UpgradeNote::builder()
         .sender(owner.id())
         .target(network_account.id())
-        .code(upgraded_code.clone())
+        .code(upgraded_code)
         .generate_serial_number(client.rng())
         .build()
         .context("failed to build the upgrade note")?;
@@ -193,32 +192,38 @@ async fn network_account_code_upgrade_via_upgrade_note(
     );
     client.execute_tx_and_sync(owner.id(), request).await?;
 
-    // Wait until the network transaction builder consumes the upgrade note.
-    let mut upgraded = false;
+    // The network transaction builder indexes the note after the node commits it.
+    let mut last_error = None;
     for _ in 0..15 {
-        client.sync_state().await?;
-        if client.account_reader(network_account.id()).code_commitment().await?
-            == upgraded_code.commitment()
-        {
-            upgraded = true;
-            break;
+        match client.test_rpc_api().get_network_note_status(note.id()).await {
+            Ok(status) if status.last_error.is_some() => {
+                last_error = status.last_error;
+                break;
+            },
+            Ok(_) | Err(RpcError::RequestError { error_kind: GrpcError::NotFound, .. }) => {},
+            Err(err) => return Err(err.into()),
         }
         client.wait_for_blocks(1).await?;
     }
-    ensure!(upgraded, "the network account should have the upgraded code after sync");
+    let error = last_error.context("the network transaction builder did not report a rejection")?;
+    ensure!(
+        error.contains("attempts to upgrade account code"),
+        "unexpected network transaction failure: {error}"
+    );
 
+    client.sync_state().await?;
     let stored = client
         .get_account(network_account.id())
         .await?
         .with_context(|| format!("account {} is not tracked", network_account.id()))?;
-    assert_eq!(stored.code(), &upgraded_code);
+    assert_eq!(stored.code().commitment(), network_account.code().commitment());
 
     let node_account = client
         .test_rpc_api()
         .get_account_details(network_account.id())
         .await?
         .context("the node should return the details of the public account")?;
-    assert_eq!(node_account.code().commitment(), upgraded_code.commitment());
+    assert_eq!(node_account.code().commitment(), network_account.code().commitment());
     assert_eq!(stored.to_commitment(), node_account.to_commitment());
 
     Ok(())
@@ -227,21 +232,16 @@ async fn network_account_code_upgrade_via_upgrade_note(
 // TESTS
 // ================================================================================================
 
-/// The owner of a network account sends an upgrade note to it. The network transaction builder
-/// consumes the note and upgrades the code. The client syncs the account and stores the new code.
-pub async fn test_network_account_code_upgrade_via_upgrade_note(
-    client_config: ClientConfig,
-) -> Result<()> {
-    network_account_code_upgrade_via_upgrade_note(client_config, vec![], 1).await
+/// The node rejects a network account upgrade with one code attachment.
+pub async fn test_network_account_code_upgrade_rejected(client_config: ClientConfig) -> Result<()> {
+    check_network_account_upgrade_rejection(client_config, vec![], 1).await
 }
 
-/// The owner of a network account sends an upgrade note with new code that does not fit into one
-/// note attachment. The note carries the code in two attachments. The network transaction builder
-/// consumes the note and upgrades the code. The client syncs the account and stores the new code.
-pub async fn test_network_account_code_upgrade_via_two_chunk_upgrade_note(
+/// The node rejects a network account upgrade with two code attachments.
+pub async fn test_network_account_code_upgrade_with_two_attachments_rejected(
     client_config: ClientConfig,
 ) -> Result<()> {
-    network_account_code_upgrade_via_upgrade_note(
+    check_network_account_upgrade_rejection(
         client_config,
         vec![MockProceduresComponent::new(150).into()],
         2,
@@ -249,15 +249,9 @@ pub async fn test_network_account_code_upgrade_via_two_chunk_upgrade_note(
     .await
 }
 
-/// A public account upgrades its code, and then upgrades back to the original code and increments a
-/// counter in the same transaction. The client that executes the upgrades stores each new code and
-/// storage. A second client that tracks the account gets each new code and storage during sync.
-///
-/// On a chain that charges fees, each transaction also pays its fee from the vault, so the patch of
-/// each upgrade also changes the vault.
-pub async fn test_public_account_code_upgrade_syncs_to_other_client(
-    client_config: ClientConfig,
-) -> Result<()> {
+/// The node rejects the upgrade and any storage changes in the same transaction. Both clients keep
+/// the original state.
+pub async fn test_public_account_code_upgrade_rejected(client_config: ClientConfig) -> Result<()> {
     let mut client_1 = client_config.clone().into_client().await?;
     let mut client_2 = client_config.into_client().await?;
 
@@ -292,26 +286,37 @@ pub async fn test_public_account_code_upgrade_syncs_to_other_client(
     client_2.sync_state().await?;
     client_2.import_account_by_id(account.id()).await?;
 
-    let steps = [(&upgraded_code, false, 0u32), (&original_code, true, 1u32)];
-    for (new_code, increment_counter, expected_count) in steps {
-        let request = upgrade_request(&client_1, new_code, increment_counter)?;
-        client_1.execute_tx_and_sync(account.id(), request).await?;
-        let expected_counter = Word::from([Felt::from(expected_count), ZERO, ZERO, ZERO]);
+    for increment_counter in [false, true] {
+        let request = upgrade_request(&client_1, &upgraded_code, increment_counter)?;
+        let err = client_1
+            .submit_new_transaction(account.id(), request)
+            .await
+            .expect_err("the node must reject the code upgrade");
+        let ClientError::RpcError(rpc_error) = &err else {
+            bail!("expected a submission error, got {err:?}");
+        };
+        ensure!(
+            matches!(
+                rpc_error.endpoint_error(),
+                Some(EndpointError::AddTransaction(AddTransactionError::CodeUpgradeUnsupported))
+            ),
+            "unexpected submission error: {err:?}"
+        );
 
         let stored_1 = client_1
             .get_account(account.id())
             .await?
             .with_context(|| format!("account {} is not tracked", account.id()))?;
-        assert_eq!(stored_1.code(), new_code);
-        assert_eq!(stored_1.storage().get_item(&COUNTER_SLOT_NAME)?, expected_counter);
+        assert_eq!(stored_1.code().commitment(), original_code.commitment());
+        assert_eq!(stored_1.storage().get_item(&COUNTER_SLOT_NAME)?, Word::empty());
 
         client_2.sync_state().await?;
         let stored_2 = client_2
             .get_account(account.id())
             .await?
             .with_context(|| format!("account {} is not tracked", account.id()))?;
-        assert_eq!(stored_2.code(), new_code);
-        assert_eq!(stored_2.storage().get_item(&COUNTER_SLOT_NAME)?, expected_counter);
+        assert_eq!(stored_2.code().commitment(), original_code.commitment());
+        assert_eq!(stored_2.storage().get_item(&COUNTER_SLOT_NAME)?, Word::empty());
         assert_eq!(stored_2.to_commitment(), stored_1.to_commitment());
 
         let node_account = client_1

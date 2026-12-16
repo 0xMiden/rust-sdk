@@ -33,7 +33,7 @@ use miden_protocol::account::{
     StorageSlotName,
 };
 use miden_protocol::note::{Note, NoteId};
-use miden_protocol::transaction::ExecutedTransaction;
+use miden_protocol::transaction::ProvableTransaction;
 use miden_protocol::{Felt, Word};
 use miden_standards::account::auth::Approver;
 use miden_standards::account::wallets::BasicWallet;
@@ -1012,7 +1012,7 @@ async fn execute_on_mock_chain(
     rpc_api: &MockRpcApi,
     account_id: AccountId,
     notes: impl IntoIterator<Item = NoteId>,
-) -> ExecutedTransaction {
+) -> ProvableTransaction {
     let tx = rpc_api
         .mock_chain
         .read()
@@ -1020,7 +1020,7 @@ async fn execute_on_mock_chain(
         .authenticated_input_notes(notes)
         .build()
         .unwrap();
-    Box::pin(tx.execute()).await.unwrap()
+    Box::pin(tx.execute_provable()).await.unwrap()
 }
 
 /// A batch submits a transaction that another party proved for an account that the client does not
@@ -1032,8 +1032,9 @@ async fn batch_builder_submits_proven_transaction_of_untracked_account() {
     let (mut client, rpc_api, local_id, other_id, _note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, []).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let provable = execute_on_mock_chain(&rpc_api, other_id, []).await;
+    let executed = provable.executed_transaction().clone();
+    let proven = LocalTransactionProver::default().prove(provable).unwrap();
     let other_commitment =
         rpc_api.mock_chain.read().committed_account(other_id).unwrap().to_commitment();
 
@@ -1088,7 +1089,8 @@ async fn batch_builder_rejects_proven_transaction_with_consumed_nullifier() {
         .unwrap();
     Box::pin(client.push_to_batch(&mut batch, local_id, request)).await.unwrap();
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
+    let provable = execute_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
+    let (executed, _) = provable.into_parts();
     let proven = LocalTransactionProver::default().prove_dummy(executed.clone()).unwrap();
     match client.push_proven_transaction(&mut batch, proven, executed).await {
         Err(ClientError::BatchBuilder(BatchBuilderError::DuplicateNullifier(nullifier))) => {
@@ -1106,8 +1108,9 @@ async fn batch_builder_rejects_local_transaction_with_note_consumed_by_proven_tr
     let (client, rpc_api, local_id, other_id, note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let provable = execute_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
+    let executed = provable.executed_transaction().clone();
+    let proven = LocalTransactionProver::default().prove(provable).unwrap();
     let mut batch = client.new_transaction_batch();
     client.push_proven_transaction(&mut batch, proven, executed).await.unwrap();
 
@@ -1129,8 +1132,9 @@ async fn batch_builder_rejects_proven_transaction_of_tracked_account() {
     let (client, rpc_api, local_id, _other_id, _note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, local_id, []).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let provable = execute_on_mock_chain(&rpc_api, local_id, []).await;
+    let executed = provable.executed_transaction().clone();
+    let proven = LocalTransactionProver::default().prove(provable).unwrap();
     let mut batch = client.new_transaction_batch();
     match client.push_proven_transaction(&mut batch, proven, executed).await {
         Err(ClientError::BatchBuilder(BatchBuilderError::ProvenTransactionOfTrackedAccount(
@@ -1149,7 +1153,8 @@ async fn batch_builder_rejects_proven_transaction_with_invalid_proof() {
     let (client, rpc_api, _local_id, other_id, _note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, []).await;
+    let provable = execute_on_mock_chain(&rpc_api, other_id, []).await;
+    let (executed, _) = provable.into_parts();
     let proven = LocalTransactionProver::default().prove_dummy(executed.clone()).unwrap();
     let tx_id = proven.id();
 
@@ -1172,8 +1177,9 @@ async fn batch_builder_rejects_transaction_ahead_of_sync_height() {
 
     // The chain moves on without a client sync, and the other party references the new tip.
     rpc_api.prove_block();
-    let executed = execute_on_mock_chain(&rpc_api, other_id, []).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let provable = execute_on_mock_chain(&rpc_api, other_id, []).await;
+    let executed = provable.executed_transaction().clone();
+    let proven = LocalTransactionProver::default().prove(provable).unwrap();
     let ref_block = proven.ref_block_num();
 
     let mut batch = client.new_transaction_batch();

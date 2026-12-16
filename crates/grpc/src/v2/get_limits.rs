@@ -20,6 +20,8 @@ pub struct LimitsResponse {
     pub account_ids_limit: u32,
     /// The maximum number of transaction IDs in one `GetTransactionsById` request.
     pub transaction_ids_limit: u32,
+    /// The maximum number of procedure roots in one `GetCodeWitnesses` request.
+    pub procedure_roots_limit: u32,
 }
 
 impl RpcMethod for GetLimits {

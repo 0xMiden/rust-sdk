@@ -20,7 +20,9 @@ use miden_protocol::account::{
 use miden_protocol::address::NetworkId;
 use miden_protocol::asset::{AssetVault, PartialVault};
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{Forest, Mmr, MmrProof};
 use miden_protocol::crypto::merkle::smt::PartialSmt;
@@ -550,6 +552,30 @@ impl NodeRpcClient for MockRpcApi {
     async fn set_genesis_commitment(&self, _commitment: Word) -> Result<(), RpcError> {
         // The mock sends no request headers, so there is nothing to pin the commitment to.
         Ok(())
+    }
+
+    async fn get_code_witnesses(
+        &self,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, RpcError> {
+        if let Some(error) = self.take_failure(RpcEndpoint::GetCodeWitnesses) {
+            return Err(error);
+        }
+        let open = |chain: &MockChain| {
+            let tree = chain.code_tree();
+            (tree.root() == code_tree_root)
+                .then(|| procedure_roots.iter().map(|root| tree.open(root)).collect())
+        };
+        if let Some(witnesses) = open(&self.mock_chain.read()) {
+            return Ok(witnesses);
+        }
+        self.historical_chains
+            .read()
+            .values()
+            .rev()
+            .find_map(|chain| open(chain))
+            .ok_or_else(|| RpcError::ExpectedDataMissing(format!("code tree {code_tree_root}")))
     }
 
     /// Returns note updates in the inclusive block range `[block_from, block_to]`. Only notes that

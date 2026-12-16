@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use async_trait::async_trait;
-use miden_processor::ExecutionError;
+use miden_processor::ProcessorError;
 use miden_processor::mast::error_code_from_msg;
 use miden_processor::operation::OperationError;
 use miden_protocol::Word;
@@ -402,16 +402,14 @@ const NON_FUNGIBLE_ASSET_TO_ADD_ALREADY_EXISTS: &str =
 /// non-fungible asset that is already in the account vault.
 fn adds_existing_non_fungible_asset(err: &NoteCheckerError) -> bool {
     let NoteCheckerError::PrologueExecution(
-        TransactionExecutorError::TransactionProgramExecutionFailed(
-            ExecutionError::OperationError {
-                err: OperationError::FailedAssertion { err_code, .. },
-                ..
-            },
-        ),
+        TransactionExecutorError::TransactionProgramExecutionFailed(error),
     ) = err
     else {
         return false;
     };
-
-    *err_code == error_code_from_msg(NON_FUNGIBLE_ASSET_TO_ADD_ALREADY_EXISTS)
+    matches!(
+        error.kind(),
+        ProcessorError::Operation(OperationError::FailedAssertion { err_code, .. })
+            if *err_code == error_code_from_msg(NON_FUNGIBLE_ASSET_TO_ADD_ALREADY_EXISTS)
+    )
 }

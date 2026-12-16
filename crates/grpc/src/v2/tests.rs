@@ -20,8 +20,16 @@ use miden_client_core::rpc::domain::transaction::TransactionRecord;
 use miden_client_core::rpc::{NodeRpcClient, RpcEndpoint};
 use miden_protocol::account::{AccountId, StorageMapKey, StorageSlotName};
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockBody, BlockHeader, BlockNumber, BlockSignatures, SignedBlock};
+use miden_protocol::block::code_tree::{CodeTree, PartialCodeTree};
+use miden_protocol::block::{
+    BlockBody,
+    BlockCodePatch,
+    BlockHeader,
+    BlockNumber,
+    BlockSignatures,
+    SignedBlock,
+};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::{MerklePath, SparseMerklePath};
 use miden_protocol::note::{
     NoteAttachments,
@@ -45,6 +53,7 @@ use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionId,
 };
@@ -63,6 +72,7 @@ use super::{
     BlockSubscription,
     GetBlockByNumber,
     GetBlockHeaderByNumber,
+    GetCodeWitnesses,
     GetNoteScriptByRoot,
     GetNotesById,
     GetTransactionsById,
@@ -104,6 +114,7 @@ fn signed_block(block_num: u32) -> SignedBlock {
         Vec::new(),
         vec![OrderedTransactionHeaders::new_unchecked(Vec::new())],
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).expect("no signatures is a valid set");
 
@@ -233,6 +244,7 @@ impl MockV2Service {
                         ("SyncNullifiers", "nullifier_prefix", 1000),
                         ("SyncTransactions", "account_id", 1000),
                         ("GetTransactionsById", "transaction_id", 1000),
+                        ("GetCodeWitnesses", "procedure_root", 2),
                     ] {
                         endpoints.insert(
                             endpoint.into(),
@@ -629,7 +641,7 @@ fn transaction_record(
             InputNotes::new_unchecked(vec![]),
             vec![],
             Word::empty(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .unwrap(),
         vec![],
@@ -1030,4 +1042,31 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
     );
 
     server.abort();
+}
+
+#[test]
+fn code_witnesses_must_cover_each_request_at_the_given_root() {
+    let present = ProcedureRoot::mock(0);
+    let absent = ProcedureRoot::mock(1);
+    let untracked = ProcedureRoot::mock(2);
+    let tree = CodeTree::with_entries([present, untracked]).unwrap();
+    let partial =
+        PartialCodeTree::with_witnesses([tree.open(&present), tree.open(&absent)]).unwrap();
+    let request = GetCodeWitnesses {
+        code_tree_root: tree.root(),
+        procedure_roots: &[present, absent],
+    };
+    request.validate(&partial).unwrap();
+
+    let incomplete = GetCodeWitnesses {
+        procedure_roots: &[present, untracked],
+        ..request
+    };
+    assert!(matches!(incomplete.validate(&partial), Err(RpcError::InvalidResponse(_))));
+
+    let wrong_root = GetCodeWitnesses {
+        code_tree_root: CodeTree::with_entries([present]).unwrap().root(),
+        ..request
+    };
+    assert!(matches!(wrong_root.validate(&partial), Err(RpcError::InvalidResponse(_))));
 }

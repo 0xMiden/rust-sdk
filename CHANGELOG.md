@@ -53,6 +53,9 @@
 
 ### Breaking Changes
 
+* [BREAKING][arch][all] Updated the protocol crates to the published `1.0.0-rc.1` release and the VM to `1.0.0-rc.2`. The matching [node revision](https://github.com/0xMiden/node/commit/64babdb204c390073c293e4ae693e917023a1efe) rejects code upgrades on existing public accounts, including network accounts.
+* [BREAKING][type][rust] Implementations of `NodeRpcClient` must provide `get_code_witnesses`. The gRPC client uses the v2 API for code witnesses. `AddTransactionError` reports oversized code patches and unsupported upgrades.
+* [BREAKING][type][rust] Proving requires an execution witness. `Client::execute_transaction` and `TransactionResult::from_provable` keep the witness in the result and its protobuf encoding. Results from `TransactionResult::new` and the debug adapter cannot be proved.
 * [BREAKING][type][rust] Added the `GetTransactionsById` variant to `RpcEndpoint` and `EndpointError`, the `GetTransactionsByIdError` enum, and the `HistoryUnavailable` variant to `SyncAccountVaultError` and `SyncAccountStorageMapsError` ([#2850](https://github.com/0xMiden/rust-sdk/pull/2850)).
 * [BREAKING][type][rust] Added `Store::get_procedure`, `Store::insert_procedures`, `Store::get_code_witnesses` and `Store::get_code_tree_root`, which implementations of `Store` must implement ([#2818](https://github.com/0xMiden/rust-sdk/pull/2818)).
 * [BREAKING][type][rust,store] Added the `StoreError::StaleUpdate` variant and the `StaleUpdate` enum, so exhaustive matches on `StoreError` must handle it. `SqliteStore` returns it instead of `StoreError::DatabaseError` when an account update is not based on the stored account state ([#2538](https://github.com/0xMiden/rust-sdk/pull/2538)).

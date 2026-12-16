@@ -38,7 +38,9 @@ use miden_protocol::account::{Account, AccountId};
 use miden_protocol::address::NetworkId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::account_tree::AccountWitness;
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::mmr::MmrProof;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag, Nullifier};
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -82,6 +84,7 @@ pub enum RpcEndpoint {
     IsInvitationCodeValid,
     GetBlockByNumber,
     GetBlockHeaderByNumber,
+    GetCodeWitnesses,
     GetNotesById,
     SyncChainMmr,
     SubmitProvenTx,
@@ -112,6 +115,7 @@ impl RpcEndpoint {
             RpcEndpoint::IsInvitationCodeValid => "IsInvitationCodeValid",
             RpcEndpoint::GetBlockByNumber => "GetBlockByNumber",
             RpcEndpoint::GetBlockHeaderByNumber => "GetBlockHeaderByNumber",
+            RpcEndpoint::GetCodeWitnesses => "GetCodeWitnesses",
             RpcEndpoint::GetNotesById => "GetNotesById",
             RpcEndpoint::SyncChainMmr => "SyncChainMmr",
             RpcEndpoint::GetTransactionEncryptionKey => "GetTransactionEncryptionKey",
@@ -152,6 +156,7 @@ impl RpcEndpoint {
             | RpcEndpoint::IsInvitationCodeValid
             | RpcEndpoint::GetBlockByNumber
             | RpcEndpoint::GetBlockHeaderByNumber
+            | RpcEndpoint::GetCodeWitnesses
             | RpcEndpoint::GetNotesById
             | RpcEndpoint::SyncChainMmr
             | RpcEndpoint::SyncNotes
@@ -185,6 +190,7 @@ impl fmt::Display for RpcEndpoint {
             RpcEndpoint::GetBlockHeaderByNumber => {
                 write!(f, "get_block_header_by_number")
             },
+            RpcEndpoint::GetCodeWitnesses => write!(f, "get_code_witnesses"),
             RpcEndpoint::GetNotesById => write!(f, "get_notes_by_id"),
             RpcEndpoint::SyncChainMmr => write!(f, "sync_chain_mmr"),
             RpcEndpoint::GetTransactionEncryptionKey => {
@@ -238,6 +244,14 @@ pub trait NodeRpcClient: Send + Sync {
     /// commitment in the request headers. If the genesis commitment is already set, this method
     /// does nothing.
     async fn set_genesis_commitment(&self, commitment: Word) -> Result<(), RpcError>;
+
+    /// Returns one proof of presence or absence for each procedure root, in request order. The
+    /// proofs must match the code tree root of the reference block.
+    async fn get_code_witnesses(
+        &self,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, RpcError>;
 
     /// Fetches the validator set's transaction encryption key using the
     /// `/GetTransactionEncryptionKey` endpoint.

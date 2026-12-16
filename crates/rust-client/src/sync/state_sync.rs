@@ -1692,7 +1692,6 @@ mod tests {
     };
     use miden_protocol::assembly::DefaultSourceManager;
     use miden_protocol::asset::{Asset, FungibleAsset};
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::block::{BlockNumber, BlockSignatures};
     use miden_protocol::crypto::merkle::MerklePath;
     use miden_protocol::crypto::merkle::mmr::{Forest, InOrderIndex, PartialMmr};
@@ -1716,7 +1715,12 @@ mod tests {
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
         ACCOUNT_ID_SENDER,
     };
-    use miden_protocol::transaction::{InputNotes, RawOutputNote, TransactionHeader};
+    use miden_protocol::transaction::{
+        InputNotes,
+        RawOutputNote,
+        TransactionCodePatch,
+        TransactionHeader,
+    };
     use miden_protocol::{EMPTY_WORD, Felt, Word, ZERO};
     use miden_standards::code_builder::CodeBuilder;
     use miden_standards::note::{NetworkAccountTarget, NoteExecutionHint};
@@ -1939,7 +1943,7 @@ mod tests {
                 InputNotes::new_unchecked(vec![]),
                 vec![],
                 Word::empty(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap(),
             vec![],
@@ -2354,13 +2358,17 @@ mod tests {
         use miden_protocol::Word;
         use miden_protocol::account::AccountId;
         use miden_protocol::block::BlockNumber;
-        use miden_protocol::block::code_tree::CodePatch;
         use miden_protocol::note::Nullifier;
         use miden_protocol::testing::account_id::{
             ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
             ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
         };
-        use miden_protocol::transaction::{InputNoteCommitment, InputNotes, TransactionHeader};
+        use miden_protocol::transaction::{
+            InputNoteCommitment,
+            InputNotes,
+            TransactionCodePatch,
+            TransactionHeader,
+        };
 
         use super::word;
         use crate::rpc::domain::transaction::TransactionRecord as RpcTransactionRecord;
@@ -2388,7 +2396,7 @@ mod tests {
                     input_notes,
                     vec![],
                     Word::empty(),
-                    CodePatch::default().commitment(),
+                    TransactionCodePatch::default().commitment(),
                 )
                 .unwrap(),
                 vec![],
@@ -2465,7 +2473,7 @@ mod tests {
                     InputNotes::new_unchecked(vec![]),
                     vec![],
                     Word::empty(),
-                    CodePatch::default().commitment(),
+                    TransactionCodePatch::default().commitment(),
                 )
                 .unwrap(),
                 vec![],
@@ -3275,7 +3283,7 @@ mod tests {
                 InputNotes::new_unchecked(vec![]),
                 vec![],
                 Word::empty(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap(),
             vec![],

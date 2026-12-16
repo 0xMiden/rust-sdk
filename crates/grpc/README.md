@@ -38,7 +38,7 @@ let client = GrpcClient::new(&Endpoint::testnet(), 10_000);
 let (block_header, _) = client.get_block_header_by_number(None, false).await?;
 ```
 
-`NodeRpcClient` uses the `miden.node.v1` API. To call one endpoint of a specific API version, pass its type to `GrpcClient::call`:
+`NodeRpcClient` uses `miden.node.v2` for code witnesses and `miden.node.v1` for the other endpoints. Use `GrpcClient::call` to select the API version for a call.
 
 ```rust
 use miden_client_grpc::{Endpoint, GrpcClient, v1};

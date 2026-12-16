@@ -52,24 +52,24 @@ miden-client-proto             = { default-features = false, path = "crates/prot
 miden-client-sqlite-store      = { default-features = false, path = "crates/sqlite-store", version = "0.19" }
 
 # Miden protocol dependencies
-miden-agglayer  = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-objects   = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-protocol  = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-standards = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-testing   = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-tx        = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-tx-batch  = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-usdcx     = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
+miden-agglayer  = { default-features = false, version = "=1.0.0-rc.1" }
+miden-objects   = { default-features = false, version = "=1.0.0-rc.1" }
+miden-protocol  = { default-features = false, version = "=1.0.0-rc.1" }
+miden-standards = { default-features = false, version = "=1.0.0-rc.1" }
+miden-testing   = { default-features = false, version = "=1.0.0-rc.1" }
+miden-tx        = { default-features = false, version = "=1.0.0-rc.1" }
+miden-tx-batch  = { default-features = false, version = "=1.0.0-rc.1" }
+miden-usdcx     = { default-features = false, version = "=1.0.0-rc.1" }
 
 # Miden node dependencies
-miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "d77870069a61ecb05943f5c29c29edf04beba05f" }
+miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "64babdb204c390073c293e4ae693e917023a1efe" }
 
 # Miden VM dependencies
-miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.1" }
-miden-debug           = { default-features = false, features = ["dap", "std"], version = "=1.0.0-rc.1" }
-miden-debug-engine    = { default-features = false, features = ["std"], version = "=1.0.0-rc.1" }
-miden-mast-package    = { default-features = false, version = "=1.0.0-rc.1" }
-miden-processor       = { default-features = false, version = "=1.0.0-rc.1" }
+miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.2" }
+miden-debug           = { default-features = false, features = ["dap", "std"], version = "=1.0.0-rc.2" }
+miden-debug-engine    = { default-features = false, features = ["std"], version = "=1.0.0-rc.2" }
+miden-mast-package    = { default-features = false, version = "=1.0.0-rc.2" }
+miden-processor       = { default-features = false, version = "=1.0.0-rc.2" }
 
 # External dependencies
 anyhow                = { default-features = false, version = "1.0" }

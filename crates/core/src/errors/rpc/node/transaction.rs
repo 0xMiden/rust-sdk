@@ -32,6 +32,12 @@ pub enum AddTransactionError {
     /// Transaction authentication failed against the current state
     #[error("failed to authenticate transaction: {message}")]
     AuthenticationFailed { message: String },
+    /// The code patch exceeds the size limit of the node.
+    #[error("transaction code patch is too large: {message}")]
+    CodePatchTooLarge { message: String },
+    /// The node does not accept transactions that upgrade account code.
+    #[error("the node does not support account code upgrades")]
+    CodeUpgradeUnsupported,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]
@@ -50,6 +56,8 @@ impl AddTransactionError {
             6 => Self::InvalidFeeAsset,
             7 => Self::BatchIdMismatch,
             8 => Self::AuthenticationFailed { message: String::from(message) },
+            9 => Self::CodePatchTooLarge { message: String::from(message) },
+            10 => Self::CodeUpgradeUnsupported,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }

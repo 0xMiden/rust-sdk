@@ -6,6 +6,7 @@
 mod block_subscription;
 mod get_block_by_number;
 mod get_block_header_by_number;
+mod get_code_witnesses;
 mod get_limits;
 mod get_network_note_status;
 mod get_note_script_by_root;
@@ -27,6 +28,7 @@ mod sync_transactions;
 pub use block_subscription::BlockSubscription;
 pub use get_block_by_number::GetBlockByNumber;
 pub use get_block_header_by_number::GetBlockHeaderByNumber;
+pub use get_code_witnesses::GetCodeWitnesses;
 pub use get_limits::{GetLimits, LimitsResponse};
 pub use get_network_note_status::GetNetworkNoteStatus;
 pub use get_note_script_by_root::GetNoteScriptByRoot;

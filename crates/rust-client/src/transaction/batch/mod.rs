@@ -512,11 +512,11 @@ where
     data_store.register_note_scripts(prep.output_note_scripts());
     data_store.register_block_numbers(prep.block_numbers.iter().copied());
     for fpi_account in &prep.foreign_account_inputs {
-        data_store.mast_store().load_account_code(fpi_account.code());
+        data_store.account_code().load_account_code(fpi_account.code());
     }
     data_store.register_foreign_account_inputs(prep.foreign_account_inputs);
 
-    data_store.mast_store().load_account_code(account.code());
+    data_store.account_code().load_account_code(account.code());
 
     let mut notes = prep.notes;
     if prep.ignore_invalid_notes {

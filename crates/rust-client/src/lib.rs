@@ -344,12 +344,12 @@ pub mod testing {
     pub use miden_standards::testing as standards;
     pub use miden_standards::testing::note::NoteBuilder;
     pub use miden_testing::*;
-    /// The data store the executor reads from, the MAST forest store trait it also serves, and the
-    /// MAST store that [`ClientDataStore::mast_store`] returns. Exposed here so that tests can
-    /// exercise them on their own, without going through a transaction or a note screening pass.
+    /// The data store the executor reads from, the MAST forest store trait, and the MAST store that
+    /// miden-tx preloads with the known packages. Exposed here so that tests can exercise them on
+    /// their own, without going through a transaction or a note screening pass.
     pub use miden_tx::{DataStore, MastForestStore, TransactionMastStore};
 
-    pub use crate::store::data_store::ClientDataStore;
+    pub use crate::store::data_store::{AccountCodeStore, ClientDataStore};
     pub use crate::test_utils::*;
 }
 

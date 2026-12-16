@@ -45,9 +45,17 @@ use crate::rpc::domain::account::{
 use crate::rpc::{AccountStateAt, NodeRpcClient};
 use crate::store::StoreError;
 use crate::transaction::fetch_public_account_inputs;
+use crate::utils::LazyLock;
 
+mod account_code_store;
 mod cache;
+pub use account_code_store::AccountCodeStore;
 use cache::DataStoreCache;
+
+/// The transaction kernel and the libraries that the client is built with, with their debug info.
+///
+/// The data stores serve this code from memory. The store does not need to hold it.
+static KNOWN_CODE: LazyLock<TransactionMastStore> = LazyLock::new(TransactionMastStore::new);
 
 // DATA STORE
 // ================================================================================================
@@ -63,19 +71,12 @@ pub struct ClientDataStore {
 }
 
 impl ClientDataStore {
-    pub fn new(store: alloc::sync::Arc<dyn Store>, rpc_api: Arc<dyn NodeRpcClient>) -> Self {
-        Self::new_with_mast_store(store, rpc_api, Arc::new(TransactionMastStore::new()))
-    }
-
-    /// Uses shared code with fresh execution state.
-    pub(crate) fn new_with_mast_store(
-        store: Arc<dyn Store>,
-        rpc_api: Arc<dyn NodeRpcClient>,
-        mast_store: Arc<TransactionMastStore>,
-    ) -> Self {
+    /// Creates a data store over `store` that resolves registered MAST forests from the code
+    /// registry of `store`.
+    pub fn new(store: Arc<dyn Store>, rpc_api: Arc<dyn NodeRpcClient>) -> Self {
         Self {
             store,
-            cache: DataStoreCache::new(mast_store),
+            cache: DataStoreCache::new(),
             rpc_api,
         }
     }
@@ -93,8 +94,9 @@ impl ClientDataStore {
         self
     }
 
-    pub fn mast_store(&self) -> Arc<TransactionMastStore> {
-        self.cache.mast_store.clone()
+    /// Returns the account code that this data store serves to the executor.
+    pub fn account_code(&self) -> &AccountCodeStore {
+        &self.cache.account_code
     }
 
     /// Stores the provided foreign account inputs so they can be served to the executor upon
@@ -179,7 +181,7 @@ impl ClientDataStore {
             DataStoreError::other_with_source("failed to fetch foreign account inputs", err)
         })?;
 
-        self.cache.mast_store.load_account_code(account_inputs.code());
+        self.cache.account_code.load_account_code(account_inputs.code());
         self.cache.insert_foreign_account_inputs(account_inputs.clone());
 
         Ok(account_inputs)
@@ -553,8 +555,7 @@ impl DataStore for ClientDataStore {
             .await
     }
 
-    /// The transaction executor does not call this method. The client stores no code tree, so it
-    /// cannot open code witnesses.
+    /// The transaction executor does not call this method yet.
     fn get_code_witnesses(
         &self,
         _code_tree_root: CodeTreeRoot,
@@ -620,14 +621,35 @@ impl DataStore for ClientDataStore {
             Ok(Some(note_script))
         }
     }
-}
 
-// MAST FOREST STORE
-// ================================================================================================
+    /// Returns the MAST forest from the account code of this data store, from the transaction
+    /// kernel and the libraries, or else from the code registry of the store.
+    fn get_mast_forest(
+        &self,
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        let in_memory = self
+            .cache
+            .account_code
+            .get(&procedure_root.as_word())
+            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()));
+        let store = self.store.clone();
 
-impl MastForestStore for ClientDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.cache.mast_store.get(procedure_hash)
+        async move {
+            if in_memory.is_some() {
+                return Ok(in_memory);
+            }
+            store
+                .get_procedure(procedure_root)
+                .await
+                .map_err(|err| {
+                    DataStoreError::other_with_source(
+                        format!("failed to get procedure {procedure_root} from the store"),
+                        err,
+                    )
+                })
+                .map(|forest| forest.map(LoadedMastForest::new))
+        }
     }
 }
 

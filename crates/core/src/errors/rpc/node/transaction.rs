@@ -38,6 +38,33 @@ pub enum AddTransactionError {
     /// The node rejects code upgrades on existing public accounts.
     #[error("the node does not support public account code upgrades")]
     CodeUpgradeUnsupported,
+    /// The node rejected the code patch. The patch exceeds the size limit of the node, or it
+    /// upgrades the code of an existing public account. The `v2` API does not report which.
+    #[error("the node rejected the transaction code patch")]
+    InvalidCodePatch,
+    /// A submitted transaction is already in the mempool. For a batch, this does not mean that the
+    /// mempool holds every transaction of the batch.
+    #[error("a submitted transaction is already pending")]
+    AlreadyPending,
+    /// The node does not hold the key that sealed the transaction inputs.
+    #[error("transaction inputs were sealed with an encryption key the node does not hold")]
+    EncryptionKeyUnavailable,
+    /// The proof of the transaction or batch is not valid.
+    #[error("the proof of the submission is not valid")]
+    InvalidProof,
+    /// The sealed transaction inputs are missing or empty.
+    #[error("the submission does not contain valid sealed transaction inputs")]
+    InvalidSealedInputs,
+    /// The node does not accept submissions from the account.
+    #[error("the account is not authorized to submit transactions: {message}")]
+    NotAuthorized { message: String },
+    /// The node does not have the reference block of the submission.
+    #[error("the node does not have the reference block of the submission")]
+    ReferenceBlockNotFound,
+    /// The reference block commitment of the submission is not the commitment that the node has for
+    /// that block.
+    #[error("the reference block commitment does not match the chain of the node")]
+    ReferenceCommitmentMismatch,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]

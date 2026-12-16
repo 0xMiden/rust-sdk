@@ -9,7 +9,7 @@ use miden_client::asset::{Asset, AssetAmount, FungibleAsset};
 use miden_client::auth::{AuthSchemeId, AuthSecretKey};
 use miden_client::keystore::Keystore;
 use miden_client::note::{NoteType, NoteUpdates};
-use miden_client::rpc::{GrpcError, NodeRpcClient, RpcEndpoint, RpcError};
+use miden_client::rpc::{AddTransactionError, GrpcError, NodeRpcClient, RpcEndpoint, RpcError};
 use miden_client::store::{StoreError, TransactionFilter};
 use miden_client::sync::NoteTagRecord;
 use miden_client::testing::common::{MINT_AMOUNT, TRANSFER_AMOUNT, TestClient};
@@ -883,7 +883,7 @@ async fn indeterminate_batch_submission_is_retryable_with_the_attached_payload()
 }
 
 /// A deliberate rejection stays a plain `ClientError::RpcError` instead of promoting to
-/// `BatchSubmissionOutcomeUnknown`. `FailedPrecondition` also evicts the cached encryption key.
+/// `BatchSubmissionOutcomeUnknown`. A stale key rejection also evicts the cached encryption key.
 #[tokio::test]
 async fn deliberately_rejected_batch_submission_stays_an_rpc_error() {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
@@ -894,7 +894,7 @@ async fn deliberately_rejected_batch_submission_stays_an_rpc_error() {
         RpcError::RequestError {
             endpoint: RpcEndpoint::SubmitProvenBatch,
             error_kind: GrpcError::FailedPrecondition,
-            endpoint_error: None,
+            endpoint_error: Some(AddTransactionError::EncryptionKeyUnavailable.into()),
             source: None,
         },
     );
@@ -921,8 +921,7 @@ async fn deliberately_rejected_batch_submission_stays_an_rpc_error() {
         other => panic!("expected ClientError::RpcError(FailedPrecondition), got: {other:?}"),
     }
 
-    // A `FailedPrecondition` from a submit endpoint evicts the cached encryption key
-    // unconditionally; this test pins that.
+    // A stale key rejection from a submit endpoint evicts the cached encryption key.
     assert!(
         client.test_store().get_transaction_encryption_key().await.unwrap().is_none(),
         "a rejected submission must evict the stale encryption key"

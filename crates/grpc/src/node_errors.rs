@@ -5,6 +5,7 @@ use miden_client_core::errors::node::{
     GetAccountError,
     GetBlockByNumberError,
     GetBlockHeaderError,
+    GetCodeWitnessesError,
     GetNoteScriptByRootError,
     GetNotesByIdError,
     GetTransactionLogsError,
@@ -42,6 +43,13 @@ pub(crate) fn parse_node_error_for_version(
     status: &Status,
 ) -> Option<EndpointError> {
     match version {
+        // The `v1` API reports a stale transaction encryption key only with the status code.
+        ApiVersion::V1
+            if matches!(endpoint, RpcEndpoint::SubmitProvenTx | RpcEndpoint::SubmitProvenBatch)
+                && status.code() == tonic::Code::FailedPrecondition =>
+        {
+            Some(AddTransactionError::EncryptionKeyUnavailable.into())
+        },
         ApiVersion::V1 => parse_node_error(endpoint, status.details(), status.message()),
         ApiVersion::V2 => parse_v2_node_error(endpoint, status),
     }
@@ -116,6 +124,7 @@ pub(crate) fn parse_node_error(
 fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<EndpointError> {
     use ErrorReason::{
         AccountNotPublic,
+        CodeTreeRootUnavailable,
         FutureTarget,
         HistoryUnavailable,
         InternalError,
@@ -126,6 +135,7 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
     use RpcEndpoint::{
         GetBlockByNumber,
         GetBlockHeaderByNumber,
+        GetCodeWitnesses,
         GetNoteScriptByRoot,
         GetNotesById,
         GetTransactionsById,
@@ -146,7 +156,12 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
     let reason = ErrorReason::from_str_name(&info.reason)?;
     Some(match (endpoint, reason) {
         (SubmitProvenTx | SubmitProvenBatch, reason) => {
-            parse_v2_submission_error(reason, status.message())?.into()
+            let field = info.metadata.get("field").map(String::as_str);
+            parse_v2_submission_error(reason, field, status.message())?.into()
+        },
+        (GetCodeWitnesses, InternalError) => GetCodeWitnessesError::Internal.into(),
+        (GetCodeWitnesses, CodeTreeRootUnavailable) => {
+            GetCodeWitnessesError::CodeTreeRootUnavailable.into()
         },
         (GetBlockHeaderByNumber, InternalError) => GetBlockHeaderError::Internal.into(),
         (GetBlockByNumber, InternalError) => GetBlockByNumberError::Internal.into(),
@@ -183,11 +198,24 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
     })
 }
 
-fn parse_v2_submission_error(reason: ErrorReason, message: &str) -> Option<AddTransactionError> {
+/// `field` is the request field that the node names for an invalid request.
+fn parse_v2_submission_error(
+    reason: ErrorReason,
+    field: Option<&str>,
+    message: &str,
+) -> Option<AddTransactionError> {
     use AddTransactionError as Error;
 
     Some(match reason {
         ErrorReason::InternalError => Error::Internal,
+        ErrorReason::InvalidRequest if field == Some("code_patch") => Error::InvalidCodePatch,
+        ErrorReason::TransactionAlreadyPending => Error::AlreadyPending,
+        ErrorReason::TransactionEncryptionKeyUnavailable => Error::EncryptionKeyUnavailable,
+        ErrorReason::InvalidProof => Error::InvalidProof,
+        ErrorReason::InvalidSealedInputs => Error::InvalidSealedInputs,
+        ErrorReason::SubmissionNotAuthorized => Error::NotAuthorized { message: message.into() },
+        ErrorReason::ReferenceBlockNotFound => Error::ReferenceBlockNotFound,
+        ErrorReason::ReferenceCommitmentMismatch => Error::ReferenceCommitmentMismatch,
         ErrorReason::TransactionExpired => Error::Expired,
         ErrorReason::TransactionStateConflict | ErrorReason::AccountCommitmentMismatch => {
             Error::StateConflict { message: message.into() }
@@ -367,6 +395,80 @@ mod tests {
     fn v2_status(domain: &str, reason: &str) -> Status {
         let details = tonic_types::ErrorDetails::with_error_info(reason, domain, []);
         Status::with_error_details(tonic::Code::OutOfRange, "message", details)
+    }
+
+    #[test]
+    fn v1_failed_precondition_on_a_submission_is_a_stale_encryption_key() {
+        let status = Status::failed_precondition("unknown key");
+        let stale_key = Some(AddTransactionError::EncryptionKeyUnavailable.into());
+
+        for endpoint in [RpcEndpoint::SubmitProvenTx, RpcEndpoint::SubmitProvenBatch] {
+            assert_eq!(parse_node_error_for_version(ApiVersion::V1, endpoint, &status), stale_key);
+        }
+        assert_eq!(
+            parse_node_error_for_version(ApiVersion::V1, RpcEndpoint::SyncNotes, &status),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_submission_reasons_parse_as_typed_errors() {
+        use AddTransactionError as Error;
+
+        let cases = [
+            (ErrorReason::TransactionAlreadyPending, Error::AlreadyPending),
+            (
+                ErrorReason::TransactionEncryptionKeyUnavailable,
+                Error::EncryptionKeyUnavailable,
+            ),
+            (ErrorReason::InvalidProof, Error::InvalidProof),
+            (ErrorReason::InvalidSealedInputs, Error::InvalidSealedInputs),
+            (
+                ErrorReason::SubmissionNotAuthorized,
+                Error::NotAuthorized { message: "message".into() },
+            ),
+            (ErrorReason::ReferenceBlockNotFound, Error::ReferenceBlockNotFound),
+            (ErrorReason::ReferenceCommitmentMismatch, Error::ReferenceCommitmentMismatch),
+        ];
+
+        for (reason, expected) in cases {
+            let status = v2_status(NODE_ERROR_DOMAIN, reason.as_str_name());
+            for endpoint in [RpcEndpoint::SubmitProvenTx, RpcEndpoint::SubmitProvenBatch] {
+                assert_eq!(parse_v2_node_error(endpoint, &status), Some(expected.clone().into()));
+            }
+        }
+    }
+
+    /// The node reports a rejected code patch as an invalid request for the `code_patch` field.
+    #[test]
+    fn v2_invalid_code_patch_field_parses_as_a_typed_error() {
+        let invalid_request = |field: &str| {
+            let details = tonic_types::ErrorDetails::with_error_info(
+                ErrorReason::InvalidRequest.as_str_name(),
+                NODE_ERROR_DOMAIN,
+                [("field".to_string(), field.to_string())],
+            );
+            Status::with_error_details(tonic::Code::InvalidArgument, "message", details)
+        };
+
+        assert_eq!(
+            parse_v2_node_error(RpcEndpoint::SubmitProvenTx, &invalid_request("code_patch")),
+            Some(AddTransactionError::InvalidCodePatch.into())
+        );
+        assert_eq!(
+            parse_v2_node_error(RpcEndpoint::SubmitProvenTx, &invalid_request("submission")),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_unavailable_code_tree_root_parses_as_a_typed_error() {
+        let status =
+            v2_status(NODE_ERROR_DOMAIN, ErrorReason::CodeTreeRootUnavailable.as_str_name());
+        assert_eq!(
+            parse_v2_node_error(RpcEndpoint::GetCodeWitnesses, &status),
+            Some(GetCodeWitnessesError::CodeTreeRootUnavailable.into())
+        );
     }
 
     #[test]

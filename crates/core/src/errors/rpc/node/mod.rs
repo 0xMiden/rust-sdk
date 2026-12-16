@@ -5,7 +5,7 @@ mod sync;
 mod transaction;
 
 pub use account::{GetAccountError, RegisterAccountError};
-pub use block::{GetBlockByNumberError, GetBlockHeaderError};
+pub use block::{GetBlockByNumberError, GetBlockHeaderError, GetCodeWitnessesError};
 pub use note::{GetNoteScriptByRootError, GetNotesByIdError};
 pub use sync::{
     NoteSyncError,
@@ -68,4 +68,7 @@ pub enum EndpointError {
     /// Error from the `GetTransactionsById` endpoint
     #[error(transparent)]
     GetTransactionsById(#[from] GetTransactionsByIdError),
+    /// Error from the `GetCodeWitnesses` endpoint
+    #[error(transparent)]
+    GetCodeWitnesses(#[from] GetCodeWitnessesError),
 }

@@ -41,6 +41,7 @@ use crate::rpc::domain::account::{
     StorageMapFetch,
     VaultFetch,
 };
+use crate::rpc::node::{EndpointError, GetCodeWitnessesError};
 use crate::rpc::{AccountStateAt, NodeRpcClient};
 use crate::store::StoreError;
 use crate::transaction::fetch_public_account_inputs;
@@ -554,7 +555,18 @@ impl DataStore for ClientDataStore {
         self.rpc_api
             .get_code_witnesses(code_tree_root, &procedure_roots)
             .await
-            .map_err(|err| DataStoreError::other_with_source("failed to fetch code witnesses", err))
+            .map_err(|err| {
+                let message = match err.endpoint_error() {
+                    Some(EndpointError::GetCodeWitnesses(
+                        GetCodeWitnessesError::CodeTreeRootUnavailable,
+                    )) => {
+                        "the node does not retain the code tree root of the reference block; sync \
+                         the client and execute the transaction again"
+                    },
+                    _ => "failed to fetch code witnesses",
+                };
+                DataStoreError::other_with_source(message, err)
+            })
     }
 
     /// The executor includes new public account code and expected public note scripts. Do not

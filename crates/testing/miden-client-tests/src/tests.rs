@@ -5584,3 +5584,84 @@ async fn execute_transaction_fails_for_watched_account() {
 }
 
 mod protocol_config;
+
+/// The sync advances past the inclusion block, so the chain tip timestamp differs from the commit
+/// timestamp.
+#[tokio::test]
+async fn commit_timestamp_is_the_timestamp_of_the_inclusion_block() {
+    let (mut client, mock_rpc_api) = Box::pin(create_test_client()).await;
+    client.sync_state().await.unwrap();
+
+    let (regular_account, faucet_account_header) =
+        client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
+
+    let (tx_id, _note) = client
+        .mint_note(regular_account.id(), faucet_account_header.id(), NoteType::Private)
+        .await
+        .unwrap();
+    mock_rpc_api.prove_block();
+    let inclusion_header = mock_rpc_api.mock_chain.read().latest_block_header();
+
+    // The client syncs several blocks after the inclusion block.
+    mock_rpc_api.advance_blocks(5);
+    let tip_header = mock_rpc_api.mock_chain.read().latest_block_header();
+    assert_ne!(inclusion_header.timestamp(), tip_header.timestamp());
+
+    client.sync_state().await.unwrap();
+
+    let record = client
+        .get_transactions(TransactionFilter::Ids(vec![tx_id]))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let TransactionStatus::Committed { block_number, commit_timestamp } = record.status else {
+        panic!("the transaction must be committed, got {:?}", record.status);
+    };
+    assert_eq!(block_number, inclusion_header.block_num());
+    assert_eq!(
+        commit_timestamp,
+        u64::from(inclusion_header.timestamp()),
+        "commit_timestamp is the tip timestamp {}",
+        tip_header.timestamp()
+    );
+    // The inclusion block holds a tracked note, so the sync already has its header.
+    assert!(mock_rpc_api.block_header_requests(inclusion_header.block_num()).is_empty());
+}
+
+/// The inclusion block holds no note that the client tracks, so the sync has no header for it and
+/// fetches the header from the node.
+#[tokio::test]
+async fn commit_timestamp_fetches_the_header_of_an_untracked_inclusion_block() {
+    let (mut client, mock_rpc_api) = Box::pin(create_test_client()).await;
+    client.sync_state().await.unwrap();
+
+    let (_regular_account, faucet_account_header) =
+        client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
+
+    // The client does not track the target account, so it does not track the note tag.
+    let untracked_target =
+        AccountId::try_from(ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE).unwrap();
+    let (tx_id, _note) = client
+        .mint_note(untracked_target, faucet_account_header.id(), NoteType::Private)
+        .await
+        .unwrap();
+    mock_rpc_api.prove_block();
+    let inclusion_header = mock_rpc_api.mock_chain.read().latest_block_header();
+
+    mock_rpc_api.advance_blocks(5);
+    client.sync_state().await.unwrap();
+
+    let record = client
+        .get_transactions(TransactionFilter::Ids(vec![tx_id]))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let TransactionStatus::Committed { block_number, commit_timestamp } = record.status else {
+        panic!("the transaction must be committed, got {:?}", record.status);
+    };
+    assert_eq!(block_number, inclusion_header.block_num());
+    assert_eq!(commit_timestamp, u64::from(inclusion_header.timestamp()));
+    assert_eq!(mock_rpc_api.block_header_requests(inclusion_header.block_num()), vec![false]);
+}

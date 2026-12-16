@@ -17,11 +17,10 @@ use miden_client::account::{
 use miden_client::assembly::CodeBuilder;
 use miden_client::auth::FALCON512_EIDOS_SCHEME_ID;
 use miden_client::note::{AccountCodeUpgradeAttachment, NoteScriptRoot, P2idNote, UpgradeNote};
-use miden_client::rpc::{AddTransactionError, EndpointError};
 use miden_client::testing::common::{AccountSetup, TestClient, auth_component};
 use miden_client::testing::standards::account_component::MockProceduresComponent;
 use miden_client::transaction::{TransactionRequest, TransactionRequestBuilder};
-use miden_client::{ClientError, Word};
+use miden_client::{Felt, Word, ZERO};
 use rand::Rng;
 
 use super::network_transaction::{COUNTER_CONTRACT, COUNTER_SLOT_NAME, zero_fee_policy_manager};
@@ -252,9 +251,16 @@ pub async fn test_network_account_code_upgrade_via_two_chunk_upgrade_note(
     .await
 }
 
-/// The node rejects the upgrade and any storage changes in the same transaction. Both clients keep
-/// the original state.
-pub async fn test_public_account_code_upgrade_rejected(client_config: ClientConfig) -> Result<()> {
+/// A public account upgrades its code, and then upgrades back to the original code and increments a
+/// counter in the same transaction. The client that executes the upgrades stores each new code and
+/// storage. A second client that tracks the account gets each new code and storage during sync.
+///
+/// On a chain that charges fees, each transaction also pays its fee from the vault, so the patch of
+/// each upgrade also changes the vault.
+#[ignore = "The node rejects public code upgrades. https://github.com/0xMiden/protocol/issues/4132"]
+pub async fn test_public_account_code_upgrade_syncs_to_other_client(
+    client_config: ClientConfig,
+) -> Result<()> {
     let mut client_1 = client_config.clone().into_client().await?;
     let mut client_2 = client_config.into_client().await?;
 
@@ -289,37 +295,26 @@ pub async fn test_public_account_code_upgrade_rejected(client_config: ClientConf
     client_2.sync_state().await?;
     client_2.import_account_by_id(account.id()).await?;
 
-    for increment_counter in [false, true] {
-        let request = upgrade_request(&client_1, &upgraded_code, increment_counter)?;
-        let err = client_1
-            .submit_new_transaction(account.id(), request)
-            .await
-            .expect_err("the node must reject the code upgrade");
-        let ClientError::RpcError(rpc_error) = &err else {
-            bail!("expected a submission error, got {err:?}");
-        };
-        ensure!(
-            matches!(
-                rpc_error.endpoint_error(),
-                Some(EndpointError::AddTransaction(AddTransactionError::CodeUpgradeUnsupported))
-            ),
-            "unexpected submission error: {err:?}"
-        );
+    let steps = [(&upgraded_code, false, 0u32), (&original_code, true, 1u32)];
+    for (new_code, increment_counter, expected_count) in steps {
+        let request = upgrade_request(&client_1, new_code, increment_counter)?;
+        client_1.execute_tx_and_sync(account.id(), request).await?;
+        let expected_counter = Word::from([Felt::from(expected_count), ZERO, ZERO, ZERO]);
 
         let stored_1 = client_1
             .get_account(account.id())
             .await?
             .with_context(|| format!("account {} is not tracked", account.id()))?;
-        assert_eq!(stored_1.code().commitment(), original_code.commitment());
-        assert_eq!(stored_1.storage().get_item(&COUNTER_SLOT_NAME)?, Word::empty());
+        assert_eq!(stored_1.code(), new_code);
+        assert_eq!(stored_1.storage().get_item(&COUNTER_SLOT_NAME)?, expected_counter);
 
         client_2.sync_state().await?;
         let stored_2 = client_2
             .get_account(account.id())
             .await?
             .with_context(|| format!("account {} is not tracked", account.id()))?;
-        assert_eq!(stored_2.code().commitment(), original_code.commitment());
-        assert_eq!(stored_2.storage().get_item(&COUNTER_SLOT_NAME)?, Word::empty());
+        assert_eq!(stored_2.code(), new_code);
+        assert_eq!(stored_2.storage().get_item(&COUNTER_SLOT_NAME)?, expected_counter);
         assert_eq!(stored_2.to_commitment(), stored_1.to_commitment());
 
         let node_account = client_1

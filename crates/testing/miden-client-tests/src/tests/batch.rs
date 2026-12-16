@@ -786,9 +786,10 @@ async fn batch_builder_cross_account_note_flow() {
 async fn register_mock_chain_account(client: &mut TestClient, rpc_api: &MockRpcApi) -> AccountId {
     let account_id = rpc_api.first_account_id();
 
-    let account = rpc_api.mock_chain.read().committed_account(account_id).unwrap().clone();
-    client.add_account(&account, false).await.unwrap();
+    // The chain keeps only the procedure roots of the account code. The node returns the code with
+    // the procedure bodies.
     client.sync_state().await.unwrap();
+    client.import_account_by_id(account_id).await.unwrap();
 
     account_id
 }

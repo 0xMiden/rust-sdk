@@ -56,6 +56,7 @@
 //! `consumed_note_updates`) to understand how the sync data is processed and applied to the local
 //! store.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -77,6 +78,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_tx::auth::TransactionAuthenticator;
 use tracing::{info, warn};
 
+use crate::note::NoteScreener;
 use crate::pswap::PswapChainObserver;
 use crate::rpc::domain::account::GetAccountRequest;
 use crate::rpc::{AccountStateAt, GrpcError, RpcError};
@@ -96,6 +98,7 @@ pub use note_observer::NoteObserver;
 mod state_sync;
 pub use miden_client_core::sync::{
     AccountUpdates,
+    CodeRegistryUpdate,
     PartialBlockchainUpdates,
     PublicAccountUpdate,
     StateSyncUpdate,
@@ -161,12 +164,11 @@ where
         self.ensure_genesis_in_place().await?;
         self.ensure_rpc_limits_in_place().await?;
 
-        let state_sync = self.state_sync();
+        let note_screener = self.note_screener();
+        let state_sync = self.state_sync(&note_screener);
         let mut chain_sync_data = self.fetch_chain_updates(&state_sync).await?;
 
-        // The note screening executes note scripts, and it reads their code from the registry.
-        self.sync_code_registry(chain_sync_data.chain_tip_header()).await?;
-
+        note_screener.set_registered_code(chain_sync_data.registered_code());
         state_sync.derive_state_updates(&mut chain_sync_data).await?;
         state_sync.fetch_nullifiers(&mut chain_sync_data).await?;
 
@@ -177,7 +179,8 @@ where
     /// storing anything or modifying the partial MMR.
     ///
     /// Builds the default sync input and runs [`StateSync::fetch_state`], then adds the account
-    /// witnesses the registered accounts still need. The state updates must be derived with
+    /// witnesses the registered accounts still need and the code that the code registry of the
+    /// store does not hold. The state updates must be derived with
     /// [`StateSync::derive_state_updates`]. The nullifier check is not part of this: run
     /// [`StateSync::fetch_nullifiers`] on the result before applying it, so it can also cover
     /// transport-delivered notes another sync path fetched in the same call.
@@ -190,6 +193,10 @@ where
 
         let mut chain_sync_data = state_sync.fetch_state(&block_header, input).await?;
         self.collect_account_witnesses(&mut chain_sync_data).await?;
+        chain_sync_data.code_registry_update = Box::pin(
+            self.fetch_code_registry_update(&block_header, chain_sync_data.chain_tip_header()),
+        )
+        .await?;
 
         Ok(chain_sync_data)
     }
@@ -198,8 +205,11 @@ where
     ///
     /// Each `NoteObserver` owns its own per-sync state, so this must be called once per sync rather
     /// than shared; `with_note_observer` just attaches it.
-    fn state_sync(&self) -> StateSync {
-        StateSync::new(self.rpc_api.clone(), Arc::new(self.note_screener()), self.tx_discard_delta)
+    ///
+    /// `note_screener` screens the notes of the sync. The caller keeps it to give it the code of
+    /// the sync, see [`NoteScreener::set_registered_code`].
+    fn state_sync(&self, note_screener: &NoteScreener) -> StateSync {
+        StateSync::new(self.rpc_api.clone(), Arc::new(note_screener.clone()), self.tx_discard_delta)
             .with_note_observer(Arc::new(PswapChainObserver::new(self.store.clone())))
     }
 
@@ -296,7 +306,8 @@ where
         self.ensure_genesis_in_place().await?;
         self.ensure_rpc_limits_in_place().await?;
 
-        let state_sync = self.state_sync();
+        let note_screener = self.note_screener();
+        let state_sync = self.state_sync(&note_screener);
         let (note_transport_update, chain_sync_data) = futures::join!(
             self.fetch_note_transport_updates(),
             self.fetch_chain_updates(&state_sync),
@@ -322,9 +333,7 @@ where
             self.get_input_notes(NoteFilter::DetailsCommitments(imported_notes)).await?;
         chain_sync_data.note_updates.track_existing_input_notes(imported_notes);
 
-        // The note screening executes note scripts, and it reads their code from the registry.
-        self.sync_code_registry(chain_sync_data.chain_tip_header()).await?;
-
+        note_screener.set_registered_code(chain_sync_data.registered_code());
         state_sync.derive_state_updates(&mut chain_sync_data).await?;
         state_sync.fetch_nullifiers(&mut chain_sync_data).await?;
 
@@ -333,53 +342,53 @@ where
         Ok(summary)
     }
 
-    /// Updates the code registry of the store to the code tree root of the chain tip.
+    /// Returns the code that the code registry of the store needs to reach the code tree root of
+    /// the chain tip, or `None` if the code registry already has this root.
     ///
-    /// `chain_tip_header` is the authenticated header that the sync advances to, or `None` if the
-    /// client is at the chain tip. The store rejects code that does not produce the code tree root
-    /// of that header.
-    async fn sync_code_registry(
+    /// `current_header` is the header of the sync height of the store. `chain_tip_header` is the
+    /// authenticated header that the sync advances to, or `None` if the client is at the chain tip.
+    /// The store writes the code with the rest of the sync, and it rejects code that does not
+    /// produce the code tree root of the chain tip.
+    async fn fetch_code_registry_update(
         &self,
+        current_header: &BlockHeader,
         chain_tip_header: Option<&BlockHeader>,
-    ) -> Result<(), ClientError> {
-        let current_header = self.get_latest_block_header().await?;
-        let target_header = chain_tip_header.unwrap_or(&current_header);
+    ) -> Result<Option<CodeRegistryUpdate>, ClientError> {
+        let target_header = chain_tip_header.unwrap_or(current_header);
         let target_root = target_header.code_tree_root();
 
         let mut local_root = self.store.get_code_tree_root().await?;
         if local_root == target_root {
-            return Ok(());
+            return Ok(None);
         }
 
-        let genesis_root = self.seed_genesis_code(local_root).await?;
+        let mut code = Vec::new();
+        let genesis_root = self.genesis_code_root(local_root).await?;
         if let Some(genesis_root) = genesis_root {
+            code.extend(self.genesis_code.iter().cloned());
             local_root = genesis_root;
-            if local_root == target_root {
-                return Ok(());
-            }
         }
 
-        // The block that has the code registry of the store. The request includes the genesis block
-        // if no known block has this registry.
-        let block_from = if local_root == current_header.code_tree_root() {
-            Some(current_header.block_num())
-        } else {
-            genesis_root.map(|_| BlockNumber::GENESIS)
-        };
+        if local_root != target_root {
+            // The block that has the code registry that `code` produces. The request includes the
+            // genesis block if no known block has this registry.
+            let block_from = if local_root == current_header.code_tree_root() {
+                Some(current_header.block_num())
+            } else {
+                genesis_root.map(|_| BlockNumber::GENESIS)
+            };
+            code.extend(self.fetch_registered_code(block_from, target_header.block_num()).await?);
+        }
 
-        let code = self.fetch_registered_code(block_from, target_header.block_num()).await?;
-        self.store.insert_procedures(code, target_root).await?;
-
-        Ok(())
+        Ok(Some(CodeRegistryUpdate::new(code, target_root)))
     }
 
-    /// Inserts the genesis code of the client into the code registry of the store, and returns the
-    /// code tree root of the genesis block.
+    /// Returns the code tree root of the genesis block if the genesis code of the client produces
+    /// it and the code registry with root `local_root` is empty.
     ///
-    /// Returns `None` and inserts no code if the registry with root `local_root` is not empty, if
-    /// the client has no genesis code, or if this code does not produce the code tree root of the
-    /// genesis block header.
-    async fn seed_genesis_code(
+    /// Returns `None` if the registry is not empty, if the client has no genesis code, or if this
+    /// code does not produce the code tree root of the genesis block header.
+    async fn genesis_code_root(
         &self,
         local_root: CodeTreeRoot,
     ) -> Result<Option<CodeTreeRoot>, ClientError> {
@@ -409,7 +418,6 @@ where
             return Ok(None);
         }
 
-        self.store.insert_procedures(self.genesis_code.clone(), genesis_root).await?;
         Ok(Some(genesis_root))
     }
 

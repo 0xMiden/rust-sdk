@@ -621,6 +621,8 @@ pub trait Store: Send + Sync {
     ///     locked.
     /// - Storing new MMR authentication nodes.
     /// - Updating the tracked public accounts.
+    /// - Adding the code that the update carries to the code registry. The implementation must
+    ///   reject the update if the resulting code tree root is not the root that the update carries.
     /// - Storing the protocol configuration the update carries, before the sync height advances.
     ///
     /// The caller must check that the sync height of the store is [`StateSyncUpdate::block_from`]

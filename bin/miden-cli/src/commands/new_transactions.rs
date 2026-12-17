@@ -405,13 +405,13 @@ impl ConsumeNotesCmd {
             }
 
             let prover = transaction_prover(&client, self.submit_options.delegate_proving)?;
-            return consume_notes_in_chunks(
+            return Box::pin(consume_notes_in_chunks(
                 &mut client,
                 account_id,
                 &input_notes,
                 self.notes_per_tx,
                 prover,
-            )
+            ))
             .await;
         }
 

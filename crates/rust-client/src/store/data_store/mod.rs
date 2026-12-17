@@ -74,6 +74,9 @@ pub struct ClientDataStore {
     cache: DataStoreCache,
     /// RPC client used to lazy-load foreign account data on cache miss.
     rpc_api: Arc<dyn NodeRpcClient>,
+    /// Code that the chain registered and that the code registry of `store` does not hold, keyed by
+    /// the roots of its local procedures.
+    registered_code: BTreeMap<Word, LoadedMastForest>,
 }
 
 impl ClientDataStore {
@@ -84,7 +87,21 @@ impl ClientDataStore {
             store,
             cache: DataStoreCache::new(),
             rpc_api,
+            registered_code: BTreeMap::new(),
         }
+    }
+
+    /// Serves `code` to the executor. Use this for code that the chain registered and that the code
+    /// registry of the store does not hold.
+    #[must_use]
+    pub(crate) fn with_registered_code(mut self, code: &[Arc<MastForest>]) -> Self {
+        for forest in code {
+            let loaded_forest = LoadedMastForest::new(forest.clone());
+            for procedure_root in forest.local_procedure_digests() {
+                self.registered_code.insert(procedure_root, loaded_forest.clone());
+            }
+        }
+        self
     }
 
     /// Enables memoization of `get_transaction_inputs` and `get_vault_asset_witnesses` for the
@@ -585,7 +602,8 @@ impl DataStore for ClientDataStore {
     }
 
     /// Returns the MAST forest from the account code of this data store, from the transaction
-    /// kernel and the libraries, or else from the code registry of the store.
+    /// kernel and the libraries, from the registered code of this data store, or else from the code
+    /// registry of the store.
     fn get_mast_forest(
         &self,
         procedure_root: ProcedureRoot,
@@ -594,7 +612,8 @@ impl DataStore for ClientDataStore {
             .cache
             .account_code
             .get(&procedure_root.as_word())
-            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()));
+            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()))
+            .or_else(|| self.registered_code.get(&procedure_root.as_word()).cloned());
         let store = self.store.clone();
 
         async move {

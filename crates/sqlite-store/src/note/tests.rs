@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use miden_client::note::{
@@ -32,13 +33,15 @@ use miden_client_core::store::{
 };
 use miden_client_core::sync::{
     AccountUpdates,
+    CodeRegistryUpdate,
     PartialBlockchainUpdates,
     StateSyncUpdate,
     TransactionUpdates,
 };
-use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
+use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::note::{
     NoteAttachment,
     NoteAttachmentScheme,
@@ -51,6 +54,7 @@ use miden_protocol::testing::account_id::{
     ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
 };
 use miden_protocol::transaction::TransactionId;
+use miden_protocol::{ProtocolLib, Word};
 use miden_standards::note::StandardNote;
 
 use crate::tests::create_test_store;
@@ -1054,4 +1058,41 @@ async fn input_note_state_update_persists_attachments() {
         &attachments,
         "a state update must persist the attachments resolved for the note"
     );
+}
+
+/// The store writes the code registry update of a sync with the other parts of the sync. The store
+/// rejects a code registry update that does not produce its code tree root, and it then writes no
+/// part of the sync.
+#[tokio::test]
+async fn state_sync_writes_the_code_registry_update_with_the_other_updates() {
+    let store = create_test_store().await;
+    let empty_root = store.get_code_tree_root().await.unwrap();
+
+    let note = create_expected_partial_output_note(0);
+    let code = ProtocolLib::default().mast_forest().clone();
+    let procedure_roots: BTreeSet<ProcedureRoot> =
+        code.local_procedure_digests().map(ProcedureRoot::from_raw).collect();
+    let code_tree_root = CodeTree::with_entries(procedure_roots).unwrap().root();
+
+    let update = |code_tree_root: CodeTreeRoot| {
+        StateSyncUpdate::from_parts(
+            BlockNumber::from(0u32),
+            BlockNumber::from(0u32),
+            PartialBlockchainUpdates::default(),
+            NoteUpdates::from_records([], [], [note.clone()]),
+            TransactionUpdates::default(),
+            AccountUpdates::default(),
+            None,
+        )
+        .with_code_registry_update(CodeRegistryUpdate::new(vec![code.clone()], code_tree_root))
+    };
+
+    let wrong_root = CodeTreeRoot::from_raw(Word::from([9u32, 9, 9, 9]));
+    store.apply_state_sync(update(wrong_root)).await.unwrap_err();
+    assert!(store.get_output_notes(NoteFilter::All).await.unwrap().is_empty());
+    assert_eq!(store.get_code_tree_root().await.unwrap(), empty_root);
+
+    store.apply_state_sync(update(code_tree_root)).await.unwrap();
+    assert_eq!(store.get_output_notes(NoteFilter::All).await.unwrap().len(), 1);
+    assert_eq!(store.get_code_tree_root().await.unwrap(), code_tree_root);
 }

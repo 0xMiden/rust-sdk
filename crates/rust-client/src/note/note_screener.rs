@@ -9,6 +9,7 @@ use miden_processor::mast::error_code_from_msg;
 use miden_processor::operation::OperationError;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountCode, AccountId};
+use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{Note, NoteId};
 use miden_standards::note::NoteConsumptionStatus;
@@ -34,6 +35,7 @@ use crate::transaction::{
     NATIVE_FEE_CONVERSION_SALT,
     TransactionArgs,
 };
+use crate::utils::RwLock;
 
 /// Represents the consumability of a note by a specific account.
 ///
@@ -67,11 +69,28 @@ pub struct NoteScreener {
     tx_args: Option<TransactionArgs>,
     /// RPC client used for lazy-loading foreign account data during note screening.
     rpc_api: Arc<dyn NodeRpcClient>,
+    /// Code that the chain registered and that the code registry of the store does not hold. The
+    /// clones of a screener share this code.
+    registered_code: Arc<RwLock<Vec<Arc<MastForest>>>>,
 }
 
 impl NoteScreener {
     pub fn new(store: Arc<dyn Store>, rpc_api: Arc<dyn NodeRpcClient>) -> Self {
-        Self { store, tx_args: None, rpc_api }
+        Self {
+            store,
+            tx_args: None,
+            rpc_api,
+            registered_code: Arc::default(),
+        }
+    }
+
+    /// Sets the code that the consumability checks can load in addition to the code registry of the
+    /// store.
+    ///
+    /// A sync writes the code of its blocks to the store only when it applies its update. The sync
+    /// screens notes before that, and their scripts can use this code.
+    pub(crate) fn set_registered_code(&self, code: Vec<Arc<MastForest>>) {
+        *self.registered_code.write() = code;
     }
 
     /// Sets the transaction arguments to use when checking note consumability. If not set, a
@@ -89,7 +108,9 @@ impl NoteScreener {
     }
 
     fn data_store(&self) -> ClientDataStore {
-        ClientDataStore::new(self.store.clone(), self.rpc_api.clone()).with_execution_input_cache()
+        ClientDataStore::new(self.store.clone(), self.rpc_api.clone())
+            .with_execution_input_cache()
+            .with_registered_code(&self.registered_code.read())
     }
 
     /// Checks whether the provided note could be consumed by any of the accounts tracked by this

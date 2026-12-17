@@ -16,6 +16,14 @@ use miden_standards::account::components::StandardAccountComponent;
 ///
 /// All of the data is optional. The client requests from the node the data that this configuration
 /// does not hold.
+///
+/// The client checks each part of this data against the other parts, against the store and against
+/// the node. It does not use data that does not match:
+///
+/// - The build of the client fails if the genesis block header is not the genesis block header of
+///   the store, or if it does not commit to the protocol configuration.
+/// - A sync fails if the node has a different genesis block.
+/// - A sync fails if the code does not produce the code tree root of the genesis block header.
 #[derive(Clone, Default)]
 pub struct GenesisConfig {
     /// The genesis block header.
@@ -57,8 +65,7 @@ impl GenesisConfig {
     ///
     /// The first sync inserts the code of this configuration into an empty code registry. The
     /// client then does not request the genesis code from the node. The code must produce the code
-    /// tree root of the genesis block header. If it does not, the client does not use it, and it
-    /// requests the genesis code from the node.
+    /// tree root of the genesis block header. The sync fails if it does not.
     #[must_use]
     pub fn with_code(mut self, code: impl IntoIterator<Item = Arc<MastForest>>) -> Self {
         self.code.extend(code);

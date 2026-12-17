@@ -383,11 +383,15 @@ where
         Ok(Some(CodeRegistryUpdate::new(code, target_root)))
     }
 
-    /// Returns the code tree root of the genesis block if the genesis code of the client produces
-    /// it and the code registry with root `local_root` is empty.
+    /// Returns the code tree root of the genesis block if the client has genesis code and the code
+    /// registry with root `local_root` is empty.
     ///
-    /// Returns `None` if the registry is not empty, if the client has no genesis code, or if this
-    /// code does not produce the code tree root of the genesis block header.
+    /// Returns `None` if the registry is not empty or if the client has no genesis code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::ChainValidationError`] if the genesis code of the client does not
+    /// produce the code tree root of the genesis block header.
     async fn genesis_code_root(
         &self,
         local_root: CodeTreeRoot,
@@ -411,11 +415,10 @@ where
         let code_produces_genesis_root = CodeTree::with_entries(procedure_roots)
             .is_ok_and(|code_tree| code_tree.root() == genesis_root);
         if !code_produces_genesis_root {
-            warn!(
-                "The genesis code of the client does not produce the code tree root of the \
-                 genesis block. The client requests the genesis code from the node."
-            );
-            return Ok(None);
+            return Err(ClientError::ChainValidationError(format!(
+                "the genesis code of the client does not produce the code tree root \
+                 {genesis_root} of the genesis block"
+            )));
         }
 
         Ok(Some(genesis_root))

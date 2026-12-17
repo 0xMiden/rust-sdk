@@ -4915,6 +4915,29 @@ async fn seeded_genesis_code_is_not_requested_from_the_node() {
     );
 }
 
+/// The sync fails if the code of the genesis configuration does not produce the code tree root of
+/// the genesis block.
+#[tokio::test]
+async fn genesis_code_that_does_not_match_the_genesis_block_fails_the_sync() {
+    use miden_protocol::ProtocolLib;
+
+    // The genesis block of the default mock chain registers more code than this library.
+    let genesis_code = [ProtocolLib::default().package().mast_forest().clone()];
+
+    let rpc_api = MockRpcApi::default();
+    let mut client = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api))
+            .await
+            .genesis(GenesisConfig::new().with_code(genesis_code))
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let err = client.sync_state().await.unwrap_err();
+    assert!(matches!(err, ClientError::ChainValidationError(_)));
+}
+
 // PAGINATION TESTS
 // ================================================================================================
 

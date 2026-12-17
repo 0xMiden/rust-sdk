@@ -57,6 +57,12 @@ use cache::DataStoreCache;
 /// The data stores serve this code from memory. The store does not need to hold it.
 static KNOWN_CODE: LazyLock<TransactionMastStore> = LazyLock::new(TransactionMastStore::new);
 
+/// Returns `true` if the transaction kernel or a library that the client is built with holds the
+/// procedure.
+pub(crate) fn is_known_code(procedure_root: Word) -> bool {
+    KNOWN_CODE.get(&procedure_root).is_some()
+}
+
 // DATA STORE
 // ================================================================================================
 

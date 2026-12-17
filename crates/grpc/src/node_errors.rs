@@ -109,6 +109,7 @@ pub(crate) fn parse_node_error(
         RpcEndpoint::Status
         | RpcEndpoint::GetTransactionsById
         | RpcEndpoint::GetCodeWitnesses
+        | RpcEndpoint::SyncCodeRegistry
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey
@@ -256,6 +257,7 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::SyncChainMmr
         | RpcEndpoint::Status
         | RpcEndpoint::GetCodeWitnesses
+        | RpcEndpoint::SyncCodeRegistry
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey

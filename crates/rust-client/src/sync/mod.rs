@@ -316,12 +316,45 @@ where
             self.get_input_notes(NoteFilter::DetailsCommitments(imported_notes)).await?;
         chain_sync_data.note_updates.track_existing_input_notes(imported_notes);
 
+        // The note screening executes note scripts, and it reads their code from the registry.
+        self.sync_code_registry(chain_sync_data.chain_tip_header()).await?;
+
         state_sync.derive_state_updates(&mut chain_sync_data).await?;
         state_sync.fetch_nullifiers(&mut chain_sync_data).await?;
 
         let mut summary = self.apply_chain_updates(&state_sync, chain_sync_data).await?;
         summary.new_private_notes = new_private_notes;
         Ok(summary)
+    }
+
+    /// Updates the code registry of the store to the code tree root of the chain tip.
+    ///
+    /// `chain_tip_header` is the authenticated header that the sync advances to, or `None` if the
+    /// client is at the chain tip. The store rejects code that does not produce the code tree root
+    /// of that header.
+    async fn sync_code_registry(
+        &self,
+        chain_tip_header: Option<&BlockHeader>,
+    ) -> Result<(), ClientError> {
+        let current_header = self.get_latest_block_header().await?;
+        let target_header = chain_tip_header.unwrap_or(&current_header);
+
+        let local_root = self.store.get_code_tree_root().await?;
+        if local_root == target_header.code_tree_root() {
+            return Ok(());
+        }
+
+        // The registry is at the sync height. A registry that was never synced is not, and it
+        // starts from the genesis block.
+        let block_from =
+            (current_header.code_tree_root() == local_root).then(|| current_header.block_num());
+        let code_patch =
+            self.rpc_api.sync_code_registry(block_from, target_header.block_num()).await?;
+        self.store
+            .insert_procedures(vec![code_patch.mast().clone()], target_header.code_tree_root())
+            .await?;
+
+        Ok(())
     }
 
     /// Builds a default [`StateSyncInput`] from the current client state.

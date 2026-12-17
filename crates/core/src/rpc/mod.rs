@@ -39,7 +39,7 @@ use miden_protocol::address::NetworkId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber, SignedBlock};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::mmr::MmrProof;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag, Nullifier};
@@ -87,6 +87,7 @@ pub enum RpcEndpoint {
     GetCodeWitnesses,
     GetNotesById,
     SyncChainMmr,
+    SyncCodeRegistry,
     SubmitProvenTx,
     SubmitProvenBatch,
     SyncNotes,
@@ -118,6 +119,7 @@ impl RpcEndpoint {
             RpcEndpoint::GetCodeWitnesses => "GetCodeWitnesses",
             RpcEndpoint::GetNotesById => "GetNotesById",
             RpcEndpoint::SyncChainMmr => "SyncChainMmr",
+            RpcEndpoint::SyncCodeRegistry => "SyncCodeRegistry",
             RpcEndpoint::GetTransactionEncryptionKey => "GetTransactionEncryptionKey",
             RpcEndpoint::SubmitProvenTx => "SubmitProvenTransaction",
             RpcEndpoint::SubmitProvenBatch => "SubmitProvenBatch",
@@ -159,6 +161,7 @@ impl RpcEndpoint {
             | RpcEndpoint::GetCodeWitnesses
             | RpcEndpoint::GetNotesById
             | RpcEndpoint::SyncChainMmr
+            | RpcEndpoint::SyncCodeRegistry
             | RpcEndpoint::SyncNotes
             | RpcEndpoint::GetNoteScriptByRoot
             | RpcEndpoint::SyncStorageMaps
@@ -193,6 +196,7 @@ impl fmt::Display for RpcEndpoint {
             RpcEndpoint::GetCodeWitnesses => write!(f, "get_code_witnesses"),
             RpcEndpoint::GetNotesById => write!(f, "get_notes_by_id"),
             RpcEndpoint::SyncChainMmr => write!(f, "sync_chain_mmr"),
+            RpcEndpoint::SyncCodeRegistry => write!(f, "sync_code_registry"),
             RpcEndpoint::GetTransactionEncryptionKey => {
                 write!(f, "get_transaction_encryption_key")
             },
@@ -252,6 +256,17 @@ pub trait NodeRpcClient: Send + Sync {
         code_tree_root: CodeTreeRoot,
         procedure_roots: &[ProcedureRoot],
     ) -> Result<Vec<CodeWitness>, RpcError>;
+
+    /// Returns the code that the blocks in `(block_from, block_to]` registered, as one merged
+    /// patch. `None` as `block_from` includes the genesis block.
+    ///
+    /// The node does not prove the patch. The caller must check the code tree root that the patch
+    /// produces against the header of `block_to`.
+    async fn sync_code_registry(
+        &self,
+        block_from: Option<BlockNumber>,
+        block_to: BlockNumber,
+    ) -> Result<BlockCodePatch, RpcError>;
 
     /// Fetches the validator set's transaction encryption key using the
     /// `/GetTransactionEncryptionKey` endpoint.

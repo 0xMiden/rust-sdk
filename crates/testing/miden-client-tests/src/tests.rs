@@ -4775,6 +4775,78 @@ async fn consume_note_with_custom_script() {
     client.sync_state().await.unwrap();
 }
 
+/// The chain keeps only the script root of a public note, and the code registry holds the code. A
+/// client that never held the script syncs the registry and consumes the note.
+#[tokio::test]
+async fn synced_public_note_with_custom_script_is_consumed() {
+    let (mut sender, mock_rpc_api) = create_test_client().await;
+    let mut receiver = TestClient::from(
+        mock_client_builder(Arc::new(mock_rpc_api.clone())).await.build().await.unwrap(),
+    );
+
+    let sender_id = sender.insert_wallet(AccountType::Private).await.unwrap().id();
+    let receiver_id = receiver.insert_wallet(AccountType::Private).await.unwrap().id();
+
+    let note_script = sender
+        .code_builder()
+        .compile_note_script(
+            "
+            use miden::core::sys
+            @note_script
+            pub proc main
+                push.1 drop
+                exec.sys::truncate_stack
+            end
+            ",
+        )
+        .unwrap();
+    let note = Note::new(
+        NoteAssets::new(vec![]).unwrap(),
+        PartialNoteMetadata::new(sender_id, NoteType::Public)
+            .with_tag(NoteTag::with_account_target(receiver_id)),
+        NoteRecipient::new(
+            sender.rng().random::<Word>(),
+            note_script.clone(),
+            NoteStorage::new(vec![]).unwrap(),
+        ),
+    );
+
+    let tx_request = TransactionRequestBuilder::new()
+        .own_output_notes(vec![note.clone()])
+        .build()
+        .unwrap();
+    Box::pin(sender.submit_new_transaction(sender_id, tx_request)).await.unwrap();
+    mock_rpc_api.prove_block();
+
+    receiver.sync_state().await.unwrap();
+    let synced_note: Note = receiver
+        .get_input_note(note.id())
+        .await
+        .unwrap()
+        .expect("the receiver should track the note")
+        .try_into()
+        .unwrap();
+    assert!(
+        synced_note.script().mast().local_procedure_digests().next().is_none(),
+        "the node should return only the script root"
+    );
+
+    let tx_request =
+        TransactionRequestBuilder::new().build_consume_notes(vec![synced_note]).unwrap();
+    let result = Box::pin(receiver.execute_transaction(receiver_id, tx_request)).await.unwrap();
+
+    // The validators need the script code in the transaction inputs.
+    let executed_script = result
+        .executed_transaction()
+        .tx_inputs()
+        .input_notes()
+        .get_note(0)
+        .note()
+        .script();
+    assert_eq!(executed_script.root(), note_script.root());
+    assert!(executed_script.mast().local_procedure_digests().next().is_some());
+}
+
 // PAGINATION TESTS
 // ================================================================================================
 

@@ -15,7 +15,7 @@ use miden_client::auth::{
     ECDSA_K256_KECCAK_SCHEME_ID,
     PublicKeyCommitment,
 };
-use miden_client::builder::ClientBuilder;
+use miden_client::builder::{ClientBuilder, GenesisConfig};
 use miden_client::keystore::{FilesystemKeyStore, Keystore};
 use miden_client::note::{
     BlockNumber,
@@ -4873,8 +4873,8 @@ async fn code_registry_sync_splits_a_range_that_the_node_rejects() {
     );
 }
 
-/// The first sync inserts the genesis code of the builder into the code registry, and the client
-/// does not request this code from the node.
+/// The first sync inserts the code of the genesis configuration into the code registry, and the
+/// client does not request this code from the node.
 #[tokio::test]
 async fn seeded_genesis_code_is_not_requested_from_the_node() {
     use miden_protocol::transaction::TransactionKernel;
@@ -4895,7 +4895,7 @@ async fn seeded_genesis_code_is_not_requested_from_the_node() {
     let mut client = TestClient::from(
         mock_client_builder(Arc::new(rpc_api.clone()))
             .await
-            .seed_genesis_code(genesis_code)
+            .genesis(GenesisConfig::new().with_code(genesis_code))
             .build()
             .await
             .unwrap(),

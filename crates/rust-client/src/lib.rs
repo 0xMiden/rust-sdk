@@ -414,7 +414,7 @@ pub struct Client<AUTH> {
     /// Observers fired by `apply_transaction`. See [`Client::with_transaction_observer`].
     transaction_observers: Vec<Arc<dyn transaction::TransactionObserver>>,
     /// The code that the genesis block of the chain registered. See
-    /// [`ClientBuilder::seed_genesis_code`](builder::ClientBuilder::seed_genesis_code).
+    /// [`GenesisConfig::with_code`](builder::GenesisConfig::with_code).
     genesis_code: Vec<Arc<MastForest>>,
 }
 

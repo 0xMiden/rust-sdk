@@ -7,14 +7,9 @@ use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::assembly::{DefaultSourceManager, SourceManagerSync};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::protocol_config::ProtocolConfig;
-#[cfg(feature = "tonic")]
 use miden_protocol::transaction::TransactionKernel;
-#[cfg(feature = "tonic")]
-use miden_protocol::{CoreLibrary, ProtocolLib};
-use miden_protocol::{MAX_TX_EXECUTION_CYCLES, MIN_TX_EXECUTION_CYCLES};
-#[cfg(feature = "tonic")]
+use miden_protocol::{CoreLibrary, MAX_TX_EXECUTION_CYCLES, MIN_TX_EXECUTION_CYCLES, ProtocolLib};
 use miden_standards::StandardsLib;
-#[cfg(feature = "tonic")]
 use miden_standards::account::components::StandardAccountComponent;
 use miden_tx::auth::TransactionAuthenticator;
 use miden_tx::{ExecutionOptions, LocalTransactionProver};
@@ -153,10 +148,8 @@ pub struct ClientBuilder<AUTH> {
     endpoint: Option<Endpoint>,
     /// An optional shared source manager for MASM source information.
     source_manager: Option<Arc<dyn SourceManagerSync>>,
-    /// An optional genesis block header and protocol configuration to store on build.
-    genesis: Option<(BlockHeader, ProtocolConfig)>,
-    /// The code that the genesis block of the chain registered.
-    genesis_code: Vec<Arc<MastForest>>,
+    /// The genesis data that the client starts with.
+    genesis: GenesisConfig,
 }
 
 impl<AUTH> Default for ClientBuilder<AUTH> {
@@ -176,8 +169,7 @@ impl<AUTH> Default for ClientBuilder<AUTH> {
             #[cfg(feature = "tonic")]
             endpoint: None,
             source_manager: None,
-            genesis: None,
-            genesis_code: Vec::new(),
+            genesis: GenesisConfig::new(),
         }
     }
 }
@@ -199,7 +191,7 @@ where
     /// - **Note transport**:
     ///   [`NOTE_TRANSPORT_MAINNET_ENDPOINT`](crate::note_transport::NOTE_TRANSPORT_MAINNET_ENDPOINT)
     /// - **Genesis code**: the transaction kernel, the libraries that the client is built with, and
-    ///   the standard account components (see [`seed_genesis_code()`](Self::seed_genesis_code))
+    ///   the standard account components (see [`GenesisConfig::with_standard_code`])
     ///
     /// You still need to provide:
     /// - A store (via `.store()`)
@@ -230,7 +222,7 @@ where
                 timeout_ms: DEFAULT_GRPC_TIMEOUT_MS,
             }),
             endpoint: Some(endpoint),
-            genesis_code: default_genesis_code(),
+            genesis: GenesisConfig::new().with_standard_code(),
             ..Self::default()
         }
     }
@@ -475,27 +467,10 @@ where
         self
     }
 
-    /// Sets the genesis block header and its protocol configuration, which are stored when the
-    /// client is built.
+    /// Sets the genesis data that the client starts with.
     #[must_use]
-    pub fn seed_genesis(
-        mut self,
-        block_header: BlockHeader,
-        protocol_config: ProtocolConfig,
-    ) -> Self {
-        self.genesis = Some((block_header, protocol_config));
-        self
-    }
-
-    /// Sets the code that the genesis block of the chain registered.
-    ///
-    /// The first sync inserts this code into an empty code registry. The client then does not
-    /// request the genesis code from the node. The code must produce the code tree root of the
-    /// genesis block header. If it does not, the client does not use it, and it requests the
-    /// genesis code from the node.
-    #[must_use]
-    pub fn seed_genesis_code(mut self, code: impl IntoIterator<Item = Arc<MastForest>>) -> Self {
-        self.genesis_code = code.into_iter().collect();
+    pub fn genesis(mut self, genesis: GenesisConfig) -> Self {
+        self.genesis = genesis;
         self
     }
 
@@ -552,7 +527,11 @@ where
         let source_manager: Arc<dyn SourceManagerSync> =
             self.source_manager.unwrap_or_else(|| Arc::new(DefaultSourceManager::default()));
 
-        if let Some((block_header, protocol_config)) = self.genesis {
+        let GenesisConfig {
+            block_header: genesis_block_header,
+            code: genesis_code,
+        } = self.genesis;
+        if let Some((block_header, protocol_config)) = genesis_block_header {
             store_genesis(store.as_ref(), block_header, protocol_config).await?;
         }
 
@@ -607,43 +586,88 @@ where
             cache_partial_mmr_in_memory: self.cache_partial_mmr_in_memory,
             partial_mmr: None,
             transaction_observers,
-            genesis_code: self.genesis_code,
+            genesis_code,
         };
         Ok(client)
+    }
+}
+
+// GENESIS CONFIG
+// ================================================================================================
+
+/// The genesis data that a client starts with.
+///
+/// All of the data is optional. The client requests from the node the data that this configuration
+/// does not hold.
+#[derive(Clone, Default)]
+pub struct GenesisConfig {
+    /// The genesis block header and the protocol configuration that it commits to.
+    block_header: Option<(BlockHeader, ProtocolConfig)>,
+    /// The code that the genesis block registered.
+    code: Vec<Arc<MastForest>>,
+}
+
+impl GenesisConfig {
+    /// Creates a configuration with no genesis data.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the genesis block header and its protocol configuration, which are stored when the
+    /// client is built.
+    #[must_use]
+    pub fn with_block_header(
+        mut self,
+        block_header: BlockHeader,
+        protocol_config: ProtocolConfig,
+    ) -> Self {
+        self.block_header = Some((block_header, protocol_config));
+        self
+    }
+
+    /// Adds code that the genesis block registered.
+    ///
+    /// The first sync inserts the code of this configuration into an empty code registry. The
+    /// client then does not request the genesis code from the node. The code must produce the code
+    /// tree root of the genesis block header. If it does not, the client does not use it, and it
+    /// requests the genesis code from the node.
+    #[must_use]
+    pub fn with_code(mut self, code: impl IntoIterator<Item = Arc<MastForest>>) -> Self {
+        self.code.extend(code);
+        self
+    }
+
+    /// Adds the code that a node registers in the genesis block of each chain: the transaction
+    /// kernel, the libraries that the client is built with, and the standard account components.
+    ///
+    /// A node also registers the code of the public genesis accounts. Add this code with
+    /// [`with_code()`](Self::with_code) if these accounts use other code.
+    #[must_use]
+    pub fn with_standard_code(self) -> Self {
+        let libraries = [
+            TransactionKernel::package(),
+            CoreLibrary::default().package(),
+            ProtocolLib::default().package(),
+            StandardsLib::default().package(),
+            Arc::new(miden_agglayer::agglayer_package()),
+            miden_usdcx::UsdcxLibrary::default().package(),
+        ];
+        let components = StandardAccountComponent::all_codes()
+            .iter()
+            .map(|code| code.as_package().mast_forest().clone());
+
+        self.with_code(
+            libraries.iter().map(|library| library.mast_forest().clone()).chain(components),
+        )
     }
 }
 
 // GENESIS SEEDING
 // ================================================================================================
 
-/// Returns the code that a node registers in the genesis block of a chain: the transaction kernel,
-/// the libraries that the client is built with, and the standard account components.
-///
-/// A node also registers the code of the public genesis accounts. This code is the full genesis
-/// code only if these accounts use no other code.
-#[cfg(feature = "tonic")]
-fn default_genesis_code() -> Vec<Arc<MastForest>> {
-    let libraries = [
-        TransactionKernel::package(),
-        CoreLibrary::default().package(),
-        ProtocolLib::default().package(),
-        StandardsLib::default().package(),
-        Arc::new(miden_agglayer::agglayer_package()),
-        miden_usdcx::UsdcxLibrary::default().package(),
-    ];
-    let components = StandardAccountComponent::all_codes()
-        .iter()
-        .map(|code| code.as_package().mast_forest().clone());
-
-    libraries
-        .iter()
-        .map(|library| library.mast_forest().clone())
-        .chain(components)
-        .collect()
-}
-
 /// Stores `block_header` and `protocol_config` as the genesis of `store`. See
-/// [`ClientBuilder::seed_genesis`].
+/// [`GenesisConfig::with_block_header`].
 async fn store_genesis(
     store: &dyn Store,
     block_header: BlockHeader,

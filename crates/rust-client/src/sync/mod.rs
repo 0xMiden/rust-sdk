@@ -377,7 +377,7 @@ where
             };
             let patches = self
                 .rpc_api
-                .sync_code_registry_in_parts(block_from, target_header.block_num())
+                .sync_code_registry_in_block_ranges(block_from, target_header.block_num())
                 .await?;
             code.extend(patches.iter().map(|patch| patch.mast().clone()));
         }

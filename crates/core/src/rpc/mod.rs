@@ -265,15 +265,16 @@ pub trait NodeRpcClient: Send + Sync {
     /// produces against the header of `block_to`.
     ///
     /// The node fails the request if the merged patch exceeds the limits of a block patch. See
-    /// [`NodeRpcClient::sync_code_registry_in_parts`].
+    /// [`NodeRpcClient::sync_code_registry_in_block_ranges`].
     async fn sync_code_registry(
         &self,
         block_from: Option<BlockNumber>,
         block_to: BlockNumber,
     ) -> Result<BlockCodePatch, RpcError>;
 
-    /// Returns the code that the blocks in `(block_from, block_to]` registered, as one or more
-    /// patches. `None` as `block_from` includes the genesis block.
+    /// Returns the code that the blocks in `(block_from, block_to]` registered, as one patch for
+    /// each block range that this method requests. `None` as `block_from` includes the genesis
+    /// block.
     ///
     /// The default implementation of this method uses [`NodeRpcClient::sync_code_registry`]. If the
     /// node fails the request with an internal error, this method requests the two halves of the
@@ -281,7 +282,7 @@ pub trait NodeRpcClient: Send + Sync {
     ///
     /// The node does not prove the patches. The caller must check the code tree root that the
     /// patches produce against the header of `block_to`.
-    async fn sync_code_registry_in_parts(
+    async fn sync_code_registry_in_block_ranges(
         &self,
         block_from: Option<BlockNumber>,
         block_to: BlockNumber,
@@ -300,7 +301,7 @@ pub trait NodeRpcClient: Send + Sync {
                         RpcError::RequestError { error_kind: GrpcError::Internal, .. }
                     );
                     let Some(middle) =
-                        split_block(block_from, block_to).filter(|_| is_internal_error)
+                        bisect_block_range(block_from, block_to).filter(|_| is_internal_error)
                     else {
                         return Err(err);
                     };
@@ -815,10 +816,13 @@ pub trait NodeRpcClient: Send + Sync {
     ) -> Result<NetworkNoteStatusInfo, RpcError>;
 }
 
-/// Returns the block that splits `(block_from, block_to]` into two ranges that each hold a block,
-/// or `None` if the range holds less than two blocks. `None` as `block_from` includes the genesis
-/// block.
-fn split_block(block_from: Option<BlockNumber>, block_to: BlockNumber) -> Option<BlockNumber> {
+/// Returns the middle block of `(block_from, block_to]`. It splits the range into two halves that
+/// each hold a block. Returns `None` if the range holds less than two blocks. `None` as
+/// `block_from` includes the genesis block.
+fn bisect_block_range(
+    block_from: Option<BlockNumber>,
+    block_to: BlockNumber,
+) -> Option<BlockNumber> {
     let first_block = block_from.map_or(0, |block_from| block_from.as_u32().saturating_add(1));
     let last_block = block_to.as_u32();
 
@@ -833,20 +837,20 @@ fn split_block(block_from: Option<BlockNumber>, block_to: BlockNumber) -> Option
 mod tests {
     use miden_protocol::block::BlockNumber;
 
-    use super::split_block;
+    use super::bisect_block_range;
 
     #[test]
-    fn split_block_returns_two_ranges_that_each_hold_a_block() {
+    fn bisect_block_range_returns_two_ranges_that_each_hold_a_block() {
         let block = |num: u32| BlockNumber::from(num);
 
         // The range holds one block.
-        assert_eq!(split_block(None, block(0)), None);
-        assert_eq!(split_block(Some(block(4)), block(5)), None);
+        assert_eq!(bisect_block_range(None, block(0)), None);
+        assert_eq!(bisect_block_range(Some(block(4)), block(5)), None);
 
         // The range holds two blocks.
-        assert_eq!(split_block(None, block(1)), Some(block(0)));
-        assert_eq!(split_block(Some(block(4)), block(6)), Some(block(5)));
+        assert_eq!(bisect_block_range(None, block(1)), Some(block(0)));
+        assert_eq!(bisect_block_range(Some(block(4)), block(6)), Some(block(5)));
 
-        assert_eq!(split_block(Some(block(0)), block(9)), Some(block(5)));
+        assert_eq!(bisect_block_range(Some(block(0)), block(9)), Some(block(5)));
     }
 }

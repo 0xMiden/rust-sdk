@@ -337,11 +337,11 @@ fn format_results(results: Option<&[u64]>) -> String {
 mod tests {
     use std::sync::Arc;
 
+    use miden_assembly_syntax::ast::types::{CallConv, FunctionType, Type};
     use miden_client::assembly::{Assembler, DefaultSourceManager};
     use miden_client::transaction::trace::{ReplaySnapshot, replay_call_trace};
     use miden_client::vm::AdviceInputs;
     use miden_processor::{ExecutionOptions, StackInputs};
-    use midenc_hir_type::{CallConv, FunctionType, Type};
 
     use super::*;
 

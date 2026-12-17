@@ -679,8 +679,8 @@ fn generate_tx_script(
 mod tests {
     use std::sync::Arc;
 
+    use miden_assembly_syntax::ast::types::{CallConv, FunctionType, Type};
     use miden_mast_package::PathBuf;
-    use midenc_hir_type::{CallConv, FunctionType, Type};
 
     use super::*;
 

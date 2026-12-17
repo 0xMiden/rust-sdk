@@ -262,6 +262,9 @@ pub trait NodeRpcClient: Send + Sync {
     ///
     /// The node does not prove the patch. The caller must check the code tree root that the patch
     /// produces against the header of `block_to`.
+    ///
+    /// The node fails the request if the merged patch exceeds the limits of a block patch. The
+    /// caller can then request the range in parts.
     async fn sync_code_registry(
         &self,
         block_from: Option<BlockNumber>,

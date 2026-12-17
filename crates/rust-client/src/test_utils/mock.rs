@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,6 +65,7 @@ use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::{TransactionLogsInfo, TransactionRecord};
 use crate::rpc::encryption::{AttestedTransactionEncryptionKey, SealedTransactionInputs};
 use crate::rpc::{AccountStateAt, NodeRpcClient, RpcEndpoint, RpcError, RpcStatusInfo, RpcStream};
+use crate::sync::merge_code_forests;
 
 pub type MockClient<AUTH> = Client<AUTH>;
 
@@ -589,14 +590,14 @@ impl NodeRpcClient for MockRpcApi {
             return Err(error);
         }
         let mock_chain = self.mock_chain.read();
-        // A forest can hold a procedure digest more than once, and a patch cannot. The extraction
-        // keeps one node for each digest, as the node does.
-        let to_patch = |mast: &MastForest| {
-            let (mast, _) = SparseMastForest::from_procedure_roots(mast, mast.procedure_roots())
-                .and_then(|selected| selected.to_mast_forest_with_externals())
-                .map_err(|err| RpcError::InvalidResponse(err.to_string()))?;
-            BlockCodePatch::new(Arc::new(mast))
-                .map_err(|err| RpcError::InvalidResponse(err.to_string()))
+        // The node reports an internal error if the merged code exceeds the limits of a patch.
+        let to_patch = |forests: &[&MastForest]| {
+            merge_code_forests(forests.iter().copied()).map_err(|err| RpcError::RequestError {
+                endpoint: RpcEndpoint::SyncCodeRegistry,
+                error_kind: crate::rpc::GrpcError::Internal,
+                endpoint_error: None,
+                source: Some(Box::new(err)),
+            })
         };
 
         // The genesis block of the mock chain does not carry the genesis registry as a patch. The
@@ -604,18 +605,16 @@ impl NodeRpcClient for MockRpcApi {
         let Some(block_from) = block_from else {
             let historical_chains = self.historical_chains.read();
             let chain_at_target = historical_chains.get(&block_to).map_or(&*mock_chain, |c| &**c);
-            return to_patch(chain_at_target.code_registry().mast());
+            return to_patch(&[chain_at_target.code_registry().mast().as_ref()]);
         };
 
-        let forests: Vec<_> = mock_chain
+        let forests: Vec<&MastForest> = mock_chain
             .proven_blocks()
             .iter()
             .filter(|block| (block_from + 1..=block_to).contains(&block.header().block_num()))
-            .map(|block| block.body().code_patch().mast().clone())
+            .map(|block| block.body().code_patch().mast().as_ref())
             .collect();
-        let (mast, _) = MastForest::merge(forests.iter().map(Arc::as_ref))
-            .map_err(|err| RpcError::InvalidResponse(err.to_string()))?;
-        to_patch(&mast)
+        to_patch(&forests)
     }
 
     /// Returns note updates in the inclusive block range `[block_from, block_to]`. Only notes that

@@ -25,9 +25,9 @@ use miden_client::note::{
     NoteSyncHint,
 };
 use miden_client::pswap::PswapLineageState;
-use miden_client::rpc::NodeRpcClient;
 use miden_client::rpc::domain::note::CommittedNote;
 use miden_client::rpc::encryption::TransactionEncryptionKey;
+use miden_client::rpc::{GrpcError, NodeRpcClient, RpcEndpoint, RpcError};
 use miden_client::store::input_note_states::{
     CommittedNoteState,
     ConsumedAuthenticatedLocalNoteState,
@@ -4845,6 +4845,32 @@ async fn synced_public_note_with_custom_script_is_consumed() {
         .script();
     assert_eq!(executed_script.root(), note_script.root());
     assert!(executed_script.mast().local_procedure_digests().next().is_some());
+}
+
+/// The node fails a code registry request if the merged code of the range exceeds the limits of a
+/// patch. The client then requests the range in parts.
+#[tokio::test]
+async fn code_registry_sync_splits_a_range_that_the_node_rejects() {
+    let (mut client, mock_rpc_api) = create_test_client().await;
+    mock_rpc_api.prove_block();
+    mock_rpc_api.prove_block();
+
+    mock_rpc_api.fail_next_call(
+        RpcEndpoint::SyncCodeRegistry,
+        RpcError::RequestError {
+            endpoint: RpcEndpoint::SyncCodeRegistry,
+            error_kind: GrpcError::Internal,
+            endpoint_error: None,
+            source: None,
+        },
+    );
+    client.sync_state().await.unwrap();
+
+    let chain_tip_header = client.get_latest_block_header().await.unwrap();
+    assert_eq!(
+        client.test_store().get_code_tree_root().await.unwrap(),
+        chain_tip_header.code_tree_root()
+    );
 }
 
 // PAGINATION TESTS

@@ -80,7 +80,9 @@ use crate::rpc::domain::account::GetAccountRequest;
 use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
 use crate::{Client, ClientError};
 mod block_header;
-
+mod code_registry;
+#[cfg(feature = "testing")]
+pub(crate) use code_registry::merge_code_forests;
 pub use miden_client_core::sync::{NoteTagRecord, NoteTagSource};
 mod tag;
 
@@ -325,36 +327,6 @@ where
         let mut summary = self.apply_chain_updates(&state_sync, chain_sync_data).await?;
         summary.new_private_notes = new_private_notes;
         Ok(summary)
-    }
-
-    /// Updates the code registry of the store to the code tree root of the chain tip.
-    ///
-    /// `chain_tip_header` is the authenticated header that the sync advances to, or `None` if the
-    /// client is at the chain tip. The store rejects code that does not produce the code tree root
-    /// of that header.
-    async fn sync_code_registry(
-        &self,
-        chain_tip_header: Option<&BlockHeader>,
-    ) -> Result<(), ClientError> {
-        let current_header = self.get_latest_block_header().await?;
-        let target_header = chain_tip_header.unwrap_or(&current_header);
-
-        let local_root = self.store.get_code_tree_root().await?;
-        if local_root == target_header.code_tree_root() {
-            return Ok(());
-        }
-
-        // The registry is at the sync height. A registry that was never synced is not, and it
-        // starts from the genesis block.
-        let block_from =
-            (current_header.code_tree_root() == local_root).then(|| current_header.block_num());
-        let code_patch =
-            self.rpc_api.sync_code_registry(block_from, target_header.block_num()).await?;
-        self.store
-            .insert_procedures(vec![code_patch.mast().clone()], target_header.code_tree_root())
-            .await?;
-
-        Ok(())
     }
 
     /// Builds a default [`StateSyncInput`] from the current client state.

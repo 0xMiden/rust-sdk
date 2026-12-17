@@ -18,8 +18,10 @@ use miden_standards::account::components::StandardAccountComponent;
 /// does not hold.
 #[derive(Clone, Default)]
 pub struct GenesisConfig {
-    /// The genesis block header and the protocol configuration that it commits to.
-    pub(super) block_header: Option<(BlockHeader, ProtocolConfig)>,
+    /// The genesis block header.
+    pub(super) block_header: Option<BlockHeader>,
+    /// The protocol configuration that the genesis block header commits to.
+    pub(super) protocol_config: Option<ProtocolConfig>,
     /// The code that the genesis block registered.
     pub(super) code: Vec<Arc<MastForest>>,
 }
@@ -31,15 +33,23 @@ impl GenesisConfig {
         Self::default()
     }
 
-    /// Sets the genesis block header and its protocol configuration, which are stored when the
-    /// client is built.
+    /// Sets the genesis block header, which is stored when the client is built.
+    ///
+    /// The first sync requests the protocol configuration from the node if this configuration does
+    /// not hold it. The sync fails if the node has a different genesis block.
     #[must_use]
-    pub fn with_block_header(
-        mut self,
-        block_header: BlockHeader,
-        protocol_config: ProtocolConfig,
-    ) -> Self {
-        self.block_header = Some((block_header, protocol_config));
+    pub fn with_block_header(mut self, block_header: BlockHeader) -> Self {
+        self.block_header = Some(block_header);
+        self
+    }
+
+    /// Sets the protocol configuration that the genesis block header commits to, which is stored
+    /// when the client is built.
+    ///
+    /// The configuration must also hold the genesis block header.
+    #[must_use]
+    pub fn with_protocol_config(mut self, protocol_config: ProtocolConfig) -> Self {
+        self.protocol_config = Some(protocol_config);
         self
     }
 

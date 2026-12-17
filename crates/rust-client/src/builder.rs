@@ -528,10 +528,19 @@ where
 
         let GenesisConfig {
             block_header: genesis_block_header,
+            protocol_config: genesis_protocol_config,
             code: genesis_code,
         } = self.genesis;
-        if let Some((block_header, protocol_config)) = genesis_block_header {
-            store_genesis(store.as_ref(), block_header, protocol_config).await?;
+        match (genesis_block_header, genesis_protocol_config) {
+            (Some(block_header), protocol_config) => {
+                store_genesis(store.as_ref(), block_header, protocol_config).await?;
+            },
+            (None, Some(_)) => {
+                return Err(ClientError::ClientInitializationError(
+                    "The genesis protocol configuration requires the genesis block header.".into(),
+                ));
+            },
+            (None, None) => {},
         }
 
         // Initialize genesis commitment in RPC client
@@ -594,14 +603,14 @@ where
 // GENESIS SEEDING
 // ================================================================================================
 
-/// Stores `block_header` and `protocol_config` as the genesis of `store`. See
+/// Stores `block_header` and, if present, `protocol_config` as the genesis of `store`. See
 /// [`GenesisConfig::with_block_header`].
 async fn store_genesis(
     store: &dyn Store,
     block_header: BlockHeader,
-    protocol_config: ProtocolConfig,
+    protocol_config: Option<ProtocolConfig>,
 ) -> Result<(), ClientError> {
-    validate_genesis(&block_header, &protocol_config)?;
+    validate_genesis(&block_header, protocol_config.as_ref())?;
 
     if let Some((stored, _)) = store.get_block_header_by_num(BlockNumber::GENESIS).await?
         && stored.commitment() != block_header.commitment()
@@ -613,14 +622,15 @@ async fn store_genesis(
         )));
     }
 
-    store.insert_genesis(&block_header, Some(&protocol_config)).await?;
+    store.insert_genesis(&block_header, protocol_config.as_ref()).await?;
     Ok(())
 }
 
-/// Checks that `block_header` is the genesis block header and that it commits to `protocol_config`.
+/// Checks that `block_header` is the genesis block header and that it commits to `protocol_config`,
+/// if present.
 fn validate_genesis(
     block_header: &BlockHeader,
-    protocol_config: &ProtocolConfig,
+    protocol_config: Option<&ProtocolConfig>,
 ) -> Result<(), ClientError> {
     if block_header.block_num() != BlockNumber::GENESIS {
         return Err(ClientError::ChainValidationError(format!(
@@ -628,6 +638,9 @@ fn validate_genesis(
             block_header.block_num()
         )));
     }
+    let Some(protocol_config) = protocol_config else {
+        return Ok(());
+    };
     let expected_commitment = block_header.protocol_config_commitment();
     let actual_commitment = protocol_config.to_commitment();
     if actual_commitment != expected_commitment {

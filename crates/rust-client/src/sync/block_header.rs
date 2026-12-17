@@ -1,3 +1,4 @@
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -63,7 +64,12 @@ impl<AUTH> Client<AUTH> {
     /// Fetches the genesis block header and its protocol configuration from the node when the store
     /// does not have both.
     pub async fn ensure_genesis_in_place(&mut self) -> Result<(), ClientError> {
-        if let Some((genesis, _)) = self.store.get_block_header_by_num(BlockNumber::GENESIS).await?
+        let stored_genesis = self
+            .store
+            .get_block_header_by_num(BlockNumber::GENESIS)
+            .await?
+            .map(|(genesis, _)| genesis);
+        if let Some(genesis) = &stored_genesis
             && self
                 .store
                 .get_protocol_config(genesis.protocol_config_commitment())
@@ -75,6 +81,18 @@ impl<AUTH> Client<AUTH> {
         }
 
         let (genesis, protocol_config) = self.rpc_api.get_genesis_block_header().await?;
+
+        // The store can hold the genesis block header without its protocol configuration. The node
+        // must have the same genesis block.
+        if let Some(stored_genesis) = stored_genesis
+            && stored_genesis.commitment() != genesis.commitment()
+        {
+            return Err(ClientError::ChainValidationError(format!(
+                "stored genesis block commitment {} does not match {} of the node",
+                stored_genesis.commitment(),
+                genesis.commitment()
+            )));
+        }
 
         // Note screening on the first sync executes against the genesis block, so it needs the
         // genesis protocol configuration before the sync stores any configuration.

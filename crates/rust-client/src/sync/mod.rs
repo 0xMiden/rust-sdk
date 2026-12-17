@@ -67,7 +67,6 @@ use futures::{StreamExt, TryStreamExt};
 use miden_client_proto::{self as proto, ProtoDecodeError, ProtobufValue, decode_all, required};
 use miden_objects::DecodeMessageExt;
 use miden_protocol::account::AccountId;
-use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -79,8 +78,8 @@ use tracing::{info, warn};
 
 use crate::note::NoteScreener;
 use crate::pswap::PswapChainObserver;
+use crate::rpc::AccountStateAt;
 use crate::rpc::domain::account::GetAccountRequest;
-use crate::rpc::{AccountStateAt, GrpcError, RpcError};
 use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
 use crate::{Client, ClientError};
 mod block_header;
@@ -376,7 +375,11 @@ where
             } else {
                 genesis_root.map(|_| BlockNumber::GENESIS)
             };
-            code.extend(self.fetch_registered_code(block_from, target_header.block_num()).await?);
+            let patches = self
+                .rpc_api
+                .sync_code_registry_in_parts(block_from, target_header.block_num())
+                .await?;
+            code.extend(patches.iter().map(|patch| patch.mast().clone()));
         }
 
         Ok(Some(CodeRegistryUpdate::new(code, target_root)))
@@ -397,44 +400,6 @@ where
         let genesis_header = self.store.get_block_header_by_num(BlockNumber::GENESIS).await?;
 
         Ok(genesis_header.map(|(genesis_header, _)| genesis_header.code_tree_root()))
-    }
-
-    /// Returns the code that the blocks in `(block_from, block_to]` registered. `None` as
-    /// `block_from` includes the genesis block.
-    ///
-    /// The node merges the code of a range into one patch. The node fails the request if this patch
-    /// exceeds the limits of a block patch. This function then requests the two halves of the
-    /// range. The code of one block is always in the limits.
-    async fn fetch_registered_code(
-        &self,
-        block_from: Option<BlockNumber>,
-        block_to: BlockNumber,
-    ) -> Result<Vec<Arc<MastForest>>, ClientError> {
-        let mut code = Vec::new();
-        let mut ranges = vec![(block_from, block_to)];
-        while let Some((block_from, block_to)) = ranges.pop() {
-            match self.rpc_api.sync_code_registry(block_from, block_to).await {
-                Ok(patch) => code.push(patch.mast().clone()),
-                Err(err) => {
-                    // TODO: split the range only on the error that reports a patch over the limits.
-                    // The node reports an internal error for such a patch, and it has no error that
-                    // identifies the cause.
-                    let is_internal_error = matches!(
-                        err,
-                        RpcError::RequestError { error_kind: GrpcError::Internal, .. }
-                    );
-                    let Some(middle) =
-                        split_block(block_from, block_to).filter(|_| is_internal_error)
-                    else {
-                        return Err(err.into());
-                    };
-                    ranges.push((Some(middle), block_to));
-                    ranges.push((block_from, middle));
-                },
-            }
-        }
-
-        Ok(code)
     }
 
     /// Builds a default [`StateSyncInput`] from the current client state.
@@ -786,17 +751,6 @@ impl ProtobufValue for SyncSummary {
     }
 }
 
-/// Returns the block that splits `(block_from, block_to]` into two ranges that each hold a block,
-/// or `None` if the range holds less than two blocks. `None` as `block_from` includes the genesis
-/// block.
-fn split_block(block_from: Option<BlockNumber>, block_to: BlockNumber) -> Option<BlockNumber> {
-    let first_block = block_from.map_or(0, |block_from| block_from.as_u32().saturating_add(1));
-    let last_block = block_to.as_u32();
-
-    (first_block < last_block)
-        .then(|| BlockNumber::from(first_block + (last_block - first_block) / 2))
-}
-
 // TESTS
 // ================================================================================================
 
@@ -814,22 +768,7 @@ mod tests {
     };
     use miden_protocol::transaction::TransactionId;
 
-    use super::{SyncSummary, split_block};
-
-    #[test]
-    fn split_block_returns_two_ranges_that_each_hold_a_block() {
-        let block = |num: u32| BlockNumber::from(num);
-
-        // The range holds one block.
-        assert_eq!(split_block(None, block(0)), None);
-        assert_eq!(split_block(Some(block(4)), block(5)), None);
-
-        // The range holds two blocks.
-        assert_eq!(split_block(None, block(1)), Some(block(0)));
-        assert_eq!(split_block(Some(block(4)), block(6)), Some(block(5)));
-
-        assert_eq!(split_block(Some(block(0)), block(9)), Some(block(5)));
-    }
+    use super::SyncSummary;
 
     fn sync_summary() -> SyncSummary {
         let note_id = |seed: u32| NoteId::from_raw(Word::from([seed, 0, 0, 0]));

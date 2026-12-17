@@ -12,6 +12,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -47,7 +48,7 @@ use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 use miden_protocol::vm::ExecutionProof;
 
-use crate::errors::RpcError;
+use crate::errors::{GrpcError, RpcError};
 use crate::rpc::domain::account_vault::AccountVaultInfo;
 use crate::rpc::domain::storage_map::StorageMapInfo;
 use crate::rpc::domain::transaction::{TransactionLogsInfo, TransactionRecord};
@@ -263,13 +264,54 @@ pub trait NodeRpcClient: Send + Sync {
     /// The node does not prove the patch. The caller must check the code tree root that the patch
     /// produces against the header of `block_to`.
     ///
-    /// The node fails the request if the merged patch exceeds the limits of a block patch. The
-    /// caller can then request the range in parts.
+    /// The node fails the request if the merged patch exceeds the limits of a block patch. See
+    /// [`NodeRpcClient::sync_code_registry_in_parts`].
     async fn sync_code_registry(
         &self,
         block_from: Option<BlockNumber>,
         block_to: BlockNumber,
     ) -> Result<BlockCodePatch, RpcError>;
+
+    /// Returns the code that the blocks in `(block_from, block_to]` registered, as one or more
+    /// patches. `None` as `block_from` includes the genesis block.
+    ///
+    /// The default implementation of this method uses [`NodeRpcClient::sync_code_registry`]. If the
+    /// node fails the request with an internal error, this method requests the two halves of the
+    /// range. The code of one block is always in the limits of a block patch.
+    ///
+    /// The node does not prove the patches. The caller must check the code tree root that the
+    /// patches produce against the header of `block_to`.
+    async fn sync_code_registry_in_parts(
+        &self,
+        block_from: Option<BlockNumber>,
+        block_to: BlockNumber,
+    ) -> Result<Vec<BlockCodePatch>, RpcError> {
+        let mut patches = Vec::new();
+        let mut ranges = vec![(block_from, block_to)];
+        while let Some((block_from, block_to)) = ranges.pop() {
+            match self.sync_code_registry(block_from, block_to).await {
+                Ok(patch) => patches.push(patch),
+                Err(err) => {
+                    // TODO: split the range only on the error that reports a patch over the limits.
+                    // The node reports an internal error for such a patch, and it has no error that
+                    // identifies the cause.
+                    let is_internal_error = matches!(
+                        err,
+                        RpcError::RequestError { error_kind: GrpcError::Internal, .. }
+                    );
+                    let Some(middle) =
+                        split_block(block_from, block_to).filter(|_| is_internal_error)
+                    else {
+                        return Err(err);
+                    };
+                    ranges.push((Some(middle), block_to));
+                    ranges.push((block_from, middle));
+                },
+            }
+        }
+
+        Ok(patches)
+    }
 
     /// Fetches the validator set's transaction encryption key using the
     /// `/GetTransactionEncryptionKey` endpoint.
@@ -771,4 +813,40 @@ pub trait NodeRpcClient: Send + Sync {
         &self,
         note_id: NoteId,
     ) -> Result<NetworkNoteStatusInfo, RpcError>;
+}
+
+/// Returns the block that splits `(block_from, block_to]` into two ranges that each hold a block,
+/// or `None` if the range holds less than two blocks. `None` as `block_from` includes the genesis
+/// block.
+fn split_block(block_from: Option<BlockNumber>, block_to: BlockNumber) -> Option<BlockNumber> {
+    let first_block = block_from.map_or(0, |block_from| block_from.as_u32().saturating_add(1));
+    let last_block = block_to.as_u32();
+
+    (first_block < last_block)
+        .then(|| BlockNumber::from(first_block + (last_block - first_block) / 2))
+}
+
+// TESTS
+// ================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use miden_protocol::block::BlockNumber;
+
+    use super::split_block;
+
+    #[test]
+    fn split_block_returns_two_ranges_that_each_hold_a_block() {
+        let block = |num: u32| BlockNumber::from(num);
+
+        // The range holds one block.
+        assert_eq!(split_block(None, block(0)), None);
+        assert_eq!(split_block(Some(block(4)), block(5)), None);
+
+        // The range holds two blocks.
+        assert_eq!(split_block(None, block(1)), Some(block(0)));
+        assert_eq!(split_block(Some(block(4)), block(6)), Some(block(5)));
+
+        assert_eq!(split_block(Some(block(0)), block(9)), Some(block(5)));
+    }
 }

@@ -132,11 +132,7 @@ async fn genesis_config_stores_the_genesis_header_and_protocol_config() {
         .rpc(Arc::new(rpc.clone()))
         .store(Arc::new(SqliteStore::new(create_test_store_path()).await.unwrap()))
         .authenticator(Arc::new(FilesystemKeyStore::new(temp_dir()).unwrap()))
-        .genesis(
-            GenesisConfig::new()
-                .with_block_header(genesis.clone())
-                .with_protocol_config(protocol_config.clone()),
-        )
+        .genesis(GenesisConfig::new().with_block_header(genesis.clone(), protocol_config.clone()))
         .build()
         .await
         .unwrap();
@@ -163,57 +159,11 @@ async fn genesis_config_rejects_a_protocol_config_the_header_does_not_commit_to(
     assert_ne!(wrong_protocol_config.to_commitment(), genesis.protocol_config_commitment());
 
     let result = builder
-        .genesis(
-            GenesisConfig::new()
-                .with_block_header(genesis)
-                .with_protocol_config(wrong_protocol_config),
-        )
+        .genesis(GenesisConfig::new().with_block_header(genesis, wrong_protocol_config))
         .build()
         .await;
 
     assert!(matches!(result, Err(ClientError::ChainValidationError(_))));
-}
-
-/// The client stores a genesis block header that has no protocol configuration, and it requests the
-/// protocol configuration from the node.
-#[tokio::test]
-async fn genesis_config_with_only_the_header_fetches_the_protocol_config() {
-    let rpc = prebuilt_rpc_api().await;
-    let (genesis, _) =
-        rpc.get_block_header_by_number(Some(BlockNumber::GENESIS), false).await.unwrap();
-    let protocol_config = rpc.protocol_config();
-
-    let mut client = ClientBuilder::new()
-        .rpc(Arc::new(rpc.clone()))
-        .store(Arc::new(SqliteStore::new(create_test_store_path()).await.unwrap()))
-        .authenticator(Arc::new(FilesystemKeyStore::new(temp_dir()).unwrap()))
-        .genesis(GenesisConfig::new().with_block_header(genesis.clone()))
-        .build()
-        .await
-        .unwrap();
-
-    let (stored, _) = client.get_block_header_by_num(BlockNumber::GENESIS).await.unwrap().unwrap();
-    assert_eq!(stored.commitment(), genesis.commitment());
-
-    client.ensure_genesis_in_place().await.unwrap();
-    let stored_protocol_config =
-        client.get_protocol_config(protocol_config.to_commitment()).await.unwrap();
-    assert_eq!(stored_protocol_config, protocol_config);
-}
-
-#[tokio::test]
-async fn genesis_config_rejects_a_protocol_config_without_the_header() {
-    let rpc = prebuilt_rpc_api().await;
-
-    let result = ClientBuilder::new()
-        .rpc(Arc::new(rpc.clone()))
-        .store(Arc::new(SqliteStore::new(create_test_store_path()).await.unwrap()))
-        .authenticator(Arc::new(FilesystemKeyStore::new(temp_dir()).unwrap()))
-        .genesis(GenesisConfig::new().with_protocol_config(rpc.protocol_config()))
-        .build()
-        .await;
-
-    assert!(matches!(result, Err(ClientError::ClientInitializationError(_))));
 }
 
 #[tokio::test]

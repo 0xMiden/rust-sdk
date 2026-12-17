@@ -63,22 +63,15 @@ impl<AUTH> Client<AUTH> {
     /// Fetches the genesis block header and its protocol configuration from the node when the store
     /// does not have both.
     pub async fn ensure_genesis_in_place(&mut self) -> Result<(), ClientError> {
-        let stored_genesis = self
-            .store
-            .get_block_header_by_num(BlockNumber::GENESIS)
-            .await?
-            .map(|(genesis, _)| genesis);
-        if let Some(genesis) = &stored_genesis {
-            // The node rejects the requests of a client that has a different genesis block.
-            self.rpc_api.set_genesis_commitment(genesis.commitment()).await?;
-            if self
+        if let Some((genesis, _)) = self.store.get_block_header_by_num(BlockNumber::GENESIS).await?
+            && self
                 .store
                 .get_protocol_config(genesis.protocol_config_commitment())
                 .await?
                 .is_some()
-            {
-                return Ok(());
-            }
+        {
+            self.rpc_api.set_genesis_commitment(genesis.commitment()).await?;
+            return Ok(());
         }
 
         let (genesis, protocol_config) = self.rpc_api.get_genesis_block_header().await?;

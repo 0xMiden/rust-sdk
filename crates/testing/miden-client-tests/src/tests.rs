@@ -4935,7 +4935,7 @@ async fn genesis_code_that_does_not_match_the_genesis_block_fails_the_sync() {
     );
 
     let err = client.sync_state().await.unwrap_err();
-    assert!(matches!(err, ClientError::ChainValidationError(_)));
+    assert!(matches!(err, ClientError::StoreError(_)));
 }
 
 // PAGINATION TESTS

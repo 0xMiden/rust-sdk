@@ -71,7 +71,6 @@ use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
 use miden_protocol::block::{BlockHeader, BlockNumber};
-use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, PartialMmr};
 use miden_protocol::note::NoteId;
 use miden_protocol::transaction::TransactionId;
@@ -386,12 +385,8 @@ where
     /// Returns the code tree root of the genesis block if the client has genesis code and the code
     /// registry with root `local_root` is empty.
     ///
-    /// Returns `None` if the registry is not empty or if the client has no genesis code.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::ChainValidationError`] if the genesis code of the client does not
-    /// produce the code tree root of the genesis block header.
+    /// This function does not check that the genesis code produces this root. The store rejects a
+    /// sync update whose code does not produce the code tree root of the chain tip.
     async fn genesis_code_root(
         &self,
         local_root: CodeTreeRoot,
@@ -399,29 +394,9 @@ where
         if self.genesis_code.is_empty() || local_root != <CodeTree>::default().root() {
             return Ok(None);
         }
-        let Some((genesis_header, _)) =
-            self.store.get_block_header_by_num(BlockNumber::GENESIS).await?
-        else {
-            return Ok(None);
-        };
+        let genesis_header = self.store.get_block_header_by_num(BlockNumber::GENESIS).await?;
 
-        let procedure_roots: BTreeSet<ProcedureRoot> = self
-            .genesis_code
-            .iter()
-            .flat_map(|code| code.local_procedure_digests())
-            .map(ProcedureRoot::from_raw)
-            .collect();
-        let genesis_root = genesis_header.code_tree_root();
-        let code_produces_genesis_root = CodeTree::with_entries(procedure_roots)
-            .is_ok_and(|code_tree| code_tree.root() == genesis_root);
-        if !code_produces_genesis_root {
-            return Err(ClientError::ChainValidationError(format!(
-                "the genesis code of the client does not produce the code tree root \
-                 {genesis_root} of the genesis block"
-            )));
-        }
-
-        Ok(Some(genesis_root))
+        Ok(genesis_header.map(|(genesis_header, _)| genesis_header.code_tree_root()))
     }
 
     /// Returns the code that the blocks in `(block_from, block_to]` registered. `None` as

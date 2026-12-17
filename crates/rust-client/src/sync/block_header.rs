@@ -1,4 +1,3 @@
-use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -69,30 +68,20 @@ impl<AUTH> Client<AUTH> {
             .get_block_header_by_num(BlockNumber::GENESIS)
             .await?
             .map(|(genesis, _)| genesis);
-        if let Some(genesis) = &stored_genesis
-            && self
+        if let Some(genesis) = &stored_genesis {
+            // The node rejects the requests of a client that has a different genesis block.
+            self.rpc_api.set_genesis_commitment(genesis.commitment()).await?;
+            if self
                 .store
                 .get_protocol_config(genesis.protocol_config_commitment())
                 .await?
                 .is_some()
-        {
-            self.rpc_api.set_genesis_commitment(genesis.commitment()).await?;
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
 
         let (genesis, protocol_config) = self.rpc_api.get_genesis_block_header().await?;
-
-        // The store can hold the genesis block header without its protocol configuration. The node
-        // must have the same genesis block.
-        if let Some(stored_genesis) = stored_genesis
-            && stored_genesis.commitment() != genesis.commitment()
-        {
-            return Err(ClientError::ChainValidationError(format!(
-                "stored genesis block commitment {} does not match {} of the node",
-                stored_genesis.commitment(),
-                genesis.commitment()
-            )));
-        }
 
         // Note screening on the first sync executes against the genesis block, so it needs the
         // genesis protocol configuration before the sync stores any configuration.

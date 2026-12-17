@@ -4873,6 +4873,48 @@ async fn code_registry_sync_splits_a_range_that_the_node_rejects() {
     );
 }
 
+/// The first sync inserts the genesis code of the builder into the code registry, and the client
+/// does not request this code from the node.
+#[tokio::test]
+async fn seeded_genesis_code_is_not_requested_from_the_node() {
+    use miden_protocol::transaction::TransactionKernel;
+    use miden_protocol::{CoreLibrary, ProtocolLib};
+    use miden_standards::StandardsLib;
+
+    // The genesis block of the default mock chain registers the code of these libraries.
+    let genesis_code = [
+        TransactionKernel::package(),
+        CoreLibrary::default().package(),
+        ProtocolLib::default().package(),
+        StandardsLib::default().package(),
+    ]
+    .map(|library| library.mast_forest().clone());
+
+    let rpc_api = MockRpcApi::default();
+    rpc_api.prove_block();
+    let mut client = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api.clone()))
+            .await
+            .seed_genesis_code(genesis_code)
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    // The sync fails if the client requests the code registry.
+    rpc_api.fail_next_call(
+        RpcEndpoint::SyncCodeRegistry,
+        RpcError::InvalidResponse("the client requested the code registry".into()),
+    );
+    client.sync_state().await.unwrap();
+
+    let chain_tip_header = client.get_latest_block_header().await.unwrap();
+    assert_eq!(
+        client.test_store().get_code_tree_root().await.unwrap(),
+        chain_tip_header.code_tree_root()
+    );
+}
+
 // PAGINATION TESTS
 // ================================================================================================
 

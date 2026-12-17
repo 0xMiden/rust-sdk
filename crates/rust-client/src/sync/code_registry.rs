@@ -1,12 +1,16 @@
 //! Keeps the code registry of the store equal to the code registry of the chain.
 
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use miden_protocol::assembly::mast::MastForest;
+use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::code::ProcedureRoot;
 use miden_tx::auth::TransactionAuthenticator;
+use tracing::warn;
 
 use crate::rpc::{GrpcError, RpcError};
 use crate::{Client, ClientError};
@@ -29,21 +33,73 @@ where
     ) -> Result<(), ClientError> {
         let current_header = self.get_latest_block_header().await?;
         let target_header = chain_tip_header.unwrap_or(&current_header);
+        let target_root = target_header.code_tree_root();
 
-        let local_root = self.store.get_code_tree_root().await?;
-        if local_root == target_header.code_tree_root() {
+        let mut local_root = self.store.get_code_tree_root().await?;
+        if local_root == target_root {
             return Ok(());
         }
 
-        // The registry is at the sync height. A registry that was never synced is not, and it
-        // starts from the genesis block.
-        let block_from =
-            (current_header.code_tree_root() == local_root).then(|| current_header.block_num());
+        let genesis_root = self.seed_genesis_code(local_root).await?;
+        if let Some(genesis_root) = genesis_root {
+            local_root = genesis_root;
+            if local_root == target_root {
+                return Ok(());
+            }
+        }
+
+        // The block that has the code registry of the store. The request includes the genesis block
+        // if no known block has this registry.
+        let block_from = if local_root == current_header.code_tree_root() {
+            Some(current_header.block_num())
+        } else {
+            genesis_root.map(|_| BlockNumber::GENESIS)
+        };
 
         let code = self.fetch_registered_code(block_from, target_header.block_num()).await?;
-        self.store.insert_procedures(code, target_header.code_tree_root()).await?;
+        self.store.insert_procedures(code, target_root).await?;
 
         Ok(())
+    }
+
+    /// Inserts the genesis code of the client into the code registry of the store, and returns the
+    /// code tree root of the genesis block.
+    ///
+    /// Returns `None` and inserts no code if the registry with root `local_root` is not empty, if
+    /// the client has no genesis code, or if this code does not produce the code tree root of the
+    /// genesis block header.
+    async fn seed_genesis_code(
+        &self,
+        local_root: CodeTreeRoot,
+    ) -> Result<Option<CodeTreeRoot>, ClientError> {
+        if self.genesis_code.is_empty() || local_root != <CodeTree>::default().root() {
+            return Ok(None);
+        }
+        let Some((genesis_header, _)) =
+            self.store.get_block_header_by_num(BlockNumber::GENESIS).await?
+        else {
+            return Ok(None);
+        };
+
+        let procedure_roots: BTreeSet<ProcedureRoot> = self
+            .genesis_code
+            .iter()
+            .flat_map(|code| code.local_procedure_digests())
+            .map(ProcedureRoot::from_raw)
+            .collect();
+        let genesis_root = genesis_header.code_tree_root();
+        let code_produces_genesis_root = CodeTree::with_entries(procedure_roots)
+            .is_ok_and(|code_tree| code_tree.root() == genesis_root);
+        if !code_produces_genesis_root {
+            warn!(
+                "The genesis code of the client does not produce the code tree root of the \
+                 genesis block. The client requests the genesis code from the node."
+            );
+            return Ok(None);
+        }
+
+        self.store.insert_procedures(self.genesis_code.clone(), genesis_root).await?;
+        Ok(Some(genesis_root))
     }
 
     /// Returns the code that the blocks in `(block_from, block_to]` registered. `None` as

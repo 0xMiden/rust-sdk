@@ -81,8 +81,6 @@ use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
 use crate::{Client, ClientError};
 mod block_header;
 mod code_registry;
-#[cfg(feature = "testing")]
-pub(crate) use code_registry::merge_code_forests;
 pub use miden_client_core::sync::{NoteTagRecord, NoteTagSource};
 mod tag;
 

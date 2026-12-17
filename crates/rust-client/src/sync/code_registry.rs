@@ -4,63 +4,12 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use miden_protocol::account::AccountComponentCode;
-use miden_protocol::assembly::mast::{MastForest, SparseMastForest};
-use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
-use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
-use miden_protocol::errors::CodePatchError;
-use miden_protocol::transaction::TransactionKernel;
-use miden_protocol::{CoreLibrary, ProtocolLib};
-use miden_standards::StandardsLib;
-use miden_standards::account::components::StandardAccountComponent;
+use miden_protocol::assembly::mast::MastForest;
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_tx::auth::TransactionAuthenticator;
 
 use crate::rpc::{GrpcError, RpcError};
-use crate::utils::LazyLock;
 use crate::{Client, ClientError};
-
-// GENESIS CODE
-// ================================================================================================
-
-/// The code that a node registers in the genesis block, with its code tree root.
-///
-/// A node registers the code of these libraries, of the standard account components, and of the
-/// public genesis accounts. The root is the genesis root of a chain whose public genesis accounts
-/// use only this code. `None` if the code does not make a valid patch.
-static GENESIS_CODE: LazyLock<Option<(Arc<MastForest>, CodeTreeRoot)>> = LazyLock::new(|| {
-    let libraries = [
-        TransactionKernel::package(),
-        CoreLibrary::default().package(),
-        ProtocolLib::default().package(),
-        StandardsLib::default().package(),
-        Arc::new(miden_agglayer::agglayer_package()),
-        miden_usdcx::UsdcxLibrary::default().package(),
-    ];
-    let components = StandardAccountComponent::all_codes()
-        .iter()
-        .map(AccountComponentCode::mast_forest);
-    let patch = merge_code_forests(
-        libraries.iter().map(|library| library.mast_forest().as_ref()).chain(components),
-    )
-    .ok()?;
-    let root = CodeTree::with_entries(patch.created_procedures()).ok()?.root();
-
-    Some((patch.mast().clone(), root))
-});
-
-/// Merges MAST forests into one code patch, as the node does.
-///
-/// A merged forest can hold a procedure digest more than once, and a patch cannot. The extraction
-/// keeps one node for each digest.
-pub(crate) fn merge_code_forests<'a>(
-    forests: impl IntoIterator<Item = &'a MastForest>,
-) -> Result<BlockCodePatch, CodePatchError> {
-    let (forest, _) = MastForest::merge(forests).map_err(CodePatchError::MastForestMerge)?;
-    let (forest, _) = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())
-        .and_then(|selected| selected.to_mast_forest_with_externals())
-        .map_err(CodePatchError::MastForestMerge)?;
-    BlockCodePatch::new(Arc::new(forest))
-}
 
 // CODE REGISTRY SYNC
 // ================================================================================================
@@ -80,44 +29,19 @@ where
     ) -> Result<(), ClientError> {
         let current_header = self.get_latest_block_header().await?;
         let target_header = chain_tip_header.unwrap_or(&current_header);
-        let target_root = target_header.code_tree_root();
 
-        let mut local_root = self.store.get_code_tree_root().await?;
-        if local_root == target_root {
+        let local_root = self.store.get_code_tree_root().await?;
+        if local_root == target_header.code_tree_root() {
             return Ok(());
         }
 
-        let genesis_root = self
-            .store
-            .get_block_header_by_num(BlockNumber::GENESIS)
-            .await?
-            .map(|(header, _)| header.code_tree_root());
-
-        // An empty registry starts with the genesis code that the client holds, if that code is the
-        // genesis registry of the chain. The node then does not send the genesis code.
-        if local_root == <CodeTree>::default().root()
-            && let Some((genesis_code, root)) = &*GENESIS_CODE
-            && genesis_root == Some(*root)
-        {
-            self.store.insert_procedures(vec![genesis_code.clone()], *root).await?;
-            local_root = *root;
-            if local_root == target_root {
-                return Ok(());
-            }
-        }
-
-        // The block that has the code registry of the store. The request includes the genesis block
-        // if no known block has this registry.
-        let block_from = if local_root == current_header.code_tree_root() {
-            Some(current_header.block_num())
-        } else if genesis_root == Some(local_root) {
-            Some(BlockNumber::GENESIS)
-        } else {
-            None
-        };
+        // The registry is at the sync height. A registry that was never synced is not, and it
+        // starts from the genesis block.
+        let block_from =
+            (current_header.code_tree_root() == local_root).then(|| current_header.block_num());
 
         let code = self.fetch_registered_code(block_from, target_header.block_num()).await?;
-        self.store.insert_procedures(code, target_root).await?;
+        self.store.insert_procedures(code, target_header.code_tree_root()).await?;
 
         Ok(())
     }

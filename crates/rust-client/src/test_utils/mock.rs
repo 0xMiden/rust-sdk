@@ -28,6 +28,7 @@ use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{Forest, Mmr, MmrProof};
 use miden_protocol::crypto::merkle::smt::PartialSmt;
+use miden_protocol::errors::CodePatchError;
 use miden_protocol::note::{NoteAttachments, NoteHeader, NoteId, NoteScript, NoteTag};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
@@ -65,7 +66,6 @@ use crate::rpc::domain::sync::{ChainMmrInfo, SyncTarget};
 use crate::rpc::domain::transaction::{TransactionLogsInfo, TransactionRecord};
 use crate::rpc::encryption::{AttestedTransactionEncryptionKey, SealedTransactionInputs};
 use crate::rpc::{AccountStateAt, NodeRpcClient, RpcEndpoint, RpcError, RpcStatusInfo, RpcStream};
-use crate::sync::merge_code_forests;
 
 pub type MockClient<AUTH> = Client<AUTH>;
 
@@ -592,7 +592,7 @@ impl NodeRpcClient for MockRpcApi {
         let mock_chain = self.mock_chain.read();
         // The node reports an internal error if the merged code exceeds the limits of a patch.
         let to_patch = |forests: &[&MastForest]| {
-            merge_code_forests(forests.iter().copied()).map_err(|err| RpcError::RequestError {
+            merge_code_forests(forests).map_err(|err| RpcError::RequestError {
                 endpoint: RpcEndpoint::SyncCodeRegistry,
                 error_kind: crate::rpc::GrpcError::Internal,
                 endpoint_error: None,
@@ -1277,6 +1277,19 @@ impl NodeRpcClient for MockRpcApi {
 
 // HELPERS
 // ================================================================================================
+
+/// Merges MAST forests into one code patch, as the node does.
+///
+/// A merged forest can hold a procedure digest more than once, and a patch cannot. The extraction
+/// keeps one node for each digest.
+fn merge_code_forests(forests: &[&MastForest]) -> Result<BlockCodePatch, CodePatchError> {
+    let (forest, _) =
+        MastForest::merge(forests.iter().copied()).map_err(CodePatchError::MastForestMerge)?;
+    let (forest, _) = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())
+        .and_then(|selected| selected.to_mast_forest_with_externals())
+        .map_err(CodePatchError::MastForestMerge)?;
+    BlockCodePatch::new(Arc::new(forest))
+}
 
 /// Returns `code` with the procedure bodies from the code registry of the chain, as the node does.
 ///

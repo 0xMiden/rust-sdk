@@ -247,6 +247,7 @@ impl MockV2Service {
                         ("SyncTransactions", "account_id", 1000),
                         ("GetTransactionsById", "transaction_id", 1000),
                         ("GetCodeWitnesses", "procedure_root", 2),
+                        ("GetAccountVaultWitnesses", "vault_asset", 64),
                     ] {
                         endpoints.insert(
                             endpoint.into(),

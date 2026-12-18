@@ -39,6 +39,7 @@ use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1, v2};
 
 mod api_client;
 mod retry;
+mod sync;
 
 use api_client::api_client_wrapper::ApiClient;
 
@@ -387,12 +388,13 @@ impl GrpcClient {
         )
         .await?;
         rpc_api
-            .status(proto::node::v1::StatusRequest {})
+            .v2
+            .status(proto::node::v2::StatusRequest {})
             .await
             .map_err(|status| {
-                self.rpc_error_from_status(ApiVersion::V1, RpcEndpoint::Status, status)
+                self.rpc_error_from_status(ApiVersion::V2, RpcEndpoint::Status, status)
             })
-            .map(tonic::Response::into_inner)
+            .map(|response| proto::node::v1::StatusResponse::from(response.into_inner()))
             .and_then(RpcStatusInfo::try_from)
     }
 
@@ -459,7 +461,7 @@ impl NodeRpcClient for GrpcClient {
     async fn get_transaction_encryption_key(
         &self,
     ) -> Result<AttestedTransactionEncryptionKey, RpcError> {
-        self.call(v1::GetTransactionEncryptionKey).await
+        self.call(v2::GetTransactionEncryptionKey).await
     }
 
     async fn submit_proven_transaction(
@@ -467,7 +469,7 @@ impl NodeRpcClient for GrpcClient {
         proven_transaction: &ProvenTransaction,
         sealed_transaction_inputs: SealedTransactionInputs,
     ) -> Result<BlockNumber, RpcError> {
-        self.call(v1::SubmitProvenTx {
+        self.call(v2::SubmitProvenTx {
             transaction: proven_transaction,
             sealed_transaction_inputs,
         })
@@ -480,7 +482,7 @@ impl NodeRpcClient for GrpcClient {
         proposed_batch: &ProposedBatch,
         sealed_transaction_inputs: Vec<SealedTransactionInputs>,
     ) -> Result<BlockNumber, RpcError> {
-        self.call(v1::SubmitProvenTxBatch {
+        self.call(v2::SubmitProvenTxBatch {
             proven_batch,
             proposed_batch,
             sealed_transaction_inputs,
@@ -494,7 +496,7 @@ impl NodeRpcClient for GrpcClient {
         include_mmr_proof: bool,
     ) -> Result<(BlockHeader, Option<MmrProof>), RpcError> {
         let response = self
-            .call(v1::GetBlockHeaderByNumber {
+            .call(v2::GetBlockHeaderByNumber {
                 block_num,
                 include_mmr_proof,
                 include_protocol_config: false,
@@ -506,7 +508,7 @@ impl NodeRpcClient for GrpcClient {
 
     async fn get_genesis_block_header(&self) -> Result<(BlockHeader, ProtocolConfig), RpcError> {
         let response = self
-            .call(v1::GetBlockHeaderByNumber {
+            .call(v2::GetBlockHeaderByNumber {
                 block_num: Some(BlockNumber::GENESIS),
                 include_mmr_proof: false,
                 include_protocol_config: true,
@@ -524,18 +526,18 @@ impl NodeRpcClient for GrpcClient {
         &self,
         block_from: BlockNumber,
     ) -> Result<RpcStream<SubscribedBlock>, RpcError> {
-        self.subscribe(v1::BlockSubscription::new(block_from)).await
+        self.subscribe(v2::BlockSubscription::new(block_from)).await
     }
 
     async fn subscribe_proofs(
         &self,
         block_from: BlockNumber,
     ) -> Result<RpcStream<SubscribedProof>, RpcError> {
-        self.subscribe(v1::ProofSubscription::new(block_from)).await
+        self.subscribe(v2::ProofSubscription::new(block_from)).await
     }
 
     async fn get_notes_by_id(&self, note_ids: &[NoteId]) -> Result<Vec<FetchedNote>, RpcError> {
-        self.call(v1::GetNotesById { note_ids }).await
+        self.call(v2::GetNotesById { note_ids }).await
     }
 
     async fn sync_chain_mmr(
@@ -543,7 +545,15 @@ impl NodeRpcClient for GrpcClient {
         current_block_height: BlockNumber,
         upper_bound: SyncTarget,
     ) -> Result<ChainMmrInfo, RpcError> {
-        self.call(v1::SyncChainMmr { current_block_height, upper_bound }).await
+        let response = self
+            .call(v2::SyncChainMmr {
+                current_block_height,
+                upper_bound,
+                target_block_num: None,
+            })
+            .await?;
+
+        Ok(response.checkpoint)
     }
 
     /// Sends a `GetAccount` request to the Miden node, and extracts the [`AccountProof`] from the
@@ -586,7 +596,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         note_tags: &BTreeSet<NoteTag>,
     ) -> Result<Vec<SyncNotesBlock>, RpcError> {
-        self.call(v1::SyncNotes { block_from, block_to, note_tags }).await
+        self.sync_notes_v2(block_from, block_to, note_tags).await
     }
 
     async fn sync_nullifiers(
@@ -595,7 +605,7 @@ impl NodeRpcClient for GrpcClient {
         block_from: BlockNumber,
         block_to: BlockNumber,
     ) -> Result<Vec<NullifierUpdate>, RpcError> {
-        self.call(v1::SyncNullifiers { prefixes, block_from, block_to }).await
+        self.sync_nullifiers_v2(prefixes, block_from, block_to).await
     }
 
     async fn get_block_by_number(
@@ -603,11 +613,11 @@ impl NodeRpcClient for GrpcClient {
         block_num: BlockNumber,
         include_proof: bool,
     ) -> Result<(SignedBlock, Option<ExecutionProof>), RpcError> {
-        self.call(v1::GetBlockByNumber { block_num, include_proof }).await
+        self.call(v2::GetBlockByNumber { block_num, include_proof }).await
     }
 
     async fn get_note_script_by_root(&self, root: Word) -> Result<Option<NoteScript>, RpcError> {
-        self.call(v1::GetNoteScriptByRoot { root }).await
+        self.call(v2::GetNoteScriptByRoot { root }).await
     }
 
     async fn get_transaction_logs(
@@ -624,7 +634,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_id: AccountId,
     ) -> Result<StorageMapInfo, RpcError> {
-        self.call(v1::SyncAccountStorageMaps { block_from, block_to, account_id }).await
+        self.sync_storage_maps_v2(block_from, block_to, account_id).await
     }
 
     async fn sync_account_vault(
@@ -633,7 +643,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_id: AccountId,
     ) -> Result<AccountVaultInfo, RpcError> {
-        self.call(v1::SyncAccountVault { block_from, block_to, account_id }).await
+        self.sync_account_vault_v2(block_from, block_to, account_id).await
     }
 
     async fn sync_transactions(
@@ -642,7 +652,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_ids: Vec<AccountId>,
     ) -> Result<Vec<TransactionRecord>, RpcError> {
-        self.call(v1::SyncTransactions { block_from, block_to, account_ids }).await
+        self.sync_transactions_v2(block_from, block_to, &account_ids).await
     }
 
     async fn get_network_id(&self) -> Result<NetworkId, RpcError> {
@@ -656,7 +666,21 @@ impl NodeRpcClient for GrpcClient {
             return Ok(limits);
         }
 
-        let limits = self.call(v1::GetLimits).await?;
+        let v2::LimitsResponse {
+            note_ids_limit,
+            note_tags_limit,
+            nullifiers_limit,
+            account_ids_limit,
+            vault_assets_limit,
+            ..
+        } = self.get_v2_limits().await?;
+        let limits = RpcLimits {
+            note_ids_limit,
+            nullifiers_limit,
+            account_ids_limit,
+            note_tags_limit,
+            vault_assets_limit,
+        };
 
         // Cache fetched values
         self.limits.write().replace(limits);
@@ -679,7 +703,7 @@ impl NodeRpcClient for GrpcClient {
         &self,
         note_id: NoteId,
     ) -> Result<NetworkNoteStatusInfo, RpcError> {
-        self.call(v1::GetNetworkNoteStatus { note_id }).await
+        self.call(v2::GetNetworkNoteStatus { note_id }).await
     }
 }
 

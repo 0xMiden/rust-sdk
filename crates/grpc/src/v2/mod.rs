@@ -4,6 +4,11 @@
 //! serve it answers each call with an `Unimplemented` status.
 
 mod block_subscription;
+mod get_account;
+mod get_account_infos;
+mod get_account_storage_witnesses;
+mod get_account_vault_witnesses;
+mod get_account_witnesses;
 mod get_block_by_number;
 mod get_block_header_by_number;
 mod get_code_witnesses;
@@ -27,6 +32,11 @@ mod sync_range;
 mod sync_transactions;
 
 pub use block_subscription::BlockSubscription;
+pub use get_account::GetAccount;
+pub use get_account_infos::{AccountHeaders, AccountInfo, GetAccountInfos};
+pub use get_account_storage_witnesses::GetAccountStorageWitnesses;
+pub use get_account_vault_witnesses::GetAccountVaultWitnesses;
+pub use get_account_witnesses::GetAccountWitnesses;
 pub use get_block_by_number::GetBlockByNumber;
 pub use get_block_header_by_number::GetBlockHeaderByNumber;
 pub use get_code_witnesses::GetCodeWitnesses;

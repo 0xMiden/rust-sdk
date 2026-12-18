@@ -107,6 +107,10 @@ pub(crate) fn parse_node_error(
         )),
         // These endpoints have no typed v1 errors.
         RpcEndpoint::Status
+        | RpcEndpoint::GetAccountInfos
+        | RpcEndpoint::GetAccountStorageWitnesses
+        | RpcEndpoint::GetAccountVaultWitnesses
+        | RpcEndpoint::GetAccountWitnesses
         | RpcEndpoint::GetTransactionsById
         | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::SyncCodeRegistry
@@ -134,6 +138,10 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
         MissingTarget,
     };
     use RpcEndpoint::{
+        GetAccountInfos,
+        GetAccountStorageWitnesses,
+        GetAccountVaultWitnesses,
+        GetAccountWitnesses,
         GetBlockByNumber,
         GetBlockHeaderByNumber,
         GetCodeWitnesses,
@@ -160,6 +168,13 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
             let field = info.metadata.get("field").map(String::as_str);
             parse_v2_submission_error(reason, field, status.message())?.into()
         },
+        (
+            GetAccountInfos
+            | GetAccountStorageWitnesses
+            | GetAccountVaultWitnesses
+            | GetAccountWitnesses,
+            reason,
+        ) => parse_v2_account_error(reason)?.into(),
         (GetCodeWitnesses, InternalError) => GetCodeWitnessesError::Internal.into(),
         (GetCodeWitnesses, CodeTreeRootUnavailable) => {
             GetCodeWitnessesError::CodeTreeRootUnavailable.into()
@@ -195,6 +210,20 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
             SyncAccountStorageMapsError::HistoryUnavailable.into()
         },
         (SyncStorageMaps, AccountNotPublic) => SyncAccountStorageMapsError::AccountNotPublic.into(),
+        _ => return None,
+    })
+}
+
+/// Returns the account error for a reason that the `v2` account endpoints report.
+fn parse_v2_account_error(reason: ErrorReason) -> Option<GetAccountError> {
+    Some(match reason {
+        ErrorReason::InternalError => GetAccountError::Internal,
+        ErrorReason::AccountNotFound => GetAccountError::AccountNotFound,
+        ErrorReason::AccountNotPublic => GetAccountError::AccountNotPublic,
+        ErrorReason::FutureTarget => GetAccountError::UnknownBlock,
+        ErrorReason::HistoryUnavailable => GetAccountError::BlockPruned,
+        ErrorReason::StorageSlotNotFound => GetAccountError::StorageSlotNotFound,
+        ErrorReason::StorageSlotNotMap => GetAccountError::StorageSlotNotMap,
         _ => return None,
     })
 }
@@ -254,6 +283,10 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::GetNotesById
         | RpcEndpoint::GetNoteScriptByRoot
         | RpcEndpoint::GetAccount
+        | RpcEndpoint::GetAccountInfos
+        | RpcEndpoint::GetAccountStorageWitnesses
+        | RpcEndpoint::GetAccountVaultWitnesses
+        | RpcEndpoint::GetAccountWitnesses
         | RpcEndpoint::SyncChainMmr
         | RpcEndpoint::Status
         | RpcEndpoint::GetCodeWitnesses

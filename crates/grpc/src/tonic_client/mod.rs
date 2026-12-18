@@ -561,7 +561,7 @@ impl NodeRpcClient for GrpcClient {
         &self,
         request: GetAccountRequest,
     ) -> Result<(BlockNumber, AccountProof), RpcError> {
-        self.call(v1::GetAccount { request }).await
+        self.call(v2::GetAccount { request }).await
     }
 
     async fn register_account(

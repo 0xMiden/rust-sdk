@@ -26,9 +26,11 @@ use miden_protocol::account::{
     StorageSlotName,
     StorageSlotType,
 };
-use miden_protocol::assembly::mast::{ExternalNodeBuilder, MastForest};
+use miden_protocol::assembly::mast::{ExternalNodeBuilder, MastForest, MastNode, MastNodeId};
 use miden_protocol::asset::{Asset, AssetId, PartialVault};
 use miden_protocol::block::BlockNumber;
+use miden_protocol::utils::IndexVec;
+use miden_protocol::vm::AdviceMap;
 
 use super::{
     AccountContents,
@@ -332,13 +334,16 @@ fn account_code_from_roots(procedure_roots: &[Word]) -> Result<AccountCode, RpcE
         RpcError::InvalidResponse(format!("invalid account code: {err}"))
     };
 
-    let mut mast = MastForest::new();
+    let mut nodes: IndexVec<MastNodeId, MastNode> = IndexVec::new();
+    let mut roots = Vec::with_capacity(procedure_roots.len());
     for root in procedure_roots {
-        let node_id = ExternalNodeBuilder::new(*root)
-            .add_to_forest(&mut mast)
+        let node_id = nodes
+            .push(ExternalNodeBuilder::new(*root).build().into())
             .map_err(|err| invalid_code(&err))?;
-        mast.make_root(node_id);
+        roots.push(node_id);
     }
+    let mast = MastForest::from_raw_parts(nodes, roots, AdviceMap::default())
+        .map_err(|err| invalid_code(&err))?;
     let procedures = procedure_roots.iter().copied().map(AccountProcedureRoot::from_raw).collect();
 
     AccountCode::from_parts(Arc::new(mast), procedures).map_err(|err| invalid_code(&err))
@@ -360,6 +365,7 @@ fn account_not_found() -> RpcError {
 #[cfg(test)]
 mod tests {
     use miden_protocol::account::AccountCode;
+    use miden_protocol::utils::serde::{Deserializable, Serializable};
 
     use super::account_code_from_roots;
 
@@ -372,5 +378,7 @@ mod tests {
 
         assert_eq!(code.commitment(), full_code.commitment());
         assert!(code.mast().local_procedure_digests().next().is_none());
+        // The store writes the code as bytes.
+        assert_eq!(AccountCode::read_from_bytes(&code.to_bytes()).unwrap(), code);
     }
 }

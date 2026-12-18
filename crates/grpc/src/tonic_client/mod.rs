@@ -553,7 +553,16 @@ impl NodeRpcClient for GrpcClient {
     }
 
     async fn get_notes_by_id(&self, note_ids: &[NoteId]) -> Result<Vec<FetchedNote>, RpcError> {
-        self.call(v2::GetNotesById { note_ids }).await
+        if note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let limits = self.get_v2_limits().await?;
+        let mut notes = Vec::with_capacity(note_ids.len());
+        for chunk in note_ids.chunks(limits.note_ids_limit as usize) {
+            notes.extend(self.call(v2::GetNotesById { note_ids: chunk }).await?);
+        }
+        Ok(notes)
     }
 
     async fn sync_chain_mmr(

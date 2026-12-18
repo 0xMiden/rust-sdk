@@ -598,7 +598,7 @@ impl TestClient {
         account_id: AccountId,
         tx_request: TransactionRequest,
     ) -> Result<()> {
-        let transaction_id = self.submit_new_transaction(account_id, tx_request).await?;
+        let transaction_id = Box::pin(self.submit_new_transaction(account_id, tx_request)).await?;
         self.wait_for_tx(transaction_id).await?;
         Ok(())
     }
@@ -794,7 +794,7 @@ impl TestClient {
         );
         let tx_request =
             TransactionRequestBuilder::new().build_consume_notes(input_notes.to_vec())?;
-        Ok(self.submit_new_transaction(account_id, tx_request).await?)
+        Ok(Box::pin(self.submit_new_transaction(account_id, tx_request)).await?)
     }
 
     /// Consumes `input_notes` with `account_id` and waits for the transaction to commit.

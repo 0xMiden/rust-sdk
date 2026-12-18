@@ -605,18 +605,30 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
     // A block below the chain tip shows that the node does not select the block.
     let target = chain_tip.parent().unwrap_or(chain_tip);
 
-    let sync = |target_block_num| {
+    let sync = |current_block_height, target_block_num| {
         grpc.call(v2::SyncChainMmr {
-            current_block_height: BlockNumber::GENESIS,
+            current_block_height,
             upper_bound: SyncTarget::CommittedChainTip,
             target_block_num,
         })
     };
 
-    let info = sync(Some(target)).await?;
-    assert_eq!(info.block_from, BlockNumber::GENESIS);
-    assert_eq!(info.block_to, target);
-    assert!(info.protocol_config.is_some(), "a sync from genesis returns the configuration");
+    // A validator change can end a checkpoint before the target.
+    let mut current = BlockNumber::GENESIS;
+    let info = loop {
+        let response = sync(current, Some(target)).await?;
+        assert!(response.chain_tip >= target);
+        let info = response.checkpoint;
+        assert_eq!(info.block_from, current);
+        if current == BlockNumber::GENESIS {
+            assert!(info.protocol_config.is_some());
+        }
+        if info.block_to == target {
+            break info;
+        }
+        assert!(current < info.block_to && info.block_to < target);
+        current = info.block_to;
+    };
 
     let (expected_header, _) = grpc.get_block_header_by_number(Some(target), false).await?;
     assert_eq!(info.block_header.commitment(), expected_header.commitment());
@@ -642,13 +654,13 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
         .context("block subscription stream ended before returning the target block")??;
     assert_eq!(first_block.block.header().commitment(), expected_header.commitment());
 
-    // Without an explicit block, the node syncs up to the chain tip.
-    let info = sync(None).await?;
-    assert!(info.block_to >= chain_tip);
+    let response = sync(BlockNumber::GENESIS, None).await?;
+    assert!(response.chain_tip >= chain_tip);
+    assert!(response.checkpoint.block_to <= response.chain_tip);
 
-    let above_tip = BlockNumber::from(info.block_to.as_u32() + 1_000_000);
+    let above_tip = BlockNumber::from(response.chain_tip.as_u32() + 1_000_000);
     assert_matches!(
-        sync(Some(above_tip)).await.map(|_| ()),
+        sync(BlockNumber::GENESIS, Some(above_tip)).await.map(|_| ()),
         Err(RpcError::RequestError { error_kind: GrpcError::OutOfRange, .. })
     );
 
@@ -659,6 +671,7 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
     assert_eq!(limits.nullifiers_limit, v1_limits.nullifiers_limit);
     assert_eq!(limits.account_ids_limit, v1_limits.account_ids_limit);
     assert!(limits.transaction_ids_limit > 0);
+    assert!(limits.procedure_roots_limit > 0);
 
     Ok(())
 }

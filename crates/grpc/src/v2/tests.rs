@@ -20,8 +20,16 @@ use miden_client_core::rpc::domain::transaction::TransactionRecord;
 use miden_client_core::rpc::{NodeRpcClient, RpcEndpoint};
 use miden_protocol::account::{AccountId, StorageMapKey, StorageSlotName};
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockBody, BlockHeader, BlockNumber, BlockSignatures, SignedBlock};
+use miden_protocol::block::code_tree::{CodeTree, PartialCodeTree};
+use miden_protocol::block::{
+    BlockBody,
+    BlockCodePatch,
+    BlockHeader,
+    BlockNumber,
+    BlockSignatures,
+    SignedBlock,
+};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::{MerklePath, SparseMerklePath};
 use miden_protocol::note::{
     NoteAttachments,
@@ -45,6 +53,7 @@ use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionId,
 };
@@ -56,6 +65,7 @@ use tonic::codegen::{Service, http};
 use tonic::server::{Grpc, ServerStreamingService, UnaryService};
 use tonic::{Code, Request, Response, Status};
 use tonic_prost::ProstCodec;
+use tonic_types::{ErrorDetails, StatusExt};
 
 use super::{
     AccountVaultUpdate,
@@ -63,6 +73,7 @@ use super::{
     BlockSubscription,
     GetBlockByNumber,
     GetBlockHeaderByNumber,
+    GetCodeWitnesses,
     GetNoteScriptByRoot,
     GetNotesById,
     GetTransactionsById,
@@ -80,6 +91,7 @@ use super::{
     SyncRange,
     SyncTransactions,
 };
+use crate::generated::node::v2::ErrorReason;
 use crate::{Endpoint, GrpcClient, RpcMethod, RpcStreamMethod, generated as proto};
 
 // FIXTURES
@@ -104,6 +116,7 @@ fn signed_block(block_num: u32) -> SignedBlock {
         Vec::new(),
         vec![OrderedTransactionHeaders::new_unchecked(Vec::new())],
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).expect("no signatures is a valid set");
 
@@ -233,6 +246,7 @@ impl MockV2Service {
                         ("SyncNullifiers", "nullifier_prefix", 1000),
                         ("SyncTransactions", "account_id", 1000),
                         ("GetTransactionsById", "transaction_id", 1000),
+                        ("GetCodeWitnesses", "procedure_root", 2),
                     ] {
                         endpoints.insert(
                             endpoint.into(),
@@ -270,6 +284,12 @@ impl MockV2Service {
         .await
     }
 
+    fn range_error(reason: ErrorReason) -> Status {
+        let details =
+            ErrorDetails::with_error_info(reason.as_str_name(), "miden.node.v2.NodeService", []);
+        Status::with_error_details(Code::OutOfRange, "out of range", details)
+    }
+
     async fn handle_sync_nullifiers(req: http::Request<Body>) -> http::Response<Body> {
         let mut grpc = Grpc::new(ProstCodec::<
             proto::node::v2::SyncNullifiersResponse,
@@ -279,11 +299,7 @@ impl MockV2Service {
             StreamFn(|req: Request<proto::node::v2::SyncNullifiersRequest>| async move {
                 let req = req.into_inner();
                 if req.range.as_ref().is_some_and(|r| r.to_block_inclusive > 100) {
-                    return Err(Status::with_details(
-                        Code::InvalidArgument,
-                        "target above tip",
-                        vec![3u8].into(),
-                    ));
+                    return Err(Self::range_error(ErrorReason::FutureTarget));
                 }
                 let update = nullifier_update(0xabcd, 5);
                 let stream: VecItemStream<proto::node::v2::SyncNullifiersResponse> =
@@ -300,8 +316,7 @@ impl MockV2Service {
 
     async fn handle_stream_error<Req, Resp>(
         req: http::Request<Body>,
-        code: u8,
-        message: String,
+        reason: ErrorReason,
     ) -> http::Response<Body>
     where
         Req: prost::Message + Default + Send + 'static,
@@ -309,15 +324,8 @@ impl MockV2Service {
     {
         let mut grpc = Grpc::new(ProstCodec::<Resp, Req>::default());
         grpc.server_streaming(
-            StreamFn(move |_req: Request<Req>| {
-                let message = message.clone();
-                async move {
-                    Err::<Response<VecItemStream<Resp>>, _>(Status::with_details(
-                        Code::InvalidArgument,
-                        message,
-                        vec![code].into(),
-                    ))
-                }
+            StreamFn(move |_req: Request<Req>| async move {
+                Err::<Response<VecItemStream<Resp>>, _>(Self::range_error(reason))
             }),
             req,
         )
@@ -358,14 +366,14 @@ impl Service<http::Request<Body>> for MockV2Service {
                 Ok(Self::handle_stream_error::<
                     proto::node::v2::SyncAccountVaultRequest,
                     proto::node::v2::SyncAccountVaultResponse,
-                >(req, 4, "pruned".to_owned())
+                >(req, ErrorReason::HistoryUnavailable)
                 .await)
             }),
             "/miden.node.v2.NodeService/GetTransactionsById" => Box::pin(async move {
                 Ok(Self::handle_stream_error::<
                     proto::node::v2::GetTransactionsByIdRequest,
                     proto::node::v2::GetTransactionsByIdResponse,
-                >(req, 3, "target above tip".to_owned())
+                >(req, ErrorReason::FutureTarget)
                 .await)
             }),
             _ => Box::pin(async move {
@@ -629,7 +637,7 @@ fn transaction_record(
             InputNotes::new_unchecked(vec![]),
             vec![],
             Word::empty(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .unwrap(),
         vec![],
@@ -941,7 +949,7 @@ fn get_transactions_by_id_validates_ids_duplicates_and_target() {
 }
 
 #[tokio::test]
-async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
+async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_reasons() {
     let (endpoint, _state, server) = start_mock_v2_server(100).await;
     let client = GrpcClient::new(&endpoint, 5_000);
 
@@ -957,7 +965,6 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
     assert_eq!(item, nullifier_update(0xabcd, 5));
     assert!(stream.next().await.is_none());
 
-    // Error code 3 on v2 SyncNullifiers parses as FutureBlock (not v1's DeserializationFailed).
     let err = client
         .subscribe(SyncNullifiers::new(
             SyncRange::new(None, BlockNumber::from(200u32)),
@@ -971,7 +978,7 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
             err,
             RpcError::RequestError {
                 endpoint: RpcEndpoint::SyncNullifiers,
-                error_kind: GrpcError::InvalidArgument,
+                error_kind: GrpcError::OutOfRange,
                 endpoint_error: Some(EndpointError::SyncNullifiers(
                     SyncNullifiersError::FutureBlock
                 )),
@@ -981,7 +988,6 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
         "got {err:?}"
     );
 
-    // Error code 4 on v2 SyncAccountVault parses as HistoryUnavailable.
     let err = client
         .subscribe(SyncAccountVault::new(
             SyncRange::new(None, BlockNumber::from(10u32)),
@@ -995,7 +1001,7 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
             err,
             RpcError::RequestError {
                 endpoint: RpcEndpoint::SyncAccountVault,
-                error_kind: GrpcError::InvalidArgument,
+                error_kind: GrpcError::OutOfRange,
                 endpoint_error: Some(EndpointError::SyncAccountVault(
                     SyncAccountVaultError::HistoryUnavailable
                 )),
@@ -1005,7 +1011,6 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
         "got {err:?}"
     );
 
-    // Error code 3 on v2 GetTransactionsById parses as FutureTarget.
     let err = client
         .subscribe(GetTransactionsById::new(
             BlockNumber::from(200u32),
@@ -1019,7 +1024,7 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
             err,
             RpcError::RequestError {
                 endpoint: RpcEndpoint::GetTransactionsById,
-                error_kind: GrpcError::InvalidArgument,
+                error_kind: GrpcError::OutOfRange,
                 endpoint_error: Some(EndpointError::GetTransactionsById(
                     GetTransactionsByIdError::FutureTarget
                 )),
@@ -1030,4 +1035,31 @@ async fn v2_streaming_endpoints_decode_items_and_parse_v2_error_codes() {
     );
 
     server.abort();
+}
+
+#[test]
+fn code_witnesses_must_cover_each_request_at_the_given_root() {
+    let present = ProcedureRoot::mock(0);
+    let absent = ProcedureRoot::mock(1);
+    let untracked = ProcedureRoot::mock(2);
+    let tree = CodeTree::with_entries([present, untracked]).unwrap();
+    let partial =
+        PartialCodeTree::with_witnesses([tree.open(&present), tree.open(&absent)]).unwrap();
+    let request = GetCodeWitnesses {
+        code_tree_root: tree.root(),
+        procedure_roots: &[present, absent],
+    };
+    request.validate(&partial).unwrap();
+
+    let incomplete = GetCodeWitnesses {
+        procedure_roots: &[present, untracked],
+        ..request
+    };
+    assert!(matches!(incomplete.validate(&partial), Err(RpcError::InvalidResponse(_))));
+
+    let wrong_root = GetCodeWitnesses {
+        code_tree_root: CodeTree::with_entries([present]).unwrap().root(),
+        ..request
+    };
+    assert!(matches!(wrong_root.validate(&partial), Err(RpcError::InvalidResponse(_))));
 }

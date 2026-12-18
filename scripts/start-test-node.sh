@@ -83,37 +83,30 @@ ACCOUNT_ALLOWLIST="${MIDEN_ACCOUNT_ALLOWLIST:-0}"
 NODE_BINS=(miden-validator miden-node miden-ntx-builder miden-remote-prover miden-funding-service
     miden-note-transport miden-genesis)
 
-# Resolve the node source from Cargo.lock. By default, install the crates.io version that
-# Cargo.lock locks for `miden-node-proto-build`. A git pin of the node in Cargo.lock takes
-# precedence.
-#
-# Read the source from the proto builder package so fork pins also select the matching node.
+# Follow the locked Git revision for forks and development builds. For a published proto builder,
+# use the matching release tag because the node may not publish all binaries to crates.io.
 SRC_LINE="$(awk '/^name = "miden-node-proto-build"$/ { package = 1; next } package && /^source = / { print; exit } package && /^\[\[package\]\]/ { exit }' "$ROOT/Cargo.lock")"
-case "$SRC_LINE" in
-    'source = "git+'*) ;;
-    *) SRC_LINE="" ;;
-esac
-if [ -n "$SRC_LINE" ]; then
-    NODE_SOURCE="git"
+if [[ "$SRC_LINE" == 'source = "git+'* ]]; then
     SRC="${SRC_LINE#*\"git+}"; SRC="${SRC%\"}"
     NODE_REV="${SRC##*#}"
     NODE_URL="${SRC%%#*}"; NODE_URL="${NODE_URL%%\?*}"
-    NODE_DESC="$NODE_URL @ $NODE_REV"
+    NODE_REF=(--rev "$NODE_REV")
+    NODE_MARKER="#$NODE_REV)"
 else
-    NODE_SOURCE="registry"
     NODE_VERSION="$(awk -F'"' '/^name = "miden-node-proto-build"$/ { getline; print $2; exit }' "$ROOT/Cargo.lock")"
     [ -n "$NODE_VERSION" ] || {
         echo "error: no 0xMiden node git source and no miden-node-proto-build version in Cargo.lock" >&2
         exit 1
     }
     NODE_REV="v$NODE_VERSION"
-    NODE_DESC="crates.io @ $NODE_VERSION"
+    NODE_URL="https://github.com/0xMiden/node"
+    NODE_REF=(--tag "$NODE_REV")
+    NODE_MARKER="git+$NODE_URL?tag=$NODE_REV#"
 fi
+NODE_DESC="$NODE_URL @ $NODE_REV"
 
-# CI keys its cache of the installed binaries on this. It covers the set of binaries as well as the
-# source. A binary added to NODE_BINS with an unchanged source otherwise hits a cache entry that
-# does not contain it, and CI never refreshes that entry because it saves only on a miss.
-NODE_CACHE_KEY="$NODE_REV-bins.$(printf '%s\n' "${NODE_BINS[@]}" | cksum | cut -d' ' -f1)"
+# CI saves binaries only on a cache miss. Include the source and all binary names in the key.
+NODE_CACHE_KEY="$NODE_REV-bins.$(printf '%s\n' "$NODE_URL" "${NODE_REF[@]}" "${NODE_BINS[@]}" | cksum | cut -d' ' -f1)"
 
 if [ "$MODE" = "print-rev" ]; then
     echo "$NODE_CACHE_KEY"
@@ -127,11 +120,7 @@ node_binaries_installed() {
     # `.crates.toml` records each install as `"<bin> <version> (<source>)"`.
     for bin in "${NODE_BINS[@]}"; do
         [ -x "$BIN/$bin" ] || return 1
-        if [ "$NODE_SOURCE" = "git" ]; then
-            grep -F "\"$bin " "$metadata" | grep -Fq "#$NODE_REV)" || return 1
-        else
-            grep -Fq "\"$bin $NODE_VERSION (registry+" "$metadata" || return 1
-        fi
+        grep -F "\"$bin " "$metadata" | grep -Fq "$NODE_MARKER" || return 1
     done
 }
 
@@ -139,20 +128,11 @@ if node_binaries_installed; then
     echo "==> using cached node binaries ($NODE_DESC)"
 else
     echo "==> installing node binaries ($NODE_DESC)"
-    INSTALL_SPECS=("${NODE_BINS[@]}")
-    if [ "$NODE_SOURCE" = "git" ]; then
-        INSTALL_FLAGS=(--git "$NODE_URL" --rev "$NODE_REV")
-    else
-        INSTALL_FLAGS=()
-        INSTALL_SPECS=()
-        for bin in "${NODE_BINS[@]}"; do INSTALL_SPECS+=("$bin@$NODE_VERSION"); done
-    fi
     # Override the profile to drop debug info and strip symbols to reduce the size
     CARGO_PROFILE_RELEASE_DEBUG=false \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
         cargo install --locked --root "$CACHE/install" --target-dir "$BUILD" \
-        ${INSTALL_FLAGS[@]+"${INSTALL_FLAGS[@]}"} \
-        "${INSTALL_SPECS[@]}"
+        --git "$NODE_URL" "${NODE_REF[@]}" "${NODE_BINS[@]}"
 fi
 
 if [ "$MODE" = "install-only" ]; then

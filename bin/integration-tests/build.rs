@@ -3,8 +3,8 @@
 //! This build script automatically discovers integration test functions and generates:
 //! `#[tokio::test]` wrappers in `OUT_DIR/integration_tests.rs`, one per discovered test.
 //!
-//! The generated files are included via `include!()` macro to keep them out of the source tree.
-//! Test functions are discovered by looking for functions named `test_*`.
+//! The generated files are included via `include!()` macro to keep them out of the source tree. The
+//! generated wrappers copy the `#[ignore]` attribute from each `test_*` function.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -82,6 +82,7 @@ struct TestCaseInfo {
     /// Module path relative to `tests` (e.g., "agglayer::ger")
     module_path: String,
     function_name: String,
+    ignore_attribute: Option<String>,
 }
 
 // HELPERS
@@ -134,16 +135,26 @@ fn collect_test_cases_from_file(file_path: &Path) -> Vec<TestCaseInfo> {
         Err(_) => return test_cases,
     };
 
+    let mut ignore_attribute = None;
     for line in content.lines() {
         let trimmed = line.trim();
 
-        // Look for function definitions that start with test_
+        if trimmed == "#[ignore]" || trimmed.starts_with("#[ignore = ") {
+            ignore_attribute = Some(trimmed.to_owned());
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+            continue;
+        }
+
         if let Some(function_name) = parse_test_function_name(trimmed) {
             test_cases.push(TestCaseInfo {
                 module_path: module_path.clone(),
                 function_name,
+                ignore_attribute,
             });
         }
+        ignore_attribute = None;
     }
 
     test_cases
@@ -287,6 +298,10 @@ fn generate_integration_tests(test_cases: &[TestCaseInfo]) -> String {
             .replace("{ORIGINAL_FUNCTION_NAME}", &test_case.function_name)
             .replace("{TEST_FUNCTION_NAME}", &test_fn_name);
 
+        if let Some(attribute) = &test_case.ignore_attribute {
+            result.push_str(attribute);
+            result.push('\n');
+        }
         result.push_str(&test_wrapper);
         result.push_str("\n\n");
     }

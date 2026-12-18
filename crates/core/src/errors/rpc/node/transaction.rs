@@ -32,6 +32,39 @@ pub enum AddTransactionError {
     /// Transaction authentication failed against the current state
     #[error("failed to authenticate transaction: {message}")]
     AuthenticationFailed { message: String },
+    /// The code patch exceeds the size limit of the node.
+    #[error("transaction code patch is too large: {message}")]
+    CodePatchTooLarge { message: String },
+    /// The node rejects code upgrades on existing public accounts.
+    #[error("the node does not support public account code upgrades")]
+    CodeUpgradeUnsupported,
+    /// The node rejected the code patch. The patch exceeds the size limit of the node, or it
+    /// upgrades the code of an existing public account. The `v2` API does not report which.
+    #[error("the node rejected the transaction code patch")]
+    InvalidCodePatch,
+    /// A submitted transaction is already in the mempool. For a batch, this does not mean that the
+    /// mempool holds every transaction of the batch.
+    #[error("a submitted transaction is already pending")]
+    AlreadyPending,
+    /// The node does not hold the key that sealed the transaction inputs.
+    #[error("transaction inputs were sealed with an encryption key the node does not hold")]
+    EncryptionKeyUnavailable,
+    /// The proof of the transaction or batch is not valid.
+    #[error("the proof of the submission is not valid")]
+    InvalidProof,
+    /// The sealed transaction inputs are missing or empty.
+    #[error("the submission does not contain valid sealed transaction inputs")]
+    InvalidSealedInputs,
+    /// The node does not accept submissions from the account.
+    #[error("the account is not authorized to submit transactions: {message}")]
+    NotAuthorized { message: String },
+    /// The node does not have the reference block of the submission.
+    #[error("the node does not have the reference block of the submission")]
+    ReferenceBlockNotFound,
+    /// The reference block commitment of the submission is not the commitment that the node has for
+    /// that block.
+    #[error("the reference block commitment does not match the chain of the node")]
+    ReferenceCommitmentMismatch,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]
@@ -50,6 +83,8 @@ impl AddTransactionError {
             6 => Self::InvalidFeeAsset,
             7 => Self::BatchIdMismatch,
             8 => Self::AuthenticationFailed { message: String::from(message) },
+            9 => Self::CodePatchTooLarge { message: String::from(message) },
+            10 => Self::CodeUpgradeUnsupported,
             _ => Self::Unknown { code, message: String::from(message) },
         }
     }
@@ -91,35 +126,13 @@ impl GetTransactionLogsError {
 // GET TRANSACTIONS BY ID ERROR
 // ================================================================================================
 
-// Error codes match `GetTransactionsByIdErrorCode` in
-// `miden-node/crates/rpc/src/server/api/error_codes.rs`.
+/// Errors from the v2 transaction lookup stream.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GetTransactionsByIdError {
-    /// Internal server error (code 0).
     #[error("internal server error")]
     Internal,
-    /// Failed to deserialize data.
-    #[error("deserialization failed")]
-    DeserializationFailed,
-    /// The request omitted the target block number.
     #[error("missing target block number")]
     MissingTarget,
-    /// Requested target block is ahead of the node's chain tip.
     #[error("requested target block is ahead of the node's chain tip")]
     FutureTarget,
-    /// Error code not recognized by this client version.
-    #[error("unknown error code {code}: {message}")]
-    Unknown { code: u8, message: String },
-}
-
-impl GetTransactionsByIdError {
-    pub fn from_code(code: u8, message: &str) -> Self {
-        match code {
-            0 => Self::Internal,
-            1 => Self::DeserializationFailed,
-            2 => Self::MissingTarget,
-            3 => Self::FutureTarget,
-            _ => Self::Unknown { code, message: String::from(message) },
-        }
-    }
 }

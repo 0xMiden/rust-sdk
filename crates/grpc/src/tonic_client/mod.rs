@@ -21,7 +21,9 @@ use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::address::NetworkId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::mmr::MmrProof;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag};
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -419,6 +421,30 @@ impl NodeRpcClient for GrpcClient {
         Ok(())
     }
 
+    async fn get_code_witnesses(
+        &self,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, RpcError> {
+        if procedure_roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limits = self.get_v2_limits().await?;
+        let mut witnesses = Vec::with_capacity(procedure_roots.len());
+        for chunk in procedure_roots.chunks(limits.procedure_roots_limit as usize) {
+            let tree = self
+                .call(v2::GetCodeWitnesses { code_tree_root, procedure_roots: chunk })
+                .await?;
+            for procedure in chunk {
+                witnesses.push(
+                    tree.open(procedure)
+                        .map_err(|err| RpcError::InvalidResponse(err.to_string()))?,
+                );
+            }
+        }
+        Ok(witnesses)
+    }
+
     async fn get_transaction_encryption_key(
         &self,
     ) -> Result<AttestedTransactionEncryptionKey, RpcError> {
@@ -671,9 +697,8 @@ fn rpc_error_from_status(
     let error_kind = grpc_error_from_status(&status);
 
     // Parse the application-level error from the status details
-    let endpoint_error =
-        parse_node_error_for_version(version, endpoint, status.details(), status.message())
-            .or_else(|| parse_status_error(endpoint, &error_kind, status.message()));
+    let endpoint_error = parse_node_error_for_version(version, endpoint, &status)
+        .or_else(|| parse_status_error(endpoint, &error_kind, status.message()));
 
     let source = Box::new(status) as Box<dyn Error + Send + Sync + 'static>;
 

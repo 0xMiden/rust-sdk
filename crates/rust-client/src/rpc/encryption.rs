@@ -121,9 +121,9 @@ pub fn seal_transaction_inputs<R: CryptoRng>(
 
 #[cfg(test)]
 mod tests {
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
     use miden_protocol::crypto::ies::{SealedMessage, UnsealingKey};
+    use miden_protocol::transaction::TransactionCodePatch;
     use miden_protocol::utils::serde::Deserializable;
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
@@ -147,7 +147,7 @@ mod tests {
             Word::from([0, 0, seed, 0]),
             Word::from([0, 0, 0, seed]),
             Word::empty(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
     }
 

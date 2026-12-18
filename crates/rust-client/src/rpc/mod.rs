@@ -64,3 +64,5 @@ pub use miden_client_core::rpc::{
 };
 #[cfg(feature = "tonic")]
 pub use miden_client_grpc::{Endpoint, GrpcClient};
+pub use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
+pub use miden_protocol::code::ProcedureRoot;

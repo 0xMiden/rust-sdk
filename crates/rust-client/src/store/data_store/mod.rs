@@ -20,7 +20,6 @@ use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrPeaks, PartialMmr};
-use miden_protocol::note::{NoteScript, NoteScriptRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
@@ -42,6 +41,7 @@ use crate::rpc::domain::account::{
     StorageMapFetch,
     VaultFetch,
 };
+use crate::rpc::node::{EndpointError, GetCodeWitnessesError};
 use crate::rpc::{AccountStateAt, NodeRpcClient};
 use crate::store::StoreError;
 use crate::transaction::fetch_public_account_inputs;
@@ -114,15 +114,6 @@ impl ClientDataStore {
         block_numbers: impl IntoIterator<Item = BlockNumber>,
     ) {
         self.cache.replace_block_numbers(block_numbers);
-    }
-
-    /// Registers note scripts so they can be served to the executor upon request.
-    ///
-    /// Scripts accumulate across calls (they are not cleared) so that a data store reused for
-    /// several executions — e.g. by [`crate::transaction::BatchBuilder`] — keeps serving the
-    /// scripts registered for earlier transactions.
-    pub fn register_note_scripts(&self, note_scripts: impl IntoIterator<Item = NoteScript>) {
-        self.cache.insert_note_scripts(note_scripts);
     }
 
     /// Attempts to resolve a storage map witness from the local store.
@@ -555,71 +546,36 @@ impl DataStore for ClientDataStore {
             .await
     }
 
-    /// The transaction executor does not call this method yet.
-    fn get_code_witnesses(
+    async fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
-    ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { unreachable!("the transaction executor does not request code witnesses") }
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
+    ) -> Result<Vec<CodeWitness>, DataStoreError> {
+        // TODO: Fetch code witnesses from the local store when the code tree roots match.
+        self.rpc_api
+            .get_code_witnesses(code_tree_root, &procedure_roots)
+            .await
+            .map_err(|err| {
+                let message = match err.endpoint_error() {
+                    Some(EndpointError::GetCodeWitnesses(
+                        GetCodeWitnessesError::CodeTreeRootUnavailable,
+                    )) => {
+                        "the node does not retain the code tree root of the reference block; sync \
+                         the client and execute the transaction again"
+                    },
+                    _ => "failed to fetch code witnesses",
+                };
+                DataStoreError::other_with_source(message, err)
+            })
     }
 
-    /// The transaction executor does not call this method. The client has no code designated for
-    /// publication in the code registry.
+    /// The executor includes new public account code and expected public note scripts. Do not
+    /// publish other code from the execution cache.
     fn get_code_to_register(
         &self,
         _procedure_roots: BTreeSet<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<Arc<MastForest>>, DataStoreError>> {
-        async move { unreachable!("the transaction executor does not request code to register") }
-    }
-
-    /// Returns the [`NoteScript`] for the given script root from the registered session scripts,
-    /// the store, or alternatively fetching it from the RPC if not available locally.
-    fn get_note_script(
-        &self,
-        script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        let registered_script = self.cache.get_note_script(script_root.into());
-        let store = self.store.clone();
-        let rpc_api = self.rpc_api.clone();
-
-        async move {
-            // Fastest path: scripts registered for the in-flight transaction request.
-            if let Some(note_script) = registered_script {
-                return Ok(Some(note_script));
-            }
-
-            // Fast path: check the local store first.
-            match store.get_note_script(script_root.into()).await {
-                Ok(note_script) => return Ok(Some(note_script)),
-                Err(StoreError::NoteScriptNotFound(_)) => {},
-                Err(err) => {
-                    return Err(DataStoreError::other_with_source(
-                        format!("failed to get note script {script_root} from store"),
-                        err,
-                    ));
-                },
-            }
-
-            // Store miss, fetch from the network via RPC.
-            let Some(note_script) =
-                rpc_api.get_note_script_by_root(script_root.into()).await.map_err(|err| {
-                    DataStoreError::other_with_source("failed to fetch note script via RPC", err)
-                })?
-            else {
-                return Ok(None);
-            };
-
-            // Persist for future lookups.
-            if let Err(err) = store.upsert_note_scripts(core::slice::from_ref(&note_script)).await {
-                tracing::warn!(
-                    %err,
-                    "Failed to persist fetched note script to store"
-                );
-            }
-
-            Ok(Some(note_script))
-        }
+        core::future::ready(Ok(Vec::new()))
     }
 
     /// Returns the MAST forest from the account code of this data store, from the transaction

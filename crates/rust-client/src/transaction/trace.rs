@@ -10,18 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use miden_debug_engine::debug::{CallFrameRecord, CallTrace, TracedArg};
 pub use miden_debug_engine::exec::{CallTraceReplay, ReplaySnapshot, replay_call_trace};
 use miden_debug_engine::exec::{EventMutationRecorder, MastForestRecorder, RecordingHost};
-use miden_processor::advice::{AdviceError, AdviceInputs};
+use miden_processor::advice::AdviceInputs;
 use miden_processor::{
     ExecutionError,
     ExecutionOptions,
     ExecutionOutput,
-    FastProcessor,
     FutureMaybeSend,
     Host,
+    PackageSourceDebugContext,
+    Processor,
     Program,
     StackInputs,
 };
-use miden_protocol::vm::{DebugSourceNodeId, PackageDebugInfo};
 use miden_tx::ProgramExecutor;
 
 use super::package::build_debug_package;
@@ -75,69 +75,28 @@ impl Drop for TraceSlot {
     }
 }
 
-/// The normal executor plus a [`ReplaySnapshot`] left in the slot. Holds the inputs until
-/// [`execute`](ProgramExecutor::execute) has the program to build the package with.
-pub(crate) struct TraceProgramExecutor {
-    /// Built in `new`, so bad inputs fail at the same point as in the default executor.
-    processor: FastProcessor,
-    stack_inputs: StackInputs,
-    advice_inputs: AdviceInputs,
-    options: ExecutionOptions,
-    package_debug_info: Option<PackageDebugInfo>,
-    entrypoint_source_node: Option<DebugSourceNodeId>,
-}
+/// Records the host responses for the call trace.
+pub(crate) struct TraceProgramExecutor;
 
 impl ProgramExecutor for TraceProgramExecutor {
-    fn new(
+    fn execute<'a, H: Host + Send + 'a>(
+        program: &'a Program,
         stack_inputs: StackInputs,
         advice_inputs: AdviceInputs,
         options: ExecutionOptions,
-    ) -> Result<Self, AdviceError> {
-        let processor = <FastProcessor as ProgramExecutor>::new(
-            stack_inputs,
-            advice_inputs.clone(),
-            options.clone(),
-        )?;
-        Ok(Self {
-            processor,
-            stack_inputs,
-            advice_inputs,
-            options,
-            package_debug_info: None,
-            entrypoint_source_node: None,
-        })
-    }
-
-    fn with_debug_info(mut self, package_debug_info: PackageDebugInfo) -> Self {
-        self.processor =
-            ProgramExecutor::with_debug_info(self.processor, package_debug_info.clone());
-        self.package_debug_info = Some(package_debug_info);
-        self
-    }
-
-    fn with_entrypoint_source_node(
-        mut self,
-        entrypoint_source_node: Option<DebugSourceNodeId>,
-    ) -> Self {
-        self.processor =
-            ProgramExecutor::with_entrypoint_source_node(self.processor, entrypoint_source_node);
-        self.entrypoint_source_node = entrypoint_source_node;
-        self
-    }
-
-    /// Runs the program like the default executor, with the host wrapped to record its answers.
-    fn execute<H: Host + Send>(
-        self,
-        program: &Program,
-        host: &mut H,
-    ) -> impl FutureMaybeSend<Result<ExecutionOutput, ExecutionError>> {
-        async move {
-            let package = build_debug_package(
-                program,
-                &self.package_debug_info.unwrap_or_default(),
-                self.entrypoint_source_node,
-            )?;
-
+        source_context: Option<PackageSourceDebugContext<'a>>,
+        host: &'a mut H,
+    ) -> Result<impl FutureMaybeSend<Result<ExecutionOutput, ExecutionError>> + 'a, ExecutionError>
+    {
+        let package = build_debug_package(program, source_context)?;
+        let plan = Processor::new(program)
+            .with_stack_inputs(stack_inputs)
+            .with_advice(advice_inputs.clone())
+            .with_options(options.clone())
+            .with_source_context(source_context)
+            .execute()
+            .prepare()?;
+        Ok(async move {
             let event_recorder = EventMutationRecorder::new();
             let forest_recorder = MastForestRecorder::new();
             let mut recording_host = RecordingHost::new(
@@ -146,22 +105,20 @@ impl ProgramExecutor for TraceProgramExecutor {
                 Some(forest_recorder.clone()),
             );
 
-            // The inherent `FastProcessor::execute` ignores debug info; the trait method does not.
-            let result =
-                ProgramExecutor::execute(self.processor, program, &mut recording_host).await;
+            let result = plan.run(&mut recording_host).await;
 
             // Kept on failure too, for the trace up to the failure.
             let recording = ReplaySnapshot {
                 package,
-                stack_inputs: self.stack_inputs,
-                advice_inputs: self.advice_inputs,
-                options: self.options,
+                stack_inputs,
+                advice_inputs,
+                options,
                 event_log: event_recorder.take(),
                 mast_forests: forest_recorder.snapshot(),
             };
             *RECORDING.lock().expect("trace recording slot poisoned") = Some(recording);
 
             result
-        }
+        })
     }
 }

@@ -49,7 +49,7 @@ use miden_protocol::account::{
     StorageSlot,
     StorageSlotName,
 };
-use miden_protocol::assembly::diagnostics::miette::GraphicalReportHandler;
+use miden_protocol::assembly::diagnostics::reporting::PrintDiagnostic;
 use miden_protocol::asset::{Asset, FungibleAsset, PartialVault};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{NoteRecipient, NoteStorage, NoteType};
@@ -198,10 +198,7 @@ async fn transaction_error_reports_source_line() {
         ClientError::TransactionExecutorError(
             TransactionExecutorError::TransactionProgramExecutionFailed(exec_err),
         ) => {
-            let mut rendered = String::new();
-            GraphicalReportHandler::new()
-                .render_report(&mut rendered, exec_err.as_ref())
-                .unwrap();
+            let rendered = PrintDiagnostic::new(&exec_err).to_string();
 
             assert!(
                 rendered.contains(source_snippet),

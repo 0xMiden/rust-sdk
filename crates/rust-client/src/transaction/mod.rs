@@ -173,12 +173,14 @@ pub use miden_protocol::transaction::{
     LogTopic,
     OutputNote,
     OutputNotes,
+    ProvableTransaction,
     ProvenTransaction,
     PublicOutputNote,
     PublicTransactionLogs,
     RawOutputNote,
     RawOutputNotes,
     TransactionArgs,
+    TransactionCodePatch,
     TransactionFee,
     TransactionFeeError,
     TransactionId,
@@ -421,10 +423,9 @@ where
     /// a DAP client can attach and step through the whole transaction — kernel, note scripts, and
     /// account code — instead of only a standalone transaction script.
     ///
-    /// This is a debugging entry point: it runs the transaction interactively under the debug
-    /// adapter and does not prove, submit, or apply the result. The listen address (and optional
-    /// replay-snapshot path) are taken from the globally installed
-    /// [`DapConfig`](miden_debug::DapConfig).
+    /// The debug adapter does not record an execution witness. The client cannot prove this result.
+    /// [`DapConfig`](miden_debug::DapConfig) sets the listen address and the optional replay
+    /// snapshot path.
     ///
     /// # Errors
     ///
@@ -463,7 +464,6 @@ where
         let prep = self.prepare_transaction(&account, transaction_request).await?;
 
         let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
-        data_store.register_note_scripts(prep.output_note_scripts());
         data_store.register_block_numbers(prep.block_numbers.iter().copied());
         for fpi_account in &prep.foreign_account_inputs {
             data_store.account_code().load_account_code(fpi_account.code());
@@ -485,22 +485,26 @@ where
                 .await?;
         }
 
-        let executed_transaction = match execution_mode {
+        let result = match execution_mode {
             TransactionExecutionMode::Standard => {
-                self.build_executor(&data_store)?
-                    .execute_transaction(account_id, prep.block_num, notes, prep.tx_args)
-                    .await?
+                let transaction = self
+                    .build_executor(&data_store)?
+                    .execute_provable_transaction(account_id, prep.block_num, notes, prep.tx_args)
+                    .await?;
+                TransactionResult::from_provable(transaction, prep.future_notes)
             },
             #[cfg(feature = "dap")]
             TransactionExecutionMode::Dap => {
-                self.build_dap_executor(&data_store)?
+                let transaction = self
+                    .build_dap_executor(&data_store)?
                     .execute_transaction(account_id, prep.block_num, notes, prep.tx_args)
-                    .await?
+                    .await?;
+                TransactionResult::new(transaction, prep.future_notes)
             },
         };
 
-        validate_executed_transaction(&executed_transaction, &prep.output_recipients)?;
-        Ok(TransactionResult::new(executed_transaction, prep.future_notes))
+        validate_executed_transaction(result.executed_transaction(), &prep.output_recipients)?;
+        Ok(result)
     }
 
     /// Performs the data-store-independent setup shared by `execute_transaction` and
@@ -650,6 +654,8 @@ where
     }
 
     /// Proves the specified transaction using the prover configured for this client.
+    ///
+    /// Use [`Self::execute_transaction`] to record the execution witness that the prover needs.
     pub async fn prove_transaction(
         &self,
         tx_result: &TransactionResult,
@@ -661,7 +667,7 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns a [`ClientError::TransactionProvingError`] if the prover fails to produce a proof.
+    /// - Returns [`ClientError::TransactionProvingError`] for an invalid witness or a proof failure.
     /// - Returns a [`ClientError::MismatchedProvenTransaction`] if the prover returns a proof of a
     ///   transaction other than the requested one.
     pub async fn prove_transaction_with(
@@ -669,22 +675,23 @@ where
         tx_result: &TransactionResult,
         tx_prover: Arc<dyn TransactionProver>,
     ) -> Result<ProvenTransaction, ClientError> {
+        Self::prove_witness(tx_result.transaction_witness()?, tx_prover).await
+    }
+
+    async fn prove_witness(
+        witness: TransactionWitness,
+        tx_prover: Arc<dyn TransactionProver>,
+    ) -> Result<ProvenTransaction, ClientError> {
         info!("Proving transaction...");
 
-        let executed_transaction = tx_result.executed_transaction();
-        let proven_transaction = tx_prover.prove(executed_transaction.clone().into()).await?;
+        let requested = witness.effects().transaction_id();
+        let proven_transaction = tx_prover.prove(witness).await?;
 
-        // A prover is trusted with the witness, but not with choosing which transaction gets
-        // submitted. Everything downstream (submission, the local store update, the returned id) is
-        // derived from `tx_result`, so a proof of anything else would be submitted while the local
-        // state recorded the transaction that never reached the network.
-        //
-        // The id commits to the initial and final account commitments and to the input and output
-        // note commitments; the account commitments in turn commit to the account id, so a matching
-        // id covers the account as well.
-        if proven_transaction.id() != executed_transaction.id() {
+        // The store applies the effects of the local execution. Reject a proof for a different
+        // transaction before submission.
+        if proven_transaction.id() != requested {
             return Err(ClientError::MismatchedProvenTransaction {
-                requested: executed_transaction.id(),
+                requested,
                 returned: proven_transaction.id(),
             });
         }
@@ -1486,14 +1493,6 @@ pub(crate) struct PreparedTransaction {
     pub(crate) block_numbers: BTreeSet<BlockNumber>,
     pub(crate) block_num: BlockNumber,
     pub(crate) ignore_invalid_notes: bool,
-}
-
-impl PreparedTransaction {
-    /// Returns the scripts of the request's expected output notes. These must be registered on the
-    /// executor's data store so output note creation can resolve them during execution.
-    pub(crate) fn output_note_scripts(&self) -> impl Iterator<Item = NoteScript> + '_ {
-        self.output_recipients.iter().map(|recipient| recipient.script().clone())
-    }
 }
 
 /// Helper to get the account outgoing assets.

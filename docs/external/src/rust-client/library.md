@@ -234,21 +234,25 @@ A successful submission means the node accepted the transaction. Run `client.syn
 
 For separate execution, proving, and submission steps, use `execute_transaction`, `prove_transaction`, and `submit_proven_transaction`. Then call `apply_transaction` with the execution result and the submission height to store the effects locally.
 
+`execute_transaction` records the execution witness that the prover needs. The protobuf encoding of `TransactionResult` includes this witness. Keep the encoded result private. Results from `execute_transaction_with_dap` and `TransactionResult::new` have no witness and cannot be proved.
+
 You can decide whether you want the note details to be public or private through the `note_type` parameter.
 You may also customize the transaction request with the other `TransactionRequestBuilder` methods. This allows you to run custom code, with custom note arguments and additional output/input notes as well.
 
 ### Upgrade account code
 
+> The [node release used by the SDK](https://github.com/0xMiden/node/releases/tag/v1.0.0-alpha.1) rejects code upgrades on existing public accounts. This includes upgrades through network notes. Use the examples below for local execution only.
+
 An account with the `UpgradeManager` component can replace its code. An upgrade does not change the account storage, so the new code must use the same storage layout as the current code. Otherwise, the account can become unusable.
 
-An account whose authority is `Authority::AuthControlled` upgrades itself with a local transaction:
+For an account with `Authority::AuthControlled`, execute the upgrade locally to inspect its effects.
 
 ```rust
 let request = TransactionRequestBuilder::new().build_account_code_upgrade(new_code)?;
-client.submit_new_transaction(account_id, request).await?;
+let result = client.execute_transaction(account_id, request).await?;
 ```
 
-A network account gets its code upgraded through an upgrade note that its owner sends to it. The network account must allowlist `UpgradeNote::script_root()`, and its `Authority` must accept the sender, for example `AccessControl::Ownable2Step` with the sender as owner. The node consumes the note with a network transaction:
+For a network account, the owner can create an upgrade note. The network account must allow `UpgradeNote::script_root()` and authorize the sender. For example, use `AccessControl::Ownable2Step` with the sender as the owner. The following example creates the note locally.
 
 ```rust
 let upgrade_note = UpgradeNote::builder()
@@ -260,7 +264,7 @@ let upgrade_note = UpgradeNote::builder()
 let request = TransactionRequestBuilder::new()
     .own_output_notes([upgrade_note.into()])
     .build()?;
-client.submit_new_transaction(owner_id, request).await?;
+let result = client.execute_transaction(owner_id, request).await?;
 ```
 
 To upgrade the code and make other changes in the same transaction, write a custom script that calls `upgrade` and give the new code to the transaction with `TransactionRequestBuilder::account_code_upgrade`.

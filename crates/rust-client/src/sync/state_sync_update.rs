@@ -240,13 +240,14 @@ mod tests {
     }
 
     /// A newly created account (final nonce 1) observed via the oversized sync path yields a
-    /// creation patch carrying the supplied code, rather than failing to build.
+    /// creation patch carrying the supplied code, rather than failing to build. The patch of a new
+    /// public account keeps only the procedure roots of the code.
     #[test]
     fn build_patch_for_new_account_carries_code() {
         let value_slot = slot_name("miden::test::value");
         let patch = build_patch(1, vec![(value_slot, word(1))], BTreeMap::new()).unwrap();
 
-        assert_eq!(patch.code().as_code(), Some(&AccountCode::mock()));
+        assert_eq!(patch.code().as_code(), Some(&AccountCode::mock().to_minimal()));
         assert_eq!(patch.final_nonce(), Some(ONE));
         assert!(patch.try_to_new_account().is_ok());
     }

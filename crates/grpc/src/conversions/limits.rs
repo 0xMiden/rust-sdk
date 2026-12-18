@@ -95,6 +95,12 @@ impl TryFrom<proto::node::v2::GetLimitsResponse> for crate::v2::LimitsResponse {
                 RpcEndpoint::GetTransactionsById,
                 "transaction_id",
             )?,
+            procedure_roots_limit: get_param(
+                &proto,
+                "LimitsResponse",
+                RpcEndpoint::GetCodeWitnesses,
+                "procedure_root",
+            )?,
         })
     }
 }
@@ -122,6 +128,7 @@ mod tests {
             (RpcEndpoint::SyncNullifiers, "nullifier_prefix", 1000),
             (RpcEndpoint::SyncTransactions, "account_id", 1000),
             (RpcEndpoint::GetTransactionsById, "transaction_id", 1000),
+            (RpcEndpoint::GetCodeWitnesses, "procedure_root", 200),
         ] {
             proto.endpoints.insert(
                 endpoint.proto_name().into(),
@@ -137,6 +144,7 @@ mod tests {
         assert_eq!(limits.nullifiers_limit, 1000);
         assert_eq!(limits.account_ids_limit, 1000);
         assert_eq!(limits.transaction_ids_limit, 1000);
+        assert_eq!(limits.procedure_roots_limit, 200);
 
         proto
             .endpoints

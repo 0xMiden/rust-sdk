@@ -246,7 +246,7 @@ message ExecutedTransaction {
   // Block at which the transaction expires.
   blockchain.BlockNumber expiration_block_num = 4;
   .transaction.TransactionLogs logs = 5;
-  .transaction.CodePatch code_patch = 6;
+  .transaction.TransactionCodePatch code_patch = 6;
   // Changes that the transaction makes to the account. The reader computes the commitment to the
   // patch from this field.
   account.AccountPatch account_patch = 7;
@@ -257,6 +257,8 @@ message ExecutedTransaction {
 message TransactionResult {
   ExecutedTransaction executed_transaction = 1;
   repeated ExpectedFutureNote future_notes = 2;
+  // Only executions that record a witness can produce a proof.
+  primitives.ExecutionWitness execution_witness = 3;
 }
 
 // Store changes that an executed transaction makes.

@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use miden_protocol::Word;
 use miden_protocol::account::{
+    AccountCode,
     AccountId,
     AccountUpdateDetails,
     AccountVaultPatch,
@@ -18,9 +19,12 @@ use miden_protocol::account::{
     StorageSlotType,
 };
 use miden_protocol::address::NetworkId;
+use miden_protocol::assembly::mast::SparseMastForest;
 use miden_protocol::asset::{AssetVault, PartialVault};
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{Forest, Mmr, MmrProof};
 use miden_protocol::crypto::merkle::smt::PartialSmt;
@@ -552,6 +556,30 @@ impl NodeRpcClient for MockRpcApi {
         Ok(())
     }
 
+    async fn get_code_witnesses(
+        &self,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, RpcError> {
+        if let Some(error) = self.take_failure(RpcEndpoint::GetCodeWitnesses) {
+            return Err(error);
+        }
+        let open = |chain: &MockChain| {
+            let tree = chain.code_tree();
+            (tree.root() == code_tree_root)
+                .then(|| procedure_roots.iter().map(|root| tree.open(root)).collect())
+        };
+        if let Some(witnesses) = open(&self.mock_chain.read()) {
+            return Ok(witnesses);
+        }
+        self.historical_chains
+            .read()
+            .values()
+            .rev()
+            .find_map(|chain| open(chain))
+            .ok_or_else(|| RpcError::ExpectedDataMissing(format!("code tree {code_tree_root}")))
+    }
+
     /// Returns note updates in the inclusive block range `[block_from, block_to]`. Only notes that
     /// match the provided tags will be returned, grouped by block.
     async fn sync_notes(
@@ -906,7 +934,7 @@ impl NodeRpcClient for MockRpcApi {
             Some(AccountDetails {
                 header: account.into(),
                 storage_details,
-                code: account.code().clone(),
+                code: executable_account_code(mock_chain, account.code()),
                 vault_details,
             })
         } else {
@@ -1208,6 +1236,35 @@ impl NodeRpcClient for MockRpcApi {
     ) -> Result<NetworkNoteStatusInfo, RpcError> {
         todo!("We need to check if we want to implement this for the mockchain");
     }
+}
+
+// HELPERS
+// ================================================================================================
+
+/// Returns `code` with the procedure bodies from the code registry of the chain, as the node does.
+///
+/// The chain keeps only the procedure roots of a public account that a block created. Returns
+/// `code` unchanged if it holds procedure bodies, or if the registry does not hold all of its
+/// procedures.
+fn executable_account_code(mock_chain: &MockChain, code: &AccountCode) -> AccountCode {
+    if code.mast().local_procedure_digests().next().is_some() {
+        return code.clone();
+    }
+
+    let registry = mock_chain.code_registry().mast();
+    let roots: Option<Vec<_>> =
+        code.procedure_roots().map(|root| registry.find_procedure_root(root)).collect();
+    let Some(roots) = roots else {
+        return code.clone();
+    };
+
+    SparseMastForest::from_procedure_roots_with_externals(registry, &roots, |_| false)
+        .and_then(|selected| selected.to_mast_forest_with_externals())
+        .ok()
+        .and_then(|(mast, _)| {
+            AccountCode::from_parts(Arc::new(mast), code.procedures().to_vec()).ok()
+        })
+        .unwrap_or_else(|| code.clone())
 }
 
 // CONVERSIONS

@@ -36,7 +36,11 @@ copy_fields!(BlockSubscriptionResponse {
     protocol_config
 });
 copy_fields!(ProofSubscriptionResponse { block_num, proof, proven_chain_tip });
-copy_fields!(CommittedNote { note, inclusion_proof });
+copy_fields!(CommittedNote {
+    note,
+    inclusion_proof,
+    details_commitment
+});
 copy_fields!(ConsumedNoteRef { nullifier, note_id });
 copy_fields!(BlockRange { block_from, block_to });
 copy_fields!(EndpointLimits { parameters });
@@ -130,25 +134,6 @@ impl From<v2::GetLimitsResponse> for v1::GetLimitsResponse {
                 .into_iter()
                 .map(|(endpoint, limits)| (endpoint, limits.into()))
                 .collect(),
-        }
-    }
-}
-
-impl From<v2::SyncChainMmrResponse> for v1::SyncChainMmrResponse {
-    fn from(value: v2::SyncChainMmrResponse) -> Self {
-        let v2::SyncChainMmrResponse {
-            block_range,
-            mmr_delta,
-            block_header,
-            block_signatures,
-            protocol_config,
-        } = value;
-        Self {
-            block_range: block_range.map(Into::into),
-            mmr_delta,
-            block_header,
-            block_signatures,
-            protocol_config,
         }
     }
 }

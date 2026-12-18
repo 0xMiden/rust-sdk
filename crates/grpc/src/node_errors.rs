@@ -5,6 +5,7 @@ use miden_client_core::errors::node::{
     GetAccountError,
     GetBlockByNumberError,
     GetBlockHeaderError,
+    GetCodeWitnessesError,
     GetNoteScriptByRootError,
     GetNotesByIdError,
     GetTransactionLogsError,
@@ -18,6 +19,12 @@ use miden_client_core::errors::node::{
     SyncTransactionsError,
 };
 use miden_client_core::rpc::RpcEndpoint;
+use tonic::Status;
+use tonic_types::StatusExt;
+
+use crate::generated::node::v2::ErrorReason;
+
+const NODE_ERROR_DOMAIN: &str = "miden.node.v2.NodeService";
 
 /// Node RPC API version that issued a status error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,12 +40,18 @@ pub(crate) enum ApiVersion {
 pub(crate) fn parse_node_error_for_version(
     version: ApiVersion,
     endpoint: RpcEndpoint,
-    details: &[u8],
-    message: &str,
+    status: &Status,
 ) -> Option<EndpointError> {
     match version {
-        ApiVersion::V1 => parse_node_error(endpoint, details, message),
-        ApiVersion::V2 => parse_v2_node_error(endpoint, details, message),
+        // The `v1` API reports a stale transaction encryption key only with the status code.
+        ApiVersion::V1
+            if matches!(endpoint, RpcEndpoint::SubmitProvenTx | RpcEndpoint::SubmitProvenBatch)
+                && status.code() == tonic::Code::FailedPrecondition =>
+        {
+            Some(AddTransactionError::EncryptionKeyUnavailable.into())
+        },
+        ApiVersion::V1 => parse_node_error(endpoint, status.details(), status.message()),
+        ApiVersion::V2 => parse_v2_node_error(endpoint, status),
     }
 }
 
@@ -92,11 +105,10 @@ pub(crate) fn parse_node_error(
         RpcEndpoint::GetTransactionLogs => Some(EndpointError::GetTransactionLogs(
             GetTransactionLogsError::from_code(code, message),
         )),
-        RpcEndpoint::GetTransactionsById => Some(EndpointError::GetTransactionsById(
-            GetTransactionsByIdError::from_code(code, message),
-        )),
-        // These endpoints don't have typed errors from the node
+        // These endpoints have no typed v1 errors.
         RpcEndpoint::Status
+        | RpcEndpoint::GetTransactionsById
+        | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey
@@ -108,38 +120,115 @@ pub(crate) fn parse_node_error(
     }
 }
 
-/// Parses the application-level error code into a typed error for the given `v2` endpoint.
-///
-/// The finite `v2` synchronization streams number their codes independently of the `v1` unary
-/// methods.
-pub(crate) fn parse_v2_node_error(
-    endpoint: RpcEndpoint,
-    details: &[u8],
-    message: &str,
-) -> Option<EndpointError> {
-    let code = *details.first()?;
+/// Decode the node's `google.rpc.ErrorInfo`. Keep the gRPC status for unknown reasons and domains.
+fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<EndpointError> {
+    use ErrorReason::{
+        AccountNotPublic,
+        CodeTreeRootUnavailable,
+        FutureTarget,
+        HistoryUnavailable,
+        InternalError,
+        InvalidPrefixLength,
+        InvalidRange,
+        MissingTarget,
+    };
+    use RpcEndpoint::{
+        GetBlockByNumber,
+        GetBlockHeaderByNumber,
+        GetCodeWitnesses,
+        GetNoteScriptByRoot,
+        GetNotesById,
+        GetTransactionsById,
+        SubmitProvenBatch,
+        SubmitProvenTx,
+        SyncAccountVault,
+        SyncChainMmr,
+        SyncNotes,
+        SyncNullifiers,
+        SyncStorageMaps,
+        SyncTransactions,
+    };
 
-    match endpoint {
-        RpcEndpoint::SyncNotes => {
-            Some(EndpointError::NoteSync(NoteSyncError::from_v2_code(code, message)))
-        },
-        RpcEndpoint::SyncNullifiers => {
-            Some(EndpointError::SyncNullifiers(SyncNullifiersError::from_v2_code(code, message)))
-        },
-        RpcEndpoint::SyncAccountVault => Some(EndpointError::SyncAccountVault(
-            SyncAccountVaultError::from_v2_code(code, message),
-        )),
-        RpcEndpoint::SyncStorageMaps => Some(EndpointError::SyncStorageMaps(
-            SyncAccountStorageMapsError::from_v2_code(code, message),
-        )),
-        RpcEndpoint::SyncTransactions => Some(EndpointError::SyncTransactions(
-            SyncTransactionsError::from_v2_code(code, message),
-        )),
-        RpcEndpoint::GetTransactionsById => Some(EndpointError::GetTransactionsById(
-            GetTransactionsByIdError::from_code(code, message),
-        )),
-        other => parse_node_error(other, details, message),
+    let info = status.get_details_error_info()?;
+    if info.domain != NODE_ERROR_DOMAIN {
+        return None;
     }
+    let reason = ErrorReason::from_str_name(&info.reason)?;
+    Some(match (endpoint, reason) {
+        (SubmitProvenTx | SubmitProvenBatch, reason) => {
+            let field = info.metadata.get("field").map(String::as_str);
+            parse_v2_submission_error(reason, field, status.message())?.into()
+        },
+        (GetCodeWitnesses, InternalError) => GetCodeWitnessesError::Internal.into(),
+        (GetCodeWitnesses, CodeTreeRootUnavailable) => {
+            GetCodeWitnessesError::CodeTreeRootUnavailable.into()
+        },
+        (GetBlockHeaderByNumber, InternalError) => GetBlockHeaderError::Internal.into(),
+        (GetBlockByNumber, InternalError) => GetBlockByNumberError::Internal.into(),
+        (GetNotesById, InternalError) => GetNotesByIdError::Internal.into(),
+        (GetNoteScriptByRoot, InternalError) => GetNoteScriptByRootError::Internal.into(),
+        (GetTransactionsById, InternalError) => GetTransactionsByIdError::Internal.into(),
+        (GetTransactionsById, MissingTarget) => GetTransactionsByIdError::MissingTarget.into(),
+        (GetTransactionsById, FutureTarget) => GetTransactionsByIdError::FutureTarget.into(),
+        (SyncChainMmr, InternalError) => SyncChainMmrError::Internal.into(),
+        (SyncChainMmr, FutureTarget) => SyncChainMmrError::FutureBlock.into(),
+        (SyncNotes, InternalError) => NoteSyncError::Internal.into(),
+        (SyncNotes, FutureTarget) => NoteSyncError::FutureBlock.into(),
+        (SyncNotes, InvalidRange) => NoteSyncError::InvalidBlockRange.into(),
+        (SyncNullifiers, InternalError) => SyncNullifiersError::Internal.into(),
+        (SyncNullifiers, FutureTarget) => SyncNullifiersError::FutureBlock.into(),
+        (SyncNullifiers, InvalidRange) => SyncNullifiersError::InvalidBlockRange.into(),
+        (SyncNullifiers, InvalidPrefixLength) => SyncNullifiersError::InvalidPrefixLength.into(),
+        (SyncTransactions, InternalError) => SyncTransactionsError::Internal.into(),
+        (SyncTransactions, FutureTarget) => SyncTransactionsError::FutureBlock.into(),
+        (SyncTransactions, InvalidRange) => SyncTransactionsError::InvalidBlockRange.into(),
+        (SyncAccountVault, InternalError) => SyncAccountVaultError::Internal.into(),
+        (SyncAccountVault, FutureTarget) => SyncAccountVaultError::FutureBlock.into(),
+        (SyncAccountVault, InvalidRange) => SyncAccountVaultError::InvalidBlockRange.into(),
+        (SyncAccountVault, HistoryUnavailable) => SyncAccountVaultError::HistoryUnavailable.into(),
+        (SyncAccountVault, AccountNotPublic) => SyncAccountVaultError::AccountNotPublic.into(),
+        (SyncStorageMaps, InternalError) => SyncAccountStorageMapsError::Internal.into(),
+        (SyncStorageMaps, FutureTarget) => SyncAccountStorageMapsError::FutureBlock.into(),
+        (SyncStorageMaps, InvalidRange) => SyncAccountStorageMapsError::InvalidBlockRange.into(),
+        (SyncStorageMaps, HistoryUnavailable) => {
+            SyncAccountStorageMapsError::HistoryUnavailable.into()
+        },
+        (SyncStorageMaps, AccountNotPublic) => SyncAccountStorageMapsError::AccountNotPublic.into(),
+        _ => return None,
+    })
+}
+
+/// `field` is the request field that the node names for an invalid request.
+fn parse_v2_submission_error(
+    reason: ErrorReason,
+    field: Option<&str>,
+    message: &str,
+) -> Option<AddTransactionError> {
+    use AddTransactionError as Error;
+
+    Some(match reason {
+        ErrorReason::InternalError => Error::Internal,
+        ErrorReason::InvalidRequest if field == Some("code_patch") => Error::InvalidCodePatch,
+        ErrorReason::TransactionAlreadyPending => Error::AlreadyPending,
+        ErrorReason::TransactionEncryptionKeyUnavailable => Error::EncryptionKeyUnavailable,
+        ErrorReason::InvalidProof => Error::InvalidProof,
+        ErrorReason::InvalidSealedInputs => Error::InvalidSealedInputs,
+        ErrorReason::SubmissionNotAuthorized => Error::NotAuthorized { message: message.into() },
+        ErrorReason::ReferenceBlockNotFound => Error::ReferenceBlockNotFound,
+        ErrorReason::ReferenceCommitmentMismatch => Error::ReferenceCommitmentMismatch,
+        ErrorReason::TransactionExpired => Error::Expired,
+        ErrorReason::TransactionStateConflict | ErrorReason::AccountCommitmentMismatch => {
+            Error::StateConflict { message: message.into() }
+        },
+        ErrorReason::TransactionAuthenticationFailed => {
+            Error::AuthenticationFailed { message: message.into() }
+        },
+        ErrorReason::MempoolCapacityExceeded => Error::CapacityExceeded,
+        ErrorReason::MissingFee => Error::MissingFee,
+        ErrorReason::InvalidFeeAsset => Error::InvalidFeeAsset,
+        ErrorReason::InflightFeeNote => Error::ConsumesInflightFeeNotes,
+        _ => return None,
+    })
 }
 
 /// Parses the gRPC status code into a typed error for the given endpoint.
@@ -166,6 +255,7 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::GetAccount
         | RpcEndpoint::SyncChainMmr
         | RpcEndpoint::Status
+        | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::GetLimits
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey
@@ -185,6 +275,22 @@ pub(crate) fn parse_status_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submissions_report_code_patch_and_upgrade_errors() {
+        for endpoint in [RpcEndpoint::SubmitProvenTx, RpcEndpoint::SubmitProvenBatch] {
+            assert_eq!(
+                parse_node_error(endpoint, &[9], "size limit exceeded"),
+                Some(EndpointError::AddTransaction(AddTransactionError::CodePatchTooLarge {
+                    message: "size limit exceeded".to_string(),
+                }))
+            );
+            assert_eq!(
+                parse_node_error(endpoint, &[10], "unsupported upgrade"),
+                Some(EndpointError::AddTransaction(AddTransactionError::CodeUpgradeUnsupported))
+            );
+        }
+    }
 
     /// `RegisterAccount` is the only endpoint that classifies a status code into a typed error. The
     /// other endpoints must return `None` for the same code, so a rejection from one of them is
@@ -286,141 +392,206 @@ mod tests {
         assert_eq!(parse_node_error(RpcEndpoint::GetTransactionLogs, &[], "message"), None);
     }
 
-    /// Account state `v2` streams number their error codes independently of `v1`.
+    fn v2_status(domain: &str, reason: &str) -> Status {
+        let details = tonic_types::ErrorDetails::with_error_info(reason, domain, []);
+        Status::with_error_details(tonic::Code::OutOfRange, "message", details)
+    }
+
     #[test]
-    fn v2_account_sync_error_codes_parse_as_typed_errors() {
+    fn v1_failed_precondition_on_a_submission_is_a_stale_encryption_key() {
+        let status = Status::failed_precondition("unknown key");
+        let stale_key = Some(AddTransactionError::EncryptionKeyUnavailable.into());
+
+        for endpoint in [RpcEndpoint::SubmitProvenTx, RpcEndpoint::SubmitProvenBatch] {
+            assert_eq!(parse_node_error_for_version(ApiVersion::V1, endpoint, &status), stale_key);
+        }
+        assert_eq!(
+            parse_node_error_for_version(ApiVersion::V1, RpcEndpoint::SyncNotes, &status),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_submission_reasons_parse_as_typed_errors() {
+        use AddTransactionError as Error;
+
+        let cases = [
+            (ErrorReason::TransactionAlreadyPending, Error::AlreadyPending),
+            (
+                ErrorReason::TransactionEncryptionKeyUnavailable,
+                Error::EncryptionKeyUnavailable,
+            ),
+            (ErrorReason::InvalidProof, Error::InvalidProof),
+            (ErrorReason::InvalidSealedInputs, Error::InvalidSealedInputs),
+            (
+                ErrorReason::SubmissionNotAuthorized,
+                Error::NotAuthorized { message: "message".into() },
+            ),
+            (ErrorReason::ReferenceBlockNotFound, Error::ReferenceBlockNotFound),
+            (ErrorReason::ReferenceCommitmentMismatch, Error::ReferenceCommitmentMismatch),
+        ];
+
+        for (reason, expected) in cases {
+            let status = v2_status(NODE_ERROR_DOMAIN, reason.as_str_name());
+            for endpoint in [RpcEndpoint::SubmitProvenTx, RpcEndpoint::SubmitProvenBatch] {
+                assert_eq!(parse_v2_node_error(endpoint, &status), Some(expected.clone().into()));
+            }
+        }
+    }
+
+    /// The node reports a rejected code patch as an invalid request for the `code_patch` field.
+    #[test]
+    fn v2_invalid_code_patch_field_parses_as_a_typed_error() {
+        let invalid_request = |field: &str| {
+            let details = tonic_types::ErrorDetails::with_error_info(
+                ErrorReason::InvalidRequest.as_str_name(),
+                NODE_ERROR_DOMAIN,
+                [("field".to_string(), field.to_string())],
+            );
+            Status::with_error_details(tonic::Code::InvalidArgument, "message", details)
+        };
+
+        assert_eq!(
+            parse_v2_node_error(RpcEndpoint::SubmitProvenTx, &invalid_request("code_patch")),
+            Some(AddTransactionError::InvalidCodePatch.into())
+        );
+        assert_eq!(
+            parse_v2_node_error(RpcEndpoint::SubmitProvenTx, &invalid_request("submission")),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_unavailable_code_tree_root_parses_as_a_typed_error() {
+        let status =
+            v2_status(NODE_ERROR_DOMAIN, ErrorReason::CodeTreeRootUnavailable.as_str_name());
+        assert_eq!(
+            parse_v2_node_error(RpcEndpoint::GetCodeWitnesses, &status),
+            Some(GetCodeWitnessesError::CodeTreeRootUnavailable.into())
+        );
+    }
+
+    #[test]
+    fn v2_unknown_or_missing_details_keep_the_grpc_status() {
+        for status in [
+            Status::out_of_range("plain status"),
+            Status::with_details(tonic::Code::OutOfRange, "malformed", vec![3].into()),
+            v2_status("another.service", "FUTURE_TARGET"),
+            v2_status(NODE_ERROR_DOMAIN, "NEW_REASON"),
+        ] {
+            assert_eq!(parse_v2_node_error(RpcEndpoint::SyncNotes, &status), None);
+        }
+    }
+
+    #[test]
+    fn v2_account_sync_reasons_parse_as_typed_errors() {
         let cases = [
             (
                 RpcEndpoint::SyncAccountVault,
-                1,
-                EndpointError::SyncAccountVault(SyncAccountVaultError::DeserializationFailed),
-            ),
-            (
-                RpcEndpoint::SyncAccountVault,
-                2,
+                ErrorReason::InvalidRange,
                 EndpointError::SyncAccountVault(SyncAccountVaultError::InvalidBlockRange),
             ),
             (
                 RpcEndpoint::SyncAccountVault,
-                3,
+                ErrorReason::FutureTarget,
                 EndpointError::SyncAccountVault(SyncAccountVaultError::FutureBlock),
             ),
             (
                 RpcEndpoint::SyncAccountVault,
-                4,
+                ErrorReason::HistoryUnavailable,
                 EndpointError::SyncAccountVault(SyncAccountVaultError::HistoryUnavailable),
             ),
             (
                 RpcEndpoint::SyncAccountVault,
-                6,
+                ErrorReason::AccountNotPublic,
                 EndpointError::SyncAccountVault(SyncAccountVaultError::AccountNotPublic),
             ),
             (
                 RpcEndpoint::SyncStorageMaps,
-                1,
-                EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::DeserializationFailed),
-            ),
-            (
-                RpcEndpoint::SyncStorageMaps,
-                2,
+                ErrorReason::InvalidRange,
                 EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::InvalidBlockRange),
             ),
             (
                 RpcEndpoint::SyncStorageMaps,
-                3,
+                ErrorReason::FutureTarget,
                 EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::FutureBlock),
             ),
             (
                 RpcEndpoint::SyncStorageMaps,
-                4,
+                ErrorReason::HistoryUnavailable,
                 EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::HistoryUnavailable),
             ),
             (
                 RpcEndpoint::SyncStorageMaps,
-                6,
+                ErrorReason::AccountNotPublic,
                 EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::AccountNotPublic),
             ),
         ];
 
-        for (endpoint, code, expected) in cases {
-            assert_eq!(parse_v2_node_error(endpoint, &[code], "message"), Some(expected));
+        for (endpoint, reason, expected) in cases {
+            let status = v2_status(NODE_ERROR_DOMAIN, reason.as_str_name());
+            assert_eq!(parse_v2_node_error(endpoint, &status), Some(expected));
         }
     }
 
-    /// Note, nullifier, and transaction `v2` streams parse their typed error codes.
     #[test]
-    fn v2_note_nullifier_and_transaction_error_codes_parse_as_typed_errors() {
+    fn v2_note_nullifier_and_transaction_reasons_parse_as_typed_errors() {
         let cases = [
             (
                 RpcEndpoint::SyncNotes,
-                1,
-                EndpointError::NoteSync(NoteSyncError::DeserializationFailed),
+                ErrorReason::InvalidRange,
+                EndpointError::NoteSync(NoteSyncError::InvalidBlockRange),
             ),
             (
                 RpcEndpoint::SyncNotes,
-                2,
-                EndpointError::NoteSync(NoteSyncError::InvalidBlockRange),
-            ),
-            (RpcEndpoint::SyncNotes, 3, EndpointError::NoteSync(NoteSyncError::FutureBlock)),
-            (
-                RpcEndpoint::SyncNullifiers,
-                1,
-                EndpointError::SyncNullifiers(SyncNullifiersError::DeserializationFailed),
+                ErrorReason::FutureTarget,
+                EndpointError::NoteSync(NoteSyncError::FutureBlock),
             ),
             (
                 RpcEndpoint::SyncNullifiers,
-                2,
+                ErrorReason::InvalidRange,
                 EndpointError::SyncNullifiers(SyncNullifiersError::InvalidBlockRange),
             ),
             (
                 RpcEndpoint::SyncNullifiers,
-                3,
+                ErrorReason::FutureTarget,
                 EndpointError::SyncNullifiers(SyncNullifiersError::FutureBlock),
             ),
             (
                 RpcEndpoint::SyncNullifiers,
-                6,
+                ErrorReason::InvalidPrefixLength,
                 EndpointError::SyncNullifiers(SyncNullifiersError::InvalidPrefixLength),
             ),
             (
                 RpcEndpoint::SyncTransactions,
-                1,
-                EndpointError::SyncTransactions(SyncTransactionsError::DeserializationFailed),
-            ),
-            (
-                RpcEndpoint::SyncTransactions,
-                2,
+                ErrorReason::InvalidRange,
                 EndpointError::SyncTransactions(SyncTransactionsError::InvalidBlockRange),
             ),
             (
                 RpcEndpoint::SyncTransactions,
-                3,
+                ErrorReason::FutureTarget,
                 EndpointError::SyncTransactions(SyncTransactionsError::FutureBlock),
             ),
             (
                 RpcEndpoint::GetTransactionsById,
-                0,
+                ErrorReason::InternalError,
                 EndpointError::GetTransactionsById(GetTransactionsByIdError::Internal),
             ),
             (
                 RpcEndpoint::GetTransactionsById,
-                1,
-                EndpointError::GetTransactionsById(GetTransactionsByIdError::DeserializationFailed),
-            ),
-            (
-                RpcEndpoint::GetTransactionsById,
-                2,
+                ErrorReason::MissingTarget,
                 EndpointError::GetTransactionsById(GetTransactionsByIdError::MissingTarget),
             ),
             (
                 RpcEndpoint::GetTransactionsById,
-                3,
+                ErrorReason::FutureTarget,
                 EndpointError::GetTransactionsById(GetTransactionsByIdError::FutureTarget),
             ),
         ];
 
-        for (endpoint, code, expected) in cases {
-            assert_eq!(parse_v2_node_error(endpoint, &[code], "message"), Some(expected));
+        for (endpoint, reason, expected) in cases {
+            let status = v2_status(NODE_ERROR_DOMAIN, reason.as_str_name());
+            assert_eq!(parse_v2_node_error(endpoint, &status), Some(expected));
         }
     }
 }

@@ -25,6 +25,9 @@ use crate::store::{Store, StoreError};
 use crate::transaction::{TransactionObserver, TransactionProver};
 use crate::{Client, ClientError, ClientRng, ClientRngBox, grpc_support};
 
+mod genesis;
+pub use genesis::GenesisConfig;
+
 // CONSTANTS
 // ================================================================================================
 
@@ -144,8 +147,8 @@ pub struct ClientBuilder<AUTH> {
     endpoint: Option<Endpoint>,
     /// An optional shared source manager for MASM source information.
     source_manager: Option<Arc<dyn SourceManagerSync>>,
-    /// An optional genesis block header and protocol configuration to store on build.
-    genesis: Option<(BlockHeader, ProtocolConfig)>,
+    /// The genesis data that the client starts with.
+    genesis: GenesisConfig,
 }
 
 impl<AUTH> Default for ClientBuilder<AUTH> {
@@ -165,7 +168,7 @@ impl<AUTH> Default for ClientBuilder<AUTH> {
             #[cfg(feature = "tonic")]
             endpoint: None,
             source_manager: None,
-            genesis: None,
+            genesis: GenesisConfig::new(),
         }
     }
 }
@@ -186,6 +189,8 @@ where
     /// - **Prover**: Remote prover at [`MAINNET_PROVER_ENDPOINT`]
     /// - **Note transport**:
     ///   [`NOTE_TRANSPORT_MAINNET_ENDPOINT`](crate::note_transport::NOTE_TRANSPORT_MAINNET_ENDPOINT)
+    /// - **Genesis code**: the transaction kernel, the libraries that the client is built with, and
+    ///   the standard account components (see [`GenesisConfig::with_standard_code`])
     ///
     /// You still need to provide:
     /// - A store (via `.store()`)
@@ -216,6 +221,7 @@ where
                 timeout_ms: DEFAULT_GRPC_TIMEOUT_MS,
             }),
             endpoint: Some(endpoint),
+            genesis: GenesisConfig::new().with_standard_code(),
             ..Self::default()
         }
     }
@@ -460,15 +466,10 @@ where
         self
     }
 
-    /// Sets the genesis block header and its protocol configuration, which are stored when the
-    /// client is built.
+    /// Sets the genesis data that the client starts with.
     #[must_use]
-    pub fn seed_genesis(
-        mut self,
-        block_header: BlockHeader,
-        protocol_config: ProtocolConfig,
-    ) -> Self {
-        self.genesis = Some((block_header, protocol_config));
+    pub fn genesis(mut self, genesis: GenesisConfig) -> Self {
+        self.genesis = genesis;
         self
     }
 
@@ -525,7 +526,11 @@ where
         let source_manager: Arc<dyn SourceManagerSync> =
             self.source_manager.unwrap_or_else(|| Arc::new(DefaultSourceManager::default()));
 
-        if let Some((block_header, protocol_config)) = self.genesis {
+        let GenesisConfig {
+            block_header: genesis_block_header,
+            code: genesis_code,
+        } = self.genesis;
+        if let Some((block_header, protocol_config)) = genesis_block_header {
             store_genesis(store.as_ref(), block_header, protocol_config).await?;
         }
 
@@ -580,6 +585,7 @@ where
             cache_partial_mmr_in_memory: self.cache_partial_mmr_in_memory,
             partial_mmr: None,
             transaction_observers,
+            genesis_code,
         };
         Ok(client)
     }
@@ -589,7 +595,7 @@ where
 // ================================================================================================
 
 /// Stores `block_header` and `protocol_config` as the genesis of `store`. See
-/// [`ClientBuilder::seed_genesis`].
+/// [`GenesisConfig::with_block_header`].
 async fn store_genesis(
     store: &dyn Store,
     block_header: BlockHeader,

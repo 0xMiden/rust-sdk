@@ -62,7 +62,7 @@ miden-tx-batch  = { default-features = false, version = "=1.0.0-rc.1" }
 miden-usdcx     = { default-features = false, version = "=1.0.0-rc.1" }
 
 # Miden node dependencies
-miden-node-proto-build = { default-features = false, version = "=1.0.0-alpha.1" }
+miden-node-proto-build = { default-features = false, version = "=1.0.0-alpha.2" }
 
 # Miden VM dependencies
 miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.2" }

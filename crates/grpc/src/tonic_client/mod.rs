@@ -22,7 +22,7 @@ use miden_protocol::account::AccountId;
 use miden_protocol::address::NetworkId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber, SignedBlock};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::mmr::MmrProof;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag};
@@ -443,6 +443,17 @@ impl NodeRpcClient for GrpcClient {
             }
         }
         Ok(witnesses)
+    }
+
+    async fn sync_code_registry(
+        &self,
+        block_from: Option<BlockNumber>,
+        block_to: BlockNumber,
+    ) -> Result<BlockCodePatch, RpcError> {
+        self.call(v2::SyncCodeRegistry {
+            range: v2::SyncRange::new(block_from, block_to),
+        })
+        .await
     }
 
     async fn get_transaction_encryption_key(

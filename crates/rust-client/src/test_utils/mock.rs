@@ -19,15 +19,16 @@ use miden_protocol::account::{
     StorageSlotType,
 };
 use miden_protocol::address::NetworkId;
-use miden_protocol::assembly::mast::SparseMastForest;
+use miden_protocol::assembly::mast::{MastForest, SparseMastForest};
 use miden_protocol::asset::{AssetVault, PartialVault};
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber, SignedBlock};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{Forest, Mmr, MmrProof};
 use miden_protocol::crypto::merkle::smt::PartialSmt;
+use miden_protocol::errors::CodePatchError;
 use miden_protocol::note::{NoteAttachments, NoteHeader, NoteId, NoteScript, NoteTag};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
@@ -578,6 +579,42 @@ impl NodeRpcClient for MockRpcApi {
             .rev()
             .find_map(|chain| open(chain))
             .ok_or_else(|| RpcError::ExpectedDataMissing(format!("code tree {code_tree_root}")))
+    }
+
+    async fn sync_code_registry(
+        &self,
+        block_from: Option<BlockNumber>,
+        block_to: BlockNumber,
+    ) -> Result<BlockCodePatch, RpcError> {
+        if let Some(error) = self.take_failure(RpcEndpoint::SyncCodeRegistry) {
+            return Err(error);
+        }
+        let mock_chain = self.mock_chain.read();
+        // The node reports an internal error if the merged code exceeds the limits of a patch.
+        let to_patch = |forests: &[&MastForest]| {
+            merge_code_forests(forests).map_err(|err| RpcError::RequestError {
+                endpoint: RpcEndpoint::SyncCodeRegistry,
+                error_kind: crate::rpc::GrpcError::Internal,
+                endpoint_error: None,
+                source: Some(Box::new(err)),
+            })
+        };
+
+        // The genesis block of the mock chain does not carry the genesis registry as a patch. The
+        // registry at `block_to` holds the code of all blocks up to it.
+        let Some(block_from) = block_from else {
+            let historical_chains = self.historical_chains.read();
+            let chain_at_target = historical_chains.get(&block_to).map_or(&*mock_chain, |c| &**c);
+            return to_patch(&[chain_at_target.code_registry().mast().as_ref()]);
+        };
+
+        let forests: Vec<&MastForest> = mock_chain
+            .proven_blocks()
+            .iter()
+            .filter(|block| (block_from + 1..=block_to).contains(&block.header().block_num()))
+            .map(|block| block.body().code_patch().mast().as_ref())
+            .collect();
+        to_patch(&forests)
     }
 
     /// Returns note updates in the inclusive block range `[block_from, block_to]`. Only notes that
@@ -1240,6 +1277,19 @@ impl NodeRpcClient for MockRpcApi {
 
 // HELPERS
 // ================================================================================================
+
+/// Merges MAST forests into one code patch, as the node does.
+///
+/// A merged forest can hold a procedure digest more than once, and a patch cannot. The extraction
+/// keeps one node for each digest.
+fn merge_code_forests(forests: &[&MastForest]) -> Result<BlockCodePatch, CodePatchError> {
+    let (forest, _) =
+        MastForest::merge(forests.iter().copied()).map_err(CodePatchError::MastForestMerge)?;
+    let (forest, _) = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())
+        .and_then(|selected| selected.to_mast_forest_with_externals())
+        .map_err(CodePatchError::MastForestMerge)?;
+    BlockCodePatch::new(Arc::new(forest))
+}
 
 /// Returns `code` with the procedure bodies from the code registry of the chain, as the node does.
 ///

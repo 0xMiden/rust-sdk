@@ -141,6 +141,21 @@ mod tests {
     use super::*;
     use crate::tests::create_test_store;
 
+    /// Adds the procedures to the code registry and to the code tree in one transaction.
+    async fn insert_procedures(
+        store: &SqliteStore,
+        procedures: Vec<Arc<MastForest>>,
+        expected_root: CodeTreeRoot,
+    ) -> Result<(), StoreError> {
+        store
+            .interact_with_connection(move |conn| {
+                crate::with_write_tx(conn, |tx| {
+                    SqliteStore::write_procedures(tx, &procedures, expected_root)
+                })
+            })
+            .await
+    }
+
     fn procedure_roots_of(procedure: &MastForest) -> BTreeSet<ProcedureRoot> {
         procedure.local_procedure_digests().map(ProcedureRoot::from_raw).collect()
     }
@@ -204,7 +219,7 @@ mod tests {
         let protocol = ProtocolLib::default().mast_forest().clone();
         let expected_root = code_tree_of(&[&protocol]).root();
 
-        store.insert_procedures(vec![protocol.clone()], expected_root).await.unwrap();
+        insert_procedures(&store, vec![protocol.clone()], expected_root).await.unwrap();
 
         for procedure_root in procedure_roots_of(&protocol) {
             let stored = store.get_procedure(procedure_root).await.unwrap().unwrap();
@@ -223,9 +238,8 @@ mod tests {
 
         let protocol_root = code_tree_of(&[&protocol]).root();
         let code_tree = code_tree_of(&[&protocol, &standards]);
-        store.insert_procedures(vec![protocol.clone()], protocol_root).await.unwrap();
-        store
-            .insert_procedures(vec![standards.clone()], code_tree.root())
+        insert_procedures(&store, vec![protocol.clone()], protocol_root).await.unwrap();
+        insert_procedures(&store, vec![standards.clone()], code_tree.root())
             .await
             .unwrap();
 
@@ -269,8 +283,8 @@ mod tests {
         for (first, second) in [(&protocol, &standards), (&standards, &protocol)] {
             let store = create_test_store().await;
             let first_root = code_tree_of(&[first]).root();
-            store.insert_procedures(vec![first.clone()], first_root).await.unwrap();
-            store.insert_procedures(vec![second.clone()], combined_root).await.unwrap();
+            insert_procedures(&store, vec![first.clone()], first_root).await.unwrap();
+            insert_procedures(&store, vec![second.clone()], combined_root).await.unwrap();
 
             for procedure_root in &shared_roots {
                 let stored = store.get_procedure(*procedure_root).await.unwrap().unwrap();
@@ -285,16 +299,16 @@ mod tests {
         let protocol = ProtocolLib::default().mast_forest().clone();
         let root = code_tree_of(&[&protocol]).root();
 
-        store.insert_procedures(vec![protocol.clone()], root).await.unwrap();
+        insert_procedures(&store, vec![protocol.clone()], root).await.unwrap();
         let counts = row_counts(&store).await;
 
-        store.insert_procedures(vec![protocol], root).await.unwrap();
-        store.insert_procedures(vec![], root).await.unwrap();
+        insert_procedures(&store, vec![protocol], root).await.unwrap();
+        insert_procedures(&store, vec![], root).await.unwrap();
 
         assert_eq!(store.get_code_tree_root().await.unwrap(), root);
         assert_eq!(row_counts(&store).await, counts);
         assert!(matches!(
-            store.insert_procedures(vec![], wrong_code_tree_root()).await,
+            insert_procedures(&store, vec![], wrong_code_tree_root()).await,
             Err(StoreError::MerkleStoreError(MerkleError::ConflictingRoots { .. }))
         ));
     }
@@ -307,10 +321,10 @@ mod tests {
         let root = code_tree_of(&[&superset]).root();
 
         let store = create_test_store().await;
-        store.insert_procedures(vec![superset.clone()], root).await.unwrap();
+        insert_procedures(&store, vec![superset.clone()], root).await.unwrap();
         assert_eq!(row_counts(&store).await, (1, 2));
 
-        store.insert_procedures(vec![subset.clone()], root).await.unwrap();
+        insert_procedures(&store, vec![subset.clone()], root).await.unwrap();
         assert_eq!(row_counts(&store).await, (1, 2));
         for procedure_root in procedure_roots_of(&subset) {
             let stored = store.get_procedure(procedure_root).await.unwrap().unwrap();
@@ -319,8 +333,7 @@ mod tests {
 
         // The same rule holds when both forests arrive in one insert call.
         let batch_store = create_test_store().await;
-        batch_store
-            .insert_procedures(vec![superset.clone(), subset], root)
+        insert_procedures(&batch_store, vec![superset.clone(), subset], root)
             .await
             .unwrap();
         assert_eq!(row_counts(&batch_store).await, (1, 2));
@@ -333,8 +346,7 @@ mod tests {
         let protocol = ProtocolLib::default().mast_forest().clone();
 
         // A single-chunk mismatch rolls back cleanly.
-        let err = store
-            .insert_procedures(vec![protocol], wrong_code_tree_root())
+        let err = insert_procedures(&store, vec![protocol], wrong_code_tree_root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -347,8 +359,7 @@ mod tests {
         // A multi-chunk mismatch rolls back every chunk atomically.
         let large = mast_forest_with_procs(0..2_112);
         let large_tree = code_tree_of(&[&large]);
-        let err = store
-            .insert_procedures(vec![large.clone()], wrong_code_tree_root())
+        let err = insert_procedures(&store, vec![large.clone()], wrong_code_tree_root())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -359,7 +370,7 @@ mod tests {
         assert_eq!(row_counts(&store).await, (0, 0));
 
         // Applying the same multi-chunk batch with the expected root succeeds.
-        store.insert_procedures(vec![large.clone()], large_tree.root()).await.unwrap();
+        insert_procedures(&store, vec![large.clone()], large_tree.root()).await.unwrap();
         assert_eq!(store.get_code_tree_root().await.unwrap(), large_tree.root());
         assert_eq!(row_counts(&store).await, (1, 2_112));
 
@@ -371,8 +382,7 @@ mod tests {
         // tree without inserting an orphan forest.
         let extra = mast_forest_with_procs(2_112..2_120);
         let combined_tree = code_tree_of(&[&large, &extra]);
-        store
-            .insert_procedures(vec![large.clone(), extra.clone()], combined_tree.root())
+        insert_procedures(&store, vec![large.clone(), extra.clone()], combined_tree.root())
             .await
             .unwrap();
         assert_eq!(store.get_code_tree_root().await.unwrap(), combined_tree.root());
@@ -405,7 +415,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(store.insert_procedures(vec![protocol], expected_root).await.is_err());
+        assert!(insert_procedures(&store, vec![protocol], expected_root).await.is_err());
         assert_eq!(store.get_code_tree_root().await.unwrap(), empty_root);
     }
 
@@ -424,16 +434,14 @@ mod tests {
         let f1 = mast_forest_with_procs(1..2);
         let f2 = mast_forest_with_procs(2..3);
         let f3 = mast_forest_with_procs(3..4);
-        store
-            .insert_procedures(vec![f1.clone()], code_tree_of(&[&f1]).root())
+        insert_procedures(&store, vec![f1.clone()], code_tree_of(&[&f1]).root())
             .await
             .unwrap();
-        store
-            .insert_procedures(vec![f2.clone()], code_tree_of(&[&f1, &f2]).root())
+        insert_procedures(&store, vec![f2.clone()], code_tree_of(&[&f1, &f2]).root())
             .await
             .unwrap();
         let code_tree = code_tree_of(&[&f1, &f2, &f3]);
-        store.insert_procedures(vec![f3.clone()], code_tree.root()).await.unwrap();
+        insert_procedures(&store, vec![f3.clone()], code_tree.root()).await.unwrap();
 
         // Write an account lineage using the global revision counter (which starts at 1, below the
         // code tree lineage's version).
@@ -469,7 +477,9 @@ mod tests {
         // Advance the code tree again, then update the existing account lineage at a lower version.
         let f4 = mast_forest_with_procs(4..5);
         let final_code_tree = code_tree_of(&[&f1, &f2, &f3, &f4]);
-        store.insert_procedures(vec![f4.clone()], final_code_tree.root()).await.unwrap();
+        insert_procedures(&store, vec![f4.clone()], final_code_tree.root())
+            .await
+            .unwrap();
 
         let updated_asset: Asset = FungibleAsset::new(account_id, 250).unwrap().into();
         let updated_vault_root = AssetVault::new(&[updated_asset]).unwrap().root();

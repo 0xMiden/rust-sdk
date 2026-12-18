@@ -621,6 +621,8 @@ pub trait Store: Send + Sync {
     ///     locked.
     /// - Storing new MMR authentication nodes.
     /// - Updating the tracked public accounts.
+    /// - Adding the code that the update carries to the code registry. The implementation must
+    ///   reject the update if the resulting code tree root is not the root that the update carries.
     /// - Storing the protocol configuration the update carries, before the sync height advances.
     ///
     /// The caller must check that the sync height of the store is [`StateSyncUpdate::block_from`]
@@ -660,28 +662,6 @@ pub trait Store: Send + Sync {
 
     // CODE REGISTRY
     // --------------------------------------------------------------------------------------------
-
-    /// Adds the procedures of canonical on-chain MAST forests to the code registry and to the code
-    /// tree, and verifies that the updated code tree root equals `expected_root`.
-    ///
-    /// The store updates the code registry and the code tree together. If the resulting root does
-    /// not equal `expected_root` or if a write fails, the store rolls back all changes.
-    ///
-    /// Callers must pass only procedures that are committed on-chain. Passing unregistered local
-    /// procedures causes the code tree to diverge from the chain.
-    ///
-    /// A procedure that is already registered keeps the MAST forest that first registered it. The
-    /// store does not save a MAST forest whose procedures are all already registered.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::MerkleStoreError`] with [`MerkleError::ConflictingRoots`] if the
-    /// resulting code tree root does not equal `expected_root`.
-    async fn insert_procedures(
-        &self,
-        procedures: Vec<Arc<MastForest>>,
-        expected_root: CodeTreeRoot,
-    ) -> Result<(), StoreError>;
 
     /// Returns the MAST forest that holds the procedure, or `None` if the procedure is not
     /// registered.

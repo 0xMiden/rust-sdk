@@ -319,6 +319,7 @@ pub use errors::*;
 #[cfg(feature = "tonic")]
 pub use miden_client_grpc::remote_prover::{self, RemoteTransactionProver};
 use miden_protocol::assembly::SourceManagerSync;
+use miden_protocol::assembly::mast::MastForest;
 pub use miden_protocol::{
     EMPTY_WORD,
     Felt,
@@ -412,6 +413,9 @@ pub struct Client<AUTH> {
     partial_mmr: Option<CachedPartialMmr>,
     /// Observers fired by `apply_transaction`. See [`Client::with_transaction_observer`].
     transaction_observers: Vec<Arc<dyn transaction::TransactionObserver>>,
+    /// The code that the genesis block of the chain registered. See
+    /// [`GenesisConfig::with_code`](builder::GenesisConfig::with_code).
+    genesis_code: Vec<Arc<MastForest>>,
 }
 
 /// Cached [`PartialMmr`] with a two-part freshness fingerprint:

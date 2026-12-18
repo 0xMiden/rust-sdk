@@ -70,6 +70,7 @@ use alloc::vec::Vec;
 
 use miden_client_core::store::AccountRecord;
 use miden_protocol::account::{AccountCode, AccountCodeInterface, AccountId, PartialAccount};
+use miden_protocol::assembly::mast::{MastForest, SparseMastForest};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -82,6 +83,7 @@ use miden_protocol::note::{
     NoteId,
     NoteRecipient,
     NoteScript,
+    NoteScriptRoot,
     NoteTag,
 };
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -107,7 +109,11 @@ use crate::note::{NoteScreenerError, NoteUpdates, StandardNote};
 use crate::rpc::domain::account::{AccountFetch, GetAccountRequest, VaultFetch};
 use crate::rpc::encryption::{TransactionEncryptionKey, seal_transaction_inputs};
 use crate::rpc::{AccountStateAt, NodeRpcClient, RpcError};
-use crate::store::data_store::{ClientDataStore, build_partial_mmr_and_headers_with_fallback};
+use crate::store::data_store::{
+    ClientDataStore,
+    build_partial_mmr_and_headers_with_fallback,
+    is_known_code,
+};
 use crate::store::input_note_states::ExpectedNoteState;
 use crate::store::{
     InputNoteRecord,
@@ -582,6 +588,7 @@ where
         stored_note_records.retain(InputNoteRecord::is_authenticated);
 
         let notes = transaction_request.build_input_notes(stored_note_records)?;
+        let notes = self.with_note_script_code(notes).await?;
 
         let output_recipients = transaction_request
             .expected_output_own_notes()
@@ -651,6 +658,53 @@ where
             block_num,
             ignore_invalid_notes,
         })
+    }
+
+    /// Returns `notes` with the code of each note script that holds only its root.
+    ///
+    /// The node returns a public note with the root of its script. The validators execute a
+    /// transaction with the code in its inputs and in the built-in libraries. The inputs must hold
+    /// the code of any other script, and the code registry of the store provides it. A script that
+    /// the registry does not hold stays unchanged.
+    async fn with_note_script_code(
+        &self,
+        notes: InputNotes<InputNote>,
+    ) -> Result<InputNotes<InputNote>, ClientError> {
+        let mut resolved_notes = Vec::with_capacity(notes.num_notes().into());
+        for input_note in notes.into_vec() {
+            let script = input_note.note().script();
+            let root = script.root();
+            let needs_code = script.mast().local_procedure_digests().next().is_none()
+                && !is_known_code(root.as_word());
+            let script = if needs_code {
+                self.store
+                    .get_procedure(root.into())
+                    .await?
+                    .and_then(|forest| note_script_from_forest(&forest, root))
+            } else {
+                None
+            };
+            let Some(script) = script else {
+                resolved_notes.push(input_note);
+                continue;
+            };
+
+            let proof = input_note.proof().cloned();
+            let (assets, metadata, recipient, attachments) = input_note.into_note().into_parts();
+            let (serial_num, _, storage) = recipient.into_parts();
+            let note = Note::with_attachments(
+                assets,
+                metadata.into_partial_metadata(),
+                NoteRecipient::new(serial_num, script, storage),
+                attachments,
+            );
+            resolved_notes.push(match proof {
+                Some(proof) => InputNote::authenticated(note, proof),
+                None => InputNote::unauthenticated(note),
+            });
+        }
+
+        Ok(InputNotes::new_unchecked(resolved_notes))
     }
 
     /// Proves the specified transaction using the prover configured for this client.
@@ -1493,6 +1547,17 @@ pub(crate) struct PreparedTransaction {
     pub(crate) block_numbers: BTreeSet<BlockNumber>,
     pub(crate) block_num: BlockNumber,
     pub(crate) ignore_invalid_notes: bool,
+}
+
+/// Returns the note script with root `root` and only the code that it reaches in `forest`.
+fn note_script_from_forest(forest: &MastForest, root: NoteScriptRoot) -> Option<NoteScript> {
+    let source_root = forest.find_procedure_root(root.as_word())?;
+    let (mast, _) =
+        SparseMastForest::from_procedure_roots_with_externals(forest, &[source_root], |_| false)
+            .and_then(|selected| selected.to_mast_forest_with_externals())
+            .ok()?;
+    let entrypoint = mast.find_procedure_root(root.as_word())?;
+    NoteScript::from_parts(Arc::new(mast), entrypoint).ok()
 }
 
 /// Helper to get the account outgoing assets.

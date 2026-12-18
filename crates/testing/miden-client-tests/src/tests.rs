@@ -2624,6 +2624,14 @@ async fn execution_input_cache_matches_uncached_reads() {
 /// from the data store.
 #[tokio::test]
 async fn data_store_reads_mast_forests_from_the_store() {
+    use miden_client::note::NoteUpdates;
+    use miden_client::sync::{
+        AccountUpdates,
+        CodeRegistryUpdate,
+        PartialBlockchainUpdates,
+        StateSyncUpdate,
+        TransactionUpdates,
+    };
     use miden_client::testing::{ClientDataStore, DataStore};
     use miden_protocol::ProtocolLib;
     use miden_protocol::block::code_tree::CodeTree;
@@ -2652,11 +2660,18 @@ async fn data_store_reads_mast_forests_from_the_store() {
         CodeTree::with_entries(registered.local_procedure_digests().map(ProcedureRoot::from_raw))
             .unwrap()
             .root();
-    client
-        .test_store()
-        .insert_procedures(vec![registered.clone()], expected_root)
-        .await
-        .unwrap();
+    let sync_height = client.get_sync_height().await.unwrap();
+    let update = StateSyncUpdate::from_parts(
+        sync_height,
+        sync_height,
+        PartialBlockchainUpdates::default(),
+        NoteUpdates::default(),
+        TransactionUpdates::default(),
+        AccountUpdates::default(),
+        None,
+    )
+    .with_code_registry_update(CodeRegistryUpdate::new(vec![registered.clone()], expected_root));
+    client.test_store().apply_state_sync(update).await.unwrap();
     let registered_root = registered.local_procedure_digests().next().unwrap();
 
     let forest = data_store

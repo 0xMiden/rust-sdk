@@ -147,6 +147,9 @@ impl StateSyncUpdate {
 }
 
 /// The code that a sync adds to the code registry of the store.
+///
+/// The code must be committed on-chain. A procedure that the code registry already holds keeps the
+/// MAST forest that first registered it.
 #[derive(Debug, Clone)]
 pub struct CodeRegistryUpdate {
     /// The code to add. The code registry can already hold a part of it.

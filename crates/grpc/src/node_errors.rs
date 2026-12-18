@@ -111,6 +111,7 @@ pub(crate) fn parse_node_error(
         | RpcEndpoint::GetAccountStorageWitnesses
         | RpcEndpoint::GetAccountVaultWitnesses
         | RpcEndpoint::GetAccountWitnesses
+        | RpcEndpoint::SyncAccount
         | RpcEndpoint::GetTransactionsById
         | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::SyncCodeRegistry
@@ -123,6 +124,15 @@ pub(crate) fn parse_node_error(
         | RpcEndpoint::IsAccountAllowed
         | RpcEndpoint::IsInvitationCodeValid => None,
     }
+}
+
+/// Returns `true` if the node rejects a `SyncAccount` request because the account holds more
+/// entries than the node sends in one response.
+pub(crate) fn is_account_too_large(status: &Status) -> bool {
+    status.get_details_error_info().is_some_and(|info| {
+        info.domain == NODE_ERROR_DOMAIN
+            && info.reason == ErrorReason::AccountTooLarge.as_str_name()
+    })
 }
 
 /// Decode the node's `google.rpc.ErrorInfo`. Keep the gRPC status for unknown reasons and domains.
@@ -150,6 +160,7 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
         GetTransactionsById,
         SubmitProvenBatch,
         SubmitProvenTx,
+        SyncAccount,
         SyncAccountVault,
         SyncChainMmr,
         SyncNotes,
@@ -172,7 +183,8 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
             GetAccountInfos
             | GetAccountStorageWitnesses
             | GetAccountVaultWitnesses
-            | GetAccountWitnesses,
+            | GetAccountWitnesses
+            | SyncAccount,
             reason,
         ) => parse_v2_account_error(reason)?.into(),
         (GetCodeWitnesses, InternalError) => GetCodeWitnessesError::Internal.into(),
@@ -287,6 +299,7 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::GetAccountStorageWitnesses
         | RpcEndpoint::GetAccountVaultWitnesses
         | RpcEndpoint::GetAccountWitnesses
+        | RpcEndpoint::SyncAccount
         | RpcEndpoint::SyncChainMmr
         | RpcEndpoint::Status
         | RpcEndpoint::GetCodeWitnesses

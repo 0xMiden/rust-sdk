@@ -84,6 +84,7 @@ pub enum RpcEndpoint {
     GetAccountStorageWitnesses,
     GetAccountVaultWitnesses,
     GetAccountWitnesses,
+    SyncAccount,
     RegisterAccount,
     IsAccountAllowed,
     IsInvitationCodeValid,
@@ -120,6 +121,7 @@ impl RpcEndpoint {
             RpcEndpoint::GetAccountStorageWitnesses => "GetAccountStorageWitnesses",
             RpcEndpoint::GetAccountVaultWitnesses => "GetAccountVaultWitnesses",
             RpcEndpoint::GetAccountWitnesses => "GetAccountWitnesses",
+            RpcEndpoint::SyncAccount => "SyncAccount",
             RpcEndpoint::RegisterAccount => "RegisterAccount",
             RpcEndpoint::IsAccountAllowed => "IsAccountAllowed",
             RpcEndpoint::IsInvitationCodeValid => "IsInvitationCodeValid",
@@ -167,6 +169,7 @@ impl RpcEndpoint {
             | RpcEndpoint::GetAccountStorageWitnesses
             | RpcEndpoint::GetAccountVaultWitnesses
             | RpcEndpoint::GetAccountWitnesses
+            | RpcEndpoint::SyncAccount
             | RpcEndpoint::IsAccountAllowed
             | RpcEndpoint::IsInvitationCodeValid
             | RpcEndpoint::GetBlockByNumber
@@ -205,6 +208,7 @@ impl fmt::Display for RpcEndpoint {
             },
             RpcEndpoint::GetAccountVaultWitnesses => write!(f, "get_account_vault_witnesses"),
             RpcEndpoint::GetAccountWitnesses => write!(f, "get_account_witnesses"),
+            RpcEndpoint::SyncAccount => write!(f, "sync_account"),
             RpcEndpoint::RegisterAccount => write!(f, "register_account"),
             RpcEndpoint::IsAccountAllowed => write!(f, "is_account_allowed"),
             RpcEndpoint::IsInvitationCodeValid => write!(f, "is_invitation_code_valid"),

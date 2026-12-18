@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use miden_client_core::errors::node::{EndpointError, GetAccountError};
@@ -10,6 +11,7 @@ use miden_client_core::rpc::domain::account::{
     AccountVaultDetails,
     GetAccountRequest,
     StorageMapEntries,
+    StorageMapEntry,
     StorageMapFetch,
     VaultFetch,
 };
@@ -25,17 +27,21 @@ use miden_protocol::account::{
     StorageSlotType,
 };
 use miden_protocol::assembly::mast::{ExternalNodeBuilder, MastForest};
-use miden_protocol::asset::PartialVault;
+use miden_protocol::asset::{Asset, AssetId, PartialVault};
 use miden_protocol::block::BlockNumber;
 
 use super::{
+    AccountContents,
     AccountHeaders,
     AccountInfo,
+    AccountSync,
     GetAccountInfos,
     GetAccountStorageWitnesses,
     GetAccountVaultWitnesses,
     GetAccountWitnesses,
     GetBlockHeaderByNumber,
+    SyncAccount,
+    SyncRange,
 };
 use crate::validation::verify_block_num;
 use crate::{GrpcClient, RpcMethod};
@@ -47,12 +53,13 @@ use crate::{GrpcClient, RpcMethod};
 /// - [`GetBlockHeaderByNumber`], if the request reads the account at the chain tip.
 /// - [`GetAccountWitnesses`].
 /// - [`GetAccountInfos`], for a public account.
+/// - [`SyncAccount`], if the request asks for all entries of a storage map or for all assets.
 /// - [`GetAccountStorageWitnesses`], if the request holds keys of storage maps.
 /// - [`GetAccountVaultWitnesses`], if the request holds asset IDs.
 ///
-/// The response does not carry the entries of a full storage map or the assets of a full vault. A
-/// request for all entries of a map gets [`StorageMapEntries::LimitExceeded`], and a request for
-/// all assets gets [`AccountVaultDetails::TooManyAssets`].
+/// The node does not send an account that is over its entry limit in one response. For this
+/// account, a request for all entries of a map gets [`StorageMapEntries::LimitExceeded`], and a
+/// request for all assets gets [`AccountVaultDetails::TooManyAssets`].
 ///
 /// The node sends the procedure roots of the account code. If the request holds code with the same
 /// commitment, the response carries that code. If it does not, the response carries code that
@@ -115,38 +122,42 @@ impl RpcMethod for GetAccount {
                 _ => account_code_from_roots(&procedure_roots)?,
             };
 
-            let map_details =
-                fetch_map_details(client, account_id, block_num, &storage_header, fetch.storage())
-                    .await?;
+            let changed_vault = match fetch.vault() {
+                VaultFetch::Always => true,
+                VaultFetch::IfChangedFrom(root) => *root != account_header.vault_root(),
+                VaultFetch::Skip | VaultFetch::Assets(_) => false,
+            };
+            let contents =
+                if changed_vault || requests_all_entries(&storage_header, fetch.storage()) {
+                    fetch_snapshot(client, account_id, block_num).await?
+                } else {
+                    None
+                };
+            let (maps, vault) = contents.map(|contents| (contents.maps, contents.vault)).unzip();
+
+            let map_details = fetch_map_details(
+                client,
+                account_id,
+                block_num,
+                &storage_header,
+                fetch.storage(),
+                maps,
+            )
+            .await?;
             let storage_details = AccountStorageDetails { header: storage_header, map_details };
             storage_details.validate_against_request(fetch.storage())?;
 
-            let vault_details = match fetch.vault() {
-                VaultFetch::Skip => AccountVaultDetails::Assets(Vec::new()),
-                VaultFetch::IfChangedFrom(root) if *root == account_header.vault_root() => {
-                    AccountVaultDetails::Assets(Vec::new())
-                },
-                VaultFetch::Always | VaultFetch::IfChangedFrom(_) => {
-                    AccountVaultDetails::TooManyAssets
-                },
-                // The node does not prove an empty list of assets.
-                VaultFetch::Assets(asset_ids) if asset_ids.is_empty() => {
-                    AccountVaultDetails::Partial(PartialVault::new(account_header.vault_root()))
-                },
-                VaultFetch::Assets(asset_ids) => {
-                    let asset_ids: Vec<_> = asset_ids.iter().copied().collect();
-                    AccountVaultDetails::Partial(
-                        client
-                            .call(GetAccountVaultWitnesses {
-                                account_id,
-                                block_num,
-                                asset_ids: &asset_ids,
-                            })
-                            .await?,
-                    )
-                },
-            }
-            .validate_against_request(account_header.vault_root(), fetch.vault())?;
+            let vault_root = account_header.vault_root();
+            let vault_details = fetch_vault_details(
+                client,
+                account_id,
+                block_num,
+                vault_root,
+                fetch.vault(),
+                vault,
+            )
+            .await?
+            .validate_against_request(vault_root, fetch.vault())?;
 
             Some(AccountDetails {
                 header: account_header,
@@ -182,20 +193,103 @@ impl RpcMethod for GetAccount {
     }
 }
 
+/// Returns all storage map entries and all assets of the account at `block_num`. Returns `None` for
+/// an account that is over the entry limit of the node.
+async fn fetch_snapshot(
+    client: &GrpcClient,
+    account_id: AccountId,
+    block_num: BlockNumber,
+) -> Result<Option<AccountContents>, RpcError> {
+    let range = SyncRange::new(None, block_num);
+    match client.call(SyncAccount { account_id, range }).await? {
+        AccountSync::Snapshot(contents) => Ok(Some(contents)),
+        AccountSync::TooLarge => Ok(None),
+        AccountSync::Delta(_) => {
+            Err(RpcError::InvalidResponse("node returned a delta for a snapshot request".into()))
+        },
+    }
+}
+
+/// Returns the vault details that answer `vault_fetch`.
+///
+/// `assets` holds all assets of the account. `None` stands for an account that is over the entry
+/// limit of the node, or for a request that does not ask for all assets.
+async fn fetch_vault_details(
+    client: &GrpcClient,
+    account_id: AccountId,
+    block_num: BlockNumber,
+    vault_root: Word,
+    vault_fetch: &VaultFetch,
+    assets: Option<BTreeMap<AssetId, Option<Asset>>>,
+) -> Result<AccountVaultDetails, RpcError> {
+    Ok(match vault_fetch {
+        VaultFetch::Skip => AccountVaultDetails::Assets(Vec::new()),
+        VaultFetch::IfChangedFrom(root) if *root == vault_root => {
+            AccountVaultDetails::Assets(Vec::new())
+        },
+        VaultFetch::Always | VaultFetch::IfChangedFrom(_) => match assets {
+            Some(assets) => AccountVaultDetails::Assets(
+                assets.into_values().collect::<Option<Vec<_>>>().ok_or_else(|| {
+                    RpcError::InvalidResponse(
+                        "node returned a snapshot with a removed asset".into(),
+                    )
+                })?,
+            ),
+            None => AccountVaultDetails::TooManyAssets,
+        },
+        // The node does not prove an empty list of assets.
+        VaultFetch::Assets(asset_ids) if asset_ids.is_empty() => {
+            AccountVaultDetails::Partial(PartialVault::new(vault_root))
+        },
+        VaultFetch::Assets(asset_ids) => {
+            let asset_ids: Vec<_> = asset_ids.iter().copied().collect();
+            AccountVaultDetails::Partial(
+                client
+                    .call(GetAccountVaultWitnesses {
+                        account_id,
+                        block_num,
+                        asset_ids: &asset_ids,
+                    })
+                    .await?,
+            )
+        },
+    })
+}
+
+/// Returns `true` if `storage` asks for all entries of a storage map.
+fn requests_all_entries(storage_header: &AccountStorageHeader, storage: &StorageMapFetch) -> bool {
+    match storage {
+        StorageMapFetch::Skip => false,
+        StorageMapFetch::All => {
+            storage_header.slots().any(|slot| slot.slot_type() == StorageSlotType::Map)
+        },
+        StorageMapFetch::Slots(requirements) => {
+            requirements.inner().iter().any(|(_, keys)| keys.is_empty())
+        },
+    }
+}
+
 /// Returns the map details that answer `storage`.
 ///
 /// A slot with keys gets a proof for these keys. A slot without keys stands for all entries of the
-/// map, which this API does not send in one response.
+/// map, which come from `maps`. `maps` holds the entries of the maps that are not empty. `None`
+/// stands for an account that is over the entry limit of the node.
 async fn fetch_map_details(
     client: &GrpcClient,
     account_id: AccountId,
     block_num: BlockNumber,
     storage_header: &AccountStorageHeader,
     storage: &StorageMapFetch,
+    mut maps: Option<BTreeMap<StorageSlotName, Vec<StorageMapEntry>>>,
 ) -> Result<Vec<AccountStorageMapDetails>, RpcError> {
-    let limit_exceeded = |slot_name: StorageSlotName| AccountStorageMapDetails {
-        slot_name,
-        entries: StorageMapEntries::LimitExceeded,
+    let mut all_entries = |slot_name: StorageSlotName| {
+        let entries = match &mut maps {
+            Some(maps) => {
+                StorageMapEntries::AllEntries(maps.remove(&slot_name).unwrap_or_default())
+            },
+            None => StorageMapEntries::LimitExceeded,
+        };
+        AccountStorageMapDetails { slot_name, entries }
     };
 
     let requirements = match storage {
@@ -204,7 +298,7 @@ async fn fetch_map_details(
             return Ok(storage_header
                 .slots()
                 .filter(|slot| slot.slot_type() == StorageSlotType::Map)
-                .map(|slot| limit_exceeded(slot.name().clone()))
+                .map(|slot| all_entries(slot.name().clone()))
                 .collect());
         },
         StorageMapFetch::Slots(requirements) => requirements,
@@ -214,7 +308,7 @@ async fn fetch_map_details(
     let mut maps: Vec<(StorageSlotName, Vec<StorageMapKey>)> = Vec::new();
     for (slot_name, keys) in requirements.inner() {
         if keys.is_empty() {
-            map_details.push(limit_exceeded(slot_name.clone()));
+            map_details.push(all_entries(slot_name.clone()));
         } else {
             maps.push((slot_name.clone(), keys.clone()));
         }

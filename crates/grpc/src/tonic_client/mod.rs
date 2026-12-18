@@ -601,7 +601,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         note_tags: &BTreeSet<NoteTag>,
     ) -> Result<Vec<SyncNotesBlock>, RpcError> {
-        self.sync_notes_v2(block_from, block_to, note_tags).await
+        sync::sync_notes(self, block_from, block_to, note_tags).await
     }
 
     async fn sync_nullifiers(
@@ -610,7 +610,7 @@ impl NodeRpcClient for GrpcClient {
         block_from: BlockNumber,
         block_to: BlockNumber,
     ) -> Result<Vec<NullifierUpdate>, RpcError> {
-        self.sync_nullifiers_v2(prefixes, block_from, block_to).await
+        sync::sync_nullifiers(self, prefixes, block_from, block_to).await
     }
 
     async fn get_block_by_number(
@@ -639,7 +639,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_id: AccountId,
     ) -> Result<StorageMapInfo, RpcError> {
-        self.sync_storage_maps_v2(block_from, block_to, account_id).await
+        sync::sync_storage_maps(self, block_from, block_to, account_id).await
     }
 
     async fn sync_account_vault(
@@ -648,7 +648,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_id: AccountId,
     ) -> Result<AccountVaultInfo, RpcError> {
-        self.sync_account_vault_v2(block_from, block_to, account_id).await
+        sync::sync_account_vault(self, block_from, block_to, account_id).await
     }
 
     async fn sync_transactions(
@@ -657,7 +657,7 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_ids: Vec<AccountId>,
     ) -> Result<Vec<TransactionRecord>, RpcError> {
-        self.sync_transactions_v2(block_from, block_to, &account_ids).await
+        sync::sync_transactions(self, block_from, block_to, &account_ids).await
     }
 
     async fn get_network_id(&self) -> Result<NetworkId, RpcError> {

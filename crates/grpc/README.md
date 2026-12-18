@@ -18,14 +18,14 @@ On native targets, the clients use the `tonic` transport with TLS. On `wasm32` t
 Add to `Cargo.toml`:
 
 ```toml
-miden-client-core = { version = "0.19" }
-miden-client-grpc = { version = "0.19" }
+miden-client-core = { version = "1.0.0-rc.1" }
+miden-client-grpc = { version = "1.0.0-rc.1" }
 ```
 
 To build for `wasm32`, turn off the default features:
 
 ```toml
-miden-client-grpc = { version = "0.19", default-features = false }
+miden-client-grpc = { version = "1.0.0-rc.1", default-features = false }
 ```
 
 ## Usage

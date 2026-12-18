@@ -150,17 +150,17 @@ impl GrpcClient {
         // The stream sends the changes in block order, so the last value of a key is its value at
         // `block_to`.
         let mut map_entries: BTreeMap<StorageSlotName, StorageMapPatchEntries> = BTreeMap::new();
+        let mut removed_maps = BTreeSet::new();
         while let Some(update) = updates.next().await {
             let v2::StorageMapUpdate { slot_name, change, .. } = update?;
             match change {
                 v2::StorageMapChange::EntryUpdate { key, value } => {
                     map_entries.entry(slot_name).or_default().insert(key, value);
                 },
-                // TODO: report the removal to the caller. The result holds only the entries that
-                // the stream sends after the removal, so a caller that applies it to older entries
-                // keeps the keys that the removal deleted.
+                // The entries that the stream sent before the removal are not in the map.
                 v2::StorageMapChange::MapRemoved => {
                     map_entries.remove(&slot_name);
+                    removed_maps.insert(slot_name);
                 },
             }
         }
@@ -169,6 +169,7 @@ impl GrpcClient {
             chain_tip: block_to,
             block_number: block_to,
             map_entries,
+            removed_maps,
         })
     }
 

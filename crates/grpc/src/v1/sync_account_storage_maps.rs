@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use miden_client_core::errors::RpcError;
 use miden_client_core::rpc::RpcEndpoint;
@@ -59,7 +59,12 @@ impl RpcMethod for SyncAccountStorageMaps {
             }
         };
 
-        Ok(StorageMapInfo { chain_tip, block_number, map_entries })
+        Ok(StorageMapInfo {
+            chain_tip,
+            block_number,
+            map_entries,
+            removed_maps: BTreeSet::new(),
+        })
     }
 
     fn validate(&self, _output: &Self::Output) -> Result<(), RpcError> {

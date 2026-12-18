@@ -1393,10 +1393,26 @@ impl StateSync {
             .await
             .map_err(ClientError::RpcError)?;
 
+        // The updates of a removed map do not tell an empty map from a slot that is not in the
+        // storage. The storage header of the account does.
+        let mut map_entries = map_info.map_entries;
+        for slot_name in &map_info.removed_maps {
+            let is_map =
+                details.storage_details.header.slots().any(|slot| {
+                    slot.name() == slot_name && slot.slot_type() == StorageSlotType::Map
+                });
+            if is_map {
+                map_entries.entry(slot_name.clone()).or_default();
+            } else {
+                map_entries.remove(slot_name);
+            }
+        }
+
         let patch = build_account_patch(
             &details.header,
             value_slot_updates,
-            map_info.map_entries,
+            map_entries,
+            &map_info.removed_maps,
             vault_info.vault_patch,
             details.code.clone(),
             local_header.code_commitment(),

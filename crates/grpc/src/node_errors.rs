@@ -8,6 +8,7 @@ use miden_client_core::errors::node::{
     GetNoteScriptByRootError,
     GetNotesByIdError,
     GetTransactionLogsError,
+    GetTransactionsByIdError,
     NoteSyncError,
     RegisterAccountError,
     SyncAccountStorageMapsError,
@@ -18,7 +19,30 @@ use miden_client_core::errors::node::{
 };
 use miden_client_core::rpc::RpcEndpoint;
 
-/// Parses the application-level error code into a typed error for the given endpoint.
+/// Node RPC API version that issued a status error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApiVersion {
+    V1,
+    V2,
+}
+
+/// Parses the application-level error code into a typed error for the given endpoint and API
+/// version.
+///
+/// Returns `None` if details are empty or if the endpoint does not define typed errors.
+pub(crate) fn parse_node_error_for_version(
+    version: ApiVersion,
+    endpoint: RpcEndpoint,
+    details: &[u8],
+    message: &str,
+) -> Option<EndpointError> {
+    match version {
+        ApiVersion::V1 => parse_node_error(endpoint, details, message),
+        ApiVersion::V2 => parse_v2_node_error(endpoint, details, message),
+    }
+}
+
+/// Parses the application-level error code into a typed error for the given `v1` endpoint.
 ///
 /// Returns `None` if details are empty or if the endpoint doesn't have typed errors.
 pub(crate) fn parse_node_error(
@@ -68,6 +92,9 @@ pub(crate) fn parse_node_error(
         RpcEndpoint::GetTransactionLogs => Some(EndpointError::GetTransactionLogs(
             GetTransactionLogsError::from_code(code, message),
         )),
+        RpcEndpoint::GetTransactionsById => Some(EndpointError::GetTransactionsById(
+            GetTransactionsByIdError::from_code(code, message),
+        )),
         // These endpoints don't have typed errors from the node
         RpcEndpoint::Status
         | RpcEndpoint::GetLimits
@@ -78,6 +105,40 @@ pub(crate) fn parse_node_error(
         | RpcEndpoint::RegisterAccount
         | RpcEndpoint::IsAccountAllowed
         | RpcEndpoint::IsInvitationCodeValid => None,
+    }
+}
+
+/// Parses the application-level error code into a typed error for the given `v2` endpoint.
+///
+/// The finite `v2` synchronization streams number their codes independently of the `v1` unary
+/// methods.
+pub(crate) fn parse_v2_node_error(
+    endpoint: RpcEndpoint,
+    details: &[u8],
+    message: &str,
+) -> Option<EndpointError> {
+    let code = *details.first()?;
+
+    match endpoint {
+        RpcEndpoint::SyncNotes => {
+            Some(EndpointError::NoteSync(NoteSyncError::from_v2_code(code, message)))
+        },
+        RpcEndpoint::SyncNullifiers => {
+            Some(EndpointError::SyncNullifiers(SyncNullifiersError::from_v2_code(code, message)))
+        },
+        RpcEndpoint::SyncAccountVault => Some(EndpointError::SyncAccountVault(
+            SyncAccountVaultError::from_v2_code(code, message),
+        )),
+        RpcEndpoint::SyncStorageMaps => Some(EndpointError::SyncStorageMaps(
+            SyncAccountStorageMapsError::from_v2_code(code, message),
+        )),
+        RpcEndpoint::SyncTransactions => Some(EndpointError::SyncTransactions(
+            SyncTransactionsError::from_v2_code(code, message),
+        )),
+        RpcEndpoint::GetTransactionsById => Some(EndpointError::GetTransactionsById(
+            GetTransactionsByIdError::from_code(code, message),
+        )),
+        other => parse_node_error(other, details, message),
     }
 }
 
@@ -109,6 +170,7 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::GetNetworkNoteStatus
         | RpcEndpoint::GetTransactionEncryptionKey
         | RpcEndpoint::GetTransactionLogs
+        | RpcEndpoint::GetTransactionsById
         | RpcEndpoint::BlockSubscription
         | RpcEndpoint::ProofSubscription
         | RpcEndpoint::IsAccountAllowed
@@ -222,5 +284,143 @@ mod tests {
             }))
         );
         assert_eq!(parse_node_error(RpcEndpoint::GetTransactionLogs, &[], "message"), None);
+    }
+
+    /// Account state `v2` streams number their error codes independently of `v1`.
+    #[test]
+    fn v2_account_sync_error_codes_parse_as_typed_errors() {
+        let cases = [
+            (
+                RpcEndpoint::SyncAccountVault,
+                1,
+                EndpointError::SyncAccountVault(SyncAccountVaultError::DeserializationFailed),
+            ),
+            (
+                RpcEndpoint::SyncAccountVault,
+                2,
+                EndpointError::SyncAccountVault(SyncAccountVaultError::InvalidBlockRange),
+            ),
+            (
+                RpcEndpoint::SyncAccountVault,
+                3,
+                EndpointError::SyncAccountVault(SyncAccountVaultError::FutureBlock),
+            ),
+            (
+                RpcEndpoint::SyncAccountVault,
+                4,
+                EndpointError::SyncAccountVault(SyncAccountVaultError::HistoryUnavailable),
+            ),
+            (
+                RpcEndpoint::SyncAccountVault,
+                6,
+                EndpointError::SyncAccountVault(SyncAccountVaultError::AccountNotPublic),
+            ),
+            (
+                RpcEndpoint::SyncStorageMaps,
+                1,
+                EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::DeserializationFailed),
+            ),
+            (
+                RpcEndpoint::SyncStorageMaps,
+                2,
+                EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::InvalidBlockRange),
+            ),
+            (
+                RpcEndpoint::SyncStorageMaps,
+                3,
+                EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::FutureBlock),
+            ),
+            (
+                RpcEndpoint::SyncStorageMaps,
+                4,
+                EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::HistoryUnavailable),
+            ),
+            (
+                RpcEndpoint::SyncStorageMaps,
+                6,
+                EndpointError::SyncStorageMaps(SyncAccountStorageMapsError::AccountNotPublic),
+            ),
+        ];
+
+        for (endpoint, code, expected) in cases {
+            assert_eq!(parse_v2_node_error(endpoint, &[code], "message"), Some(expected));
+        }
+    }
+
+    /// Note, nullifier, and transaction `v2` streams parse their typed error codes.
+    #[test]
+    fn v2_note_nullifier_and_transaction_error_codes_parse_as_typed_errors() {
+        let cases = [
+            (
+                RpcEndpoint::SyncNotes,
+                1,
+                EndpointError::NoteSync(NoteSyncError::DeserializationFailed),
+            ),
+            (
+                RpcEndpoint::SyncNotes,
+                2,
+                EndpointError::NoteSync(NoteSyncError::InvalidBlockRange),
+            ),
+            (RpcEndpoint::SyncNotes, 3, EndpointError::NoteSync(NoteSyncError::FutureBlock)),
+            (
+                RpcEndpoint::SyncNullifiers,
+                1,
+                EndpointError::SyncNullifiers(SyncNullifiersError::DeserializationFailed),
+            ),
+            (
+                RpcEndpoint::SyncNullifiers,
+                2,
+                EndpointError::SyncNullifiers(SyncNullifiersError::InvalidBlockRange),
+            ),
+            (
+                RpcEndpoint::SyncNullifiers,
+                3,
+                EndpointError::SyncNullifiers(SyncNullifiersError::FutureBlock),
+            ),
+            (
+                RpcEndpoint::SyncNullifiers,
+                6,
+                EndpointError::SyncNullifiers(SyncNullifiersError::InvalidPrefixLength),
+            ),
+            (
+                RpcEndpoint::SyncTransactions,
+                1,
+                EndpointError::SyncTransactions(SyncTransactionsError::DeserializationFailed),
+            ),
+            (
+                RpcEndpoint::SyncTransactions,
+                2,
+                EndpointError::SyncTransactions(SyncTransactionsError::InvalidBlockRange),
+            ),
+            (
+                RpcEndpoint::SyncTransactions,
+                3,
+                EndpointError::SyncTransactions(SyncTransactionsError::FutureBlock),
+            ),
+            (
+                RpcEndpoint::GetTransactionsById,
+                0,
+                EndpointError::GetTransactionsById(GetTransactionsByIdError::Internal),
+            ),
+            (
+                RpcEndpoint::GetTransactionsById,
+                1,
+                EndpointError::GetTransactionsById(GetTransactionsByIdError::DeserializationFailed),
+            ),
+            (
+                RpcEndpoint::GetTransactionsById,
+                2,
+                EndpointError::GetTransactionsById(GetTransactionsByIdError::MissingTarget),
+            ),
+            (
+                RpcEndpoint::GetTransactionsById,
+                3,
+                EndpointError::GetTransactionsById(GetTransactionsByIdError::FutureTarget),
+            ),
+        ];
+
+        for (endpoint, code, expected) in cases {
+            assert_eq!(parse_v2_node_error(endpoint, &[code], "message"), Some(expected));
+        }
     }
 }

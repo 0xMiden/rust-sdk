@@ -2,7 +2,7 @@
 //!
 //! - [`GrpcClient`] implements the `miden-client-core` `NodeRpcClient` trait for a Miden node.
 //!   [`GrpcClient::call`] calls one endpoint of a specific node RPC API version, such as the types
-//!   in [`v1`]. [`GrpcClient::subscribe`] opens one server-streaming endpoint.
+//!   in [`v1`] and [`v2`]. [`GrpcClient::subscribe`] opens one server-streaming endpoint.
 //! - [`note_transport::GrpcNoteTransportClient`] implements the `miden-client-core`
 //!   `NoteTransportClient` trait for the note transport service.
 //! - [`remote_prover::RemoteTransactionProver`] proves transactions on a remote prover.
@@ -32,3 +32,4 @@ mod pagination;
 mod validation;
 
 pub mod v1;
+pub mod v2;

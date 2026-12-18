@@ -2946,6 +2946,7 @@ dependencies = [
  "hex",
  "miden-agglayer",
  "miden-client",
+ "miden-client-grpc",
  "miden-client-sqlite-store",
  "miden-protocol 1.0.0-rc.1 (git+https://github.com/0xMiden/protocol?rev=f852ae6e195218a3e6ff49133feee81b93b34aa1)",
  "rand 0.10.3",
@@ -3301,8 +3302,8 @@ dependencies = [
 
 [[package]]
 name = "miden-node-proto-build"
-version = "0.18.3"
-source = "git+https://github.com/0xMiden/node?rev=cb483a65e9ad45cdfe5a1297fb2c8b779ede3053#cb483a65e9ad45cdfe5a1297fb2c8b779ede3053"
+version = "0.18.4"
+source = "git+https://github.com/0xMiden/node?rev=d77870069a61ecb05943f5c29c29edf04beba05f#d77870069a61ecb05943f5c29c29edf04beba05f"
 dependencies = [
  "build-rs",
  "codegen",

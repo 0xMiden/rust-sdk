@@ -95,6 +95,7 @@ pub enum RpcEndpoint {
     GetNetworkNoteStatus,
     GetTransactionEncryptionKey,
     GetTransactionLogs,
+    GetTransactionsById,
     BlockSubscription,
     ProofSubscription,
 }
@@ -124,6 +125,7 @@ impl RpcEndpoint {
             RpcEndpoint::GetLimits => "GetLimits",
             RpcEndpoint::GetNetworkNoteStatus => "GetNetworkNoteStatus",
             RpcEndpoint::GetTransactionLogs => "GetTransactionLogs",
+            RpcEndpoint::GetTransactionsById => "GetTransactionsById",
             RpcEndpoint::BlockSubscription => "BlockSubscription",
             RpcEndpoint::ProofSubscription => "ProofSubscription",
         }
@@ -161,6 +163,7 @@ impl RpcEndpoint {
             | RpcEndpoint::GetNetworkNoteStatus
             | RpcEndpoint::GetTransactionEncryptionKey
             | RpcEndpoint::GetTransactionLogs
+            | RpcEndpoint::GetTransactionsById
             | RpcEndpoint::BlockSubscription
             | RpcEndpoint::ProofSubscription => true,
         }
@@ -197,6 +200,7 @@ impl fmt::Display for RpcEndpoint {
             RpcEndpoint::GetLimits => write!(f, "get_limits"),
             RpcEndpoint::GetNetworkNoteStatus => write!(f, "get_network_note_status"),
             RpcEndpoint::GetTransactionLogs => write!(f, "get_transaction_logs"),
+            RpcEndpoint::GetTransactionsById => write!(f, "get_transactions_by_id"),
             RpcEndpoint::BlockSubscription => write!(f, "block_subscription"),
             RpcEndpoint::ProofSubscription => write!(f, "proof_subscription"),
         }

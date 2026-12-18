@@ -62,7 +62,7 @@ miden-tx-batch  = { default-features = false, git = "https://github.com/0xMiden/
 miden-usdcx     = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
 
 # Miden node dependencies
-miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "cb483a65e9ad45cdfe5a1297fb2c8b779ede3053" }
+miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "d77870069a61ecb05943f5c29c29edf04beba05f" }
 
 # Miden VM dependencies
 miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.1" }

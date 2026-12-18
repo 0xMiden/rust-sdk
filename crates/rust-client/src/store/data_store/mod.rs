@@ -574,7 +574,17 @@ impl DataStore for ClientDataStore {
         code_tree_root: CodeTreeRoot,
         procedure_roots: Vec<ProcedureRoot>,
     ) -> Result<Vec<CodeWitness>, DataStoreError> {
-        // TODO: Fetch code witnesses from the local store when the code tree roots match.
+        // The store holds the code tree of the last synced block. The node provides the witnesses
+        // against any other code tree.
+        let local_code_tree_root = self.store.get_code_tree_root().await.map_err(|err| {
+            DataStoreError::other_with_source("failed to read the code tree root", err)
+        })?;
+        if local_code_tree_root == code_tree_root {
+            return self.store.get_code_witnesses(code_tree_root, procedure_roots).await.map_err(
+                |err| DataStoreError::other_with_source("failed to open code witnesses", err),
+            );
+        }
+
         self.rpc_api
             .get_code_witnesses(code_tree_root, &procedure_roots)
             .await

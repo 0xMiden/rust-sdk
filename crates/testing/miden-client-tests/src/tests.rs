@@ -2680,6 +2680,36 @@ async fn data_store_reads_mast_forests_from_the_store() {
     assert!(data_store.get_mast_forest(missing_root).await.unwrap().is_none());
 }
 
+/// The data store opens code witnesses against the code tree of the last synced block from the
+/// store. It does not request them from the node.
+#[tokio::test]
+async fn data_store_opens_code_witnesses_of_the_synced_code_tree_from_the_store() {
+    use miden_client::testing::{ClientDataStore, DataStore};
+    use miden_protocol::ProtocolLib;
+    use miden_protocol::code::ProcedureRoot;
+
+    let (mut client, mock_rpc_api) = Box::pin(create_test_client()).await;
+    mock_rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+    let data_store =
+        ClientDataStore::new(client.test_store().clone(), client.test_rpc_api().clone());
+
+    let code_tree_root = client.get_latest_block_header().await.unwrap().code_tree_root();
+    let protocol_root =
+        ProtocolLib::default().mast_forest().local_procedure_digests().next().unwrap();
+
+    // The call fails if the data store requests the witnesses from the node.
+    mock_rpc_api.fail_next_call(
+        RpcEndpoint::GetCodeWitnesses,
+        RpcError::InvalidResponse("the data store requested the code witnesses".into()),
+    );
+    let witnesses = data_store
+        .get_code_witnesses(code_tree_root, vec![ProcedureRoot::from_raw(protocol_root)])
+        .await
+        .unwrap();
+    assert_eq!(witnesses.len(), 1);
+}
+
 #[tokio::test]
 async fn get_output_notes() {
     let (mut client, mock_rpc_api) = Box::pin(create_test_client()).await;

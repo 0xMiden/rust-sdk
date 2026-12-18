@@ -1,4 +1,3 @@
-use miden_client_core::errors::GrpcError;
 use miden_client_core::errors::node::{
     AddTransactionError,
     EndpointError,
@@ -18,6 +17,7 @@ use miden_client_core::errors::node::{
     SyncNullifiersError,
     SyncTransactionsError,
 };
+use miden_client_core::errors::{AcceptHeaderContext, AcceptHeaderError, GrpcError};
 use miden_client_core::rpc::RpcEndpoint;
 use tonic::Status;
 use tonic_types::StatusExt;
@@ -123,6 +123,31 @@ pub(crate) fn parse_node_error(
         | RpcEndpoint::RegisterAccount
         | RpcEndpoint::IsAccountAllowed
         | RpcEndpoint::IsInvitationCodeValid => None,
+    }
+}
+
+/// Returns the error for a `v2` call that the node rejects because of its `accept` header.
+///
+/// A missing genesis commitment and a genesis commitment of a different network give the same error
+/// as an unsupported media type. The `v1` API reports these cases in the same way.
+pub(crate) fn parse_v2_accept_header_error(
+    status: &Status,
+    context: AcceptHeaderContext,
+) -> Option<AcceptHeaderError> {
+    let info = status.get_details_error_info()?;
+    if info.domain != NODE_ERROR_DOMAIN {
+        return None;
+    }
+    match ErrorReason::from_str_name(&info.reason)? {
+        ErrorReason::GenesisRequired
+        | ErrorReason::GenesisMismatch
+        | ErrorReason::UnsupportedAcceptMediaType => {
+            Some(AcceptHeaderError::NoSupportedMediaRange(context))
+        },
+        ErrorReason::InvalidAcceptHeader => {
+            Some(AcceptHeaderError::ParsingError(status.message().to_string()))
+        },
+        _ => None,
     }
 }
 
@@ -443,6 +468,32 @@ mod tests {
     fn v2_status(domain: &str, reason: &str) -> Status {
         let details = tonic_types::ErrorDetails::with_error_info(reason, domain, []);
         Status::with_error_details(tonic::Code::OutOfRange, "message", details)
+    }
+
+    #[test]
+    fn v2_accept_header_reasons_are_accept_header_errors() {
+        let context = || AcceptHeaderContext { genesis_commitment: "none".to_string() };
+
+        for reason in [
+            ErrorReason::GenesisRequired,
+            ErrorReason::GenesisMismatch,
+            ErrorReason::UnsupportedAcceptMediaType,
+        ] {
+            let status = v2_status(NODE_ERROR_DOMAIN, reason.as_str_name());
+            assert!(matches!(
+                parse_v2_accept_header_error(&status, context()),
+                Some(AcceptHeaderError::NoSupportedMediaRange(_))
+            ));
+        }
+
+        let status = v2_status(NODE_ERROR_DOMAIN, ErrorReason::InvalidAcceptHeader.as_str_name());
+        assert!(matches!(
+            parse_v2_accept_header_error(&status, context()),
+            Some(AcceptHeaderError::ParsingError(_))
+        ));
+
+        let status = v2_status(NODE_ERROR_DOMAIN, ErrorReason::FutureTarget.as_str_name());
+        assert!(parse_v2_accept_header_error(&status, context()).is_none());
     }
 
     #[test]

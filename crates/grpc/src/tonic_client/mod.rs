@@ -33,7 +33,12 @@ use miden_protocol::vm::ExecutionProof;
 use tonic::Status;
 
 use crate::generated::{self as proto};
-use crate::node_errors::{ApiVersion, parse_node_error_for_version, parse_status_error};
+use crate::node_errors::{
+    ApiVersion,
+    parse_node_error_for_version,
+    parse_status_error,
+    parse_v2_accept_header_error,
+};
 use crate::rpc_stream_method::{boxed, validate_items};
 use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1, v2};
 
@@ -724,7 +729,8 @@ fn rpc_error_from_status(
     let context = AcceptHeaderContext { genesis_commitment };
 
     if let Some(accept_error) =
-        AcceptHeaderError::try_from_message_with_context(status.message(), context)
+        AcceptHeaderError::try_from_message_with_context(status.message(), context.clone())
+            .or_else(|| parse_v2_accept_header_error(&status, context))
     {
         return RpcError::AcceptHeaderError(accept_error);
     }

@@ -4,7 +4,6 @@
 //! serve it answers each call with an `Unimplemented` status.
 
 mod block_subscription;
-mod get_account;
 mod get_account_infos;
 mod get_account_storage_witnesses;
 mod get_account_vault_witnesses;
@@ -33,7 +32,6 @@ mod sync_range;
 mod sync_transactions;
 
 pub use block_subscription::BlockSubscription;
-pub use get_account::GetAccount;
 pub use get_account_infos::{AccountHeaders, AccountInfo, GetAccountInfos};
 pub use get_account_storage_witnesses::GetAccountStorageWitnesses;
 pub use get_account_vault_witnesses::GetAccountVaultWitnesses;

@@ -1,21 +1,20 @@
+//! The parts of [`NodeRpcClient::get_account`](miden_client_core::rpc::NodeRpcClient::get_account)
+//! over the `miden.node.v2` API.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use miden_client_core::errors::node::{EndpointError, GetAccountError};
 use miden_client_core::errors::{GrpcError, RpcError};
+use miden_client_core::rpc::RpcEndpoint;
 use miden_client_core::rpc::domain::account::{
-    AccountDetails,
-    AccountProof,
-    AccountStorageDetails,
     AccountStorageMapDetails,
     AccountVaultDetails,
-    GetAccountRequest,
     StorageMapEntries,
     StorageMapEntry,
     StorageMapFetch,
     VaultFetch,
 };
-use miden_client_core::rpc::{AccountStateAt, RpcEndpoint};
 use miden_protocol::Word;
 use miden_protocol::account::{
     AccountCode,
@@ -32,172 +31,19 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::utils::IndexVec;
 use miden_protocol::vm::AdviceMap;
 
-use super::{
+use super::GrpcClient;
+use crate::v2::{
     AccountContents,
-    AccountHeaders,
-    AccountInfo,
     AccountSync,
-    GetAccountInfos,
     GetAccountStorageWitnesses,
     GetAccountVaultWitnesses,
-    GetAccountWitnesses,
-    GetBlockHeaderByNumber,
     SyncAccount,
     SyncRange,
 };
-use crate::validation::verify_block_num;
-use crate::{GrpcClient, RpcMethod};
-
-/// Fetches the proof of an account and, for an account with public state, its details.
-///
-/// The `v2` API has no single endpoint for this data. This method sends these requests:
-///
-/// - [`GetBlockHeaderByNumber`], if the request reads the account at the chain tip.
-/// - [`GetAccountWitnesses`].
-/// - [`GetAccountInfos`], for a public account.
-/// - [`SyncAccount`], if the request asks for all entries of a storage map or for all assets.
-/// - [`GetAccountStorageWitnesses`], if the request holds keys of storage maps.
-/// - [`GetAccountVaultWitnesses`], if the request holds asset IDs.
-///
-/// The node does not send an account that is over its entry limit in one response. For this
-/// account, a request for all entries of a map gets [`StorageMapEntries::LimitExceeded`], and a
-/// request for all assets gets [`AccountVaultDetails::TooManyAssets`].
-///
-/// The node sends the procedure roots of the account code. If the request holds code with the same
-/// commitment, the response carries that code. If it does not, the response carries code that
-/// refers to each procedure by its root. The code registry holds the code of these procedures.
-pub struct GetAccount {
-    /// The account, the block, and the details to fetch.
-    pub request: GetAccountRequest,
-}
-
-impl RpcMethod for GetAccount {
-    /// The block that the proof is for, and the proof.
-    type Output = (BlockNumber, AccountProof);
-
-    async fn execute(&self, client: &GrpcClient) -> Result<Self::Output, RpcError> {
-        let GetAccountRequest { account_id, fetch, at, known_code } = &self.request;
-        let account_id = *account_id;
-
-        let block_num = match *at {
-            AccountStateAt::Block(block_num) => block_num,
-            AccountStateAt::ChainTip => client
-                .call(GetBlockHeaderByNumber {
-                    block_num: None,
-                    include_mmr_proof: false,
-                    include_protocol_config: false,
-                })
-                .await?
-                .block_header
-                .block_num(),
-        };
-
-        let witness = client
-            .call(GetAccountWitnesses { block_num, account_ids: &[account_id] })
-            .await?
-            .pop()
-            .ok_or_else(|| RpcError::ExpectedDataMissing("AccountWitness".into()))?;
-
-        let details = if account_id.is_public() {
-            let headers = match client
-                .call(GetAccountInfos {
-                    block_num,
-                    accounts: &[(account_id, None)],
-                })
-                .await?
-                .pop()
-            {
-                Some(AccountInfo::Headers(headers)) => headers,
-                Some(AccountInfo::NotFound) => return Err(account_not_found()),
-                Some(AccountInfo::Unchanged) | None => {
-                    return Err(RpcError::ExpectedDataMissing("AccountHeaders".into()));
-                },
-            };
-            let AccountHeaders {
-                account_header,
-                storage_header,
-                procedure_roots,
-            } = headers;
-
-            let code = match known_code {
-                Some(code) if code.commitment() == account_header.code_commitment() => code.clone(),
-                _ => account_code_from_roots(&procedure_roots)?,
-            };
-
-            let changed_vault = match fetch.vault() {
-                VaultFetch::Always => true,
-                VaultFetch::IfChangedFrom(root) => *root != account_header.vault_root(),
-                VaultFetch::Skip | VaultFetch::Assets(_) => false,
-            };
-            let contents =
-                if changed_vault || requests_all_entries(&storage_header, fetch.storage()) {
-                    fetch_snapshot(client, account_id, block_num).await?
-                } else {
-                    None
-                };
-            let (maps, vault) = contents.map(|contents| (contents.maps, contents.vault)).unzip();
-
-            let map_details = fetch_map_details(
-                client,
-                account_id,
-                block_num,
-                &storage_header,
-                fetch.storage(),
-                maps,
-            )
-            .await?;
-            let storage_details = AccountStorageDetails { header: storage_header, map_details };
-            storage_details.validate_against_request(fetch.storage())?;
-
-            let vault_root = account_header.vault_root();
-            let vault_details = fetch_vault_details(
-                client,
-                account_id,
-                block_num,
-                vault_root,
-                fetch.vault(),
-                vault,
-            )
-            .await?
-            .validate_against_request(vault_root, fetch.vault())?;
-
-            Some(AccountDetails {
-                header: account_header,
-                storage_details,
-                code,
-                vault_details,
-            })
-        } else {
-            None
-        };
-
-        let proof = AccountProof::new(witness, details)
-            .map_err(|err| RpcError::InvalidResponse(err.to_string()))?;
-
-        Ok((block_num, proof))
-    }
-
-    fn validate(&self, (block_num, proof): &Self::Output) -> Result<(), RpcError> {
-        let requested = match self.request.at {
-            AccountStateAt::Block(number) => Some(number),
-            AccountStateAt::ChainTip => None,
-        };
-        verify_block_num(requested, *block_num)?;
-
-        if proof.account_id() != self.request.account_id {
-            return Err(RpcError::InvalidResponse(format!(
-                "node returned proof for account {} but {} was requested",
-                proof.account_id(),
-                self.request.account_id,
-            )));
-        }
-        Ok(())
-    }
-}
 
 /// Returns all storage map entries and all assets of the account at `block_num`. Returns `None` for
 /// an account that is over the entry limit of the node.
-async fn fetch_snapshot(
+pub(super) async fn fetch_snapshot(
     client: &GrpcClient,
     account_id: AccountId,
     block_num: BlockNumber,
@@ -216,7 +62,7 @@ async fn fetch_snapshot(
 ///
 /// `assets` holds all assets of the account. `None` stands for an account that is over the entry
 /// limit of the node, or for a request that does not ask for all assets.
-async fn fetch_vault_details(
+pub(super) async fn fetch_vault_details(
     client: &GrpcClient,
     account_id: AccountId,
     block_num: BlockNumber,
@@ -259,7 +105,10 @@ async fn fetch_vault_details(
 }
 
 /// Returns `true` if `storage` asks for all entries of a storage map.
-fn requests_all_entries(storage_header: &AccountStorageHeader, storage: &StorageMapFetch) -> bool {
+pub(super) fn requests_all_entries(
+    storage_header: &AccountStorageHeader,
+    storage: &StorageMapFetch,
+) -> bool {
     match storage {
         StorageMapFetch::Skip => false,
         StorageMapFetch::All => {
@@ -276,7 +125,7 @@ fn requests_all_entries(storage_header: &AccountStorageHeader, storage: &Storage
 /// A slot with keys gets a proof for these keys. A slot without keys stands for all entries of the
 /// map, which come from `maps`. `maps` holds the entries of the maps that are not empty. `None`
 /// stands for an account that is over the entry limit of the node.
-async fn fetch_map_details(
+pub(super) async fn fetch_map_details(
     client: &GrpcClient,
     account_id: AccountId,
     block_num: BlockNumber,
@@ -329,7 +178,7 @@ async fn fetch_map_details(
 /// Returns account code that refers to each procedure by its root.
 ///
 /// The code does not hold the code of the procedures.
-fn account_code_from_roots(procedure_roots: &[Word]) -> Result<AccountCode, RpcError> {
+pub(super) fn account_code_from_roots(procedure_roots: &[Word]) -> Result<AccountCode, RpcError> {
     let invalid_code = |err: &dyn core::fmt::Display| {
         RpcError::InvalidResponse(format!("invalid account code: {err}"))
     };
@@ -350,7 +199,7 @@ fn account_code_from_roots(procedure_roots: &[Word]) -> Result<AccountCode, RpcE
 }
 
 /// Returns the error for a public account that does not exist at the requested block.
-fn account_not_found() -> RpcError {
+pub(super) fn account_not_found() -> RpcError {
     RpcError::RequestError {
         endpoint: RpcEndpoint::GetAccountInfos,
         error_kind: GrpcError::NotFound,

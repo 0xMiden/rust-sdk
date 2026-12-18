@@ -3,7 +3,13 @@ use std::error::Error;
 
 use futures::{StreamExt, TryStreamExt};
 use miden_client_core::errors::{AcceptHeaderContext, AcceptHeaderError, GrpcError, RpcError};
-use miden_client_core::rpc::domain::account::{AccountProof, GetAccountRequest};
+use miden_client_core::rpc::domain::account::{
+    AccountDetails,
+    AccountProof,
+    AccountStorageDetails,
+    GetAccountRequest,
+    VaultFetch,
+};
 use miden_client_core::rpc::domain::account_vault::AccountVaultInfo;
 use miden_client_core::rpc::domain::block::{SubscribedBlock, SubscribedProof};
 use miden_client_core::rpc::domain::note::{FetchedNote, SyncNotesBlock};
@@ -16,7 +22,7 @@ use miden_client_core::rpc::encryption::{
     AttestedTransactionEncryptionKey,
     SealedTransactionInputs,
 };
-use miden_client_core::rpc::{NodeRpcClient, RpcEndpoint, RpcLimits};
+use miden_client_core::rpc::{AccountStateAt, NodeRpcClient, RpcEndpoint, RpcLimits};
 use miden_protocol::Word;
 use miden_protocol::account::{
     AccountId,
@@ -47,6 +53,7 @@ use crate::node_errors::{
 use crate::rpc_stream_method::{boxed, validate_items};
 use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1, v2};
 
+mod account;
 mod api_client;
 mod retry;
 
@@ -576,11 +583,124 @@ impl NodeRpcClient for GrpcClient {
     /// - There was an error sending the request to the node.
     /// - The answer had a `None` for one of the expected fields.
     /// - There is an error during storage deserialization.
+    /// The `miden.node.v2` API has no single endpoint for this data. This method calls
+    /// [`v2::GetAccountWitnesses`] and, for a public account, [`v2::GetAccountInfos`]. It calls
+    /// [`v2::SyncAccount`] if the request asks for all entries of a storage map or for all assets.
+    /// It calls [`v2::GetAccountStorageWitnesses`] and [`v2::GetAccountVaultWitnesses`] if the
+    /// request holds keys of storage maps or asset IDs.
+    ///
+    /// The node does not send an account that is over its entry limit in one response. For this
+    /// account, a request for all entries of a map gets `StorageMapEntries::LimitExceeded`, and a
+    /// request for all assets gets `AccountVaultDetails::TooManyAssets`.
+    ///
+    /// The node sends the procedure roots of the account code. If the request holds code with the
+    /// same commitment, the response carries that code. If it does not, the response carries code
+    /// that refers to each procedure by its root. The code registry holds the code of these
+    /// procedures.
     async fn get_account(
         &self,
         request: GetAccountRequest,
     ) -> Result<(BlockNumber, AccountProof), RpcError> {
-        self.call(v2::GetAccount { request }).await
+        let GetAccountRequest { account_id, fetch, at, known_code } = &request;
+        let account_id = *account_id;
+
+        let block_num = match *at {
+            AccountStateAt::Block(block_num) => block_num,
+            AccountStateAt::ChainTip => self
+                .call(v2::GetBlockHeaderByNumber {
+                    block_num: None,
+                    include_mmr_proof: false,
+                    include_protocol_config: false,
+                })
+                .await?
+                .block_header
+                .block_num(),
+        };
+
+        let witness = self
+            .call(v2::GetAccountWitnesses { block_num, account_ids: &[account_id] })
+            .await?
+            .pop()
+            .ok_or_else(|| RpcError::ExpectedDataMissing("AccountWitness".into()))?;
+
+        let details = if account_id.is_public() {
+            let headers = match self
+                .call(v2::GetAccountInfos {
+                    block_num,
+                    accounts: &[(account_id, None)],
+                })
+                .await?
+                .pop()
+            {
+                Some(v2::AccountInfo::Headers(headers)) => headers,
+                Some(v2::AccountInfo::NotFound) => return Err(account::account_not_found()),
+                Some(v2::AccountInfo::Unchanged) | None => {
+                    return Err(RpcError::ExpectedDataMissing("AccountHeaders".into()));
+                },
+            };
+            let v2::AccountHeaders {
+                account_header,
+                storage_header,
+                procedure_roots,
+            } = headers;
+
+            let code = match known_code {
+                Some(code) if code.commitment() == account_header.code_commitment() => code.clone(),
+                _ => account::account_code_from_roots(&procedure_roots)?,
+            };
+
+            let changed_vault = match fetch.vault() {
+                VaultFetch::Always => true,
+                VaultFetch::IfChangedFrom(root) => *root != account_header.vault_root(),
+                VaultFetch::Skip | VaultFetch::Assets(_) => false,
+            };
+            let contents = if changed_vault
+                || account::requests_all_entries(&storage_header, fetch.storage())
+            {
+                account::fetch_snapshot(self, account_id, block_num).await?
+            } else {
+                None
+            };
+            let (maps, vault) = contents.map(|contents| (contents.maps, contents.vault)).unzip();
+
+            let map_details = account::fetch_map_details(
+                self,
+                account_id,
+                block_num,
+                &storage_header,
+                fetch.storage(),
+                maps,
+            )
+            .await?;
+            let storage_details = AccountStorageDetails { header: storage_header, map_details };
+            storage_details.validate_against_request(fetch.storage())?;
+
+            let vault_root = account_header.vault_root();
+            let vault_details = account::fetch_vault_details(
+                self,
+                account_id,
+                block_num,
+                vault_root,
+                fetch.vault(),
+                vault,
+            )
+            .await?
+            .validate_against_request(vault_root, fetch.vault())?;
+
+            Some(AccountDetails {
+                header: account_header,
+                storage_details,
+                code,
+                vault_details,
+            })
+        } else {
+            None
+        };
+
+        let proof = AccountProof::new(witness, details)
+            .map_err(|err| RpcError::InvalidResponse(err.to_string()))?;
+
+        Ok((block_num, proof))
     }
 
     async fn register_account(

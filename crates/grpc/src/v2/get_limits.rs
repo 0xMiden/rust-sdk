@@ -22,6 +22,8 @@ pub struct LimitsResponse {
     pub transaction_ids_limit: u32,
     /// The maximum number of procedure roots in one `GetCodeWitnesses` request.
     pub procedure_roots_limit: u32,
+    /// The maximum number of asset IDs in one `GetAccountVaultWitnesses` request.
+    pub vault_assets_limit: u32,
 }
 
 impl RpcMethod for GetLimits {

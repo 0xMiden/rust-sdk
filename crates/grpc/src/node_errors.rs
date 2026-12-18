@@ -1,4 +1,3 @@
-use miden_client_core::errors::GrpcError;
 use miden_client_core::errors::node::{
     AddTransactionError,
     EndpointError,
@@ -18,6 +17,7 @@ use miden_client_core::errors::node::{
     SyncNullifiersError,
     SyncTransactionsError,
 };
+use miden_client_core::errors::{AcceptHeaderContext, AcceptHeaderError, GrpcError};
 use miden_client_core::rpc::RpcEndpoint;
 use tonic::Status;
 use tonic_types::StatusExt;
@@ -107,6 +107,11 @@ pub(crate) fn parse_node_error(
         )),
         // These endpoints have no typed v1 errors.
         RpcEndpoint::Status
+        | RpcEndpoint::GetAccountInfos
+        | RpcEndpoint::GetAccountStorageWitnesses
+        | RpcEndpoint::GetAccountVaultWitnesses
+        | RpcEndpoint::GetAccountWitnesses
+        | RpcEndpoint::SyncAccount
         | RpcEndpoint::GetTransactionsById
         | RpcEndpoint::GetCodeWitnesses
         | RpcEndpoint::SyncCodeRegistry
@@ -119,6 +124,40 @@ pub(crate) fn parse_node_error(
         | RpcEndpoint::IsAccountAllowed
         | RpcEndpoint::IsInvitationCodeValid => None,
     }
+}
+
+/// Returns the error for a `v2` call that the node rejects because of its `accept` header.
+///
+/// A missing genesis commitment and a genesis commitment of a different network give the same error
+/// as an unsupported media type. The `v1` API reports these cases in the same way.
+pub(crate) fn parse_v2_accept_header_error(
+    status: &Status,
+    context: AcceptHeaderContext,
+) -> Option<AcceptHeaderError> {
+    let info = status.get_details_error_info()?;
+    if info.domain != NODE_ERROR_DOMAIN {
+        return None;
+    }
+    match ErrorReason::from_str_name(&info.reason)? {
+        ErrorReason::GenesisRequired
+        | ErrorReason::GenesisMismatch
+        | ErrorReason::UnsupportedAcceptMediaType => {
+            Some(AcceptHeaderError::NoSupportedMediaRange(context))
+        },
+        ErrorReason::InvalidAcceptHeader => {
+            Some(AcceptHeaderError::ParsingError(status.message().to_string()))
+        },
+        _ => None,
+    }
+}
+
+/// Returns `true` if the node rejects a `SyncAccount` request because the account holds more
+/// entries than the node sends in one response.
+pub(crate) fn is_account_too_large(status: &Status) -> bool {
+    status.get_details_error_info().is_some_and(|info| {
+        info.domain == NODE_ERROR_DOMAIN
+            && info.reason == ErrorReason::AccountTooLarge.as_str_name()
+    })
 }
 
 /// Decode the node's `google.rpc.ErrorInfo`. Keep the gRPC status for unknown reasons and domains.
@@ -134,6 +173,10 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
         MissingTarget,
     };
     use RpcEndpoint::{
+        GetAccountInfos,
+        GetAccountStorageWitnesses,
+        GetAccountVaultWitnesses,
+        GetAccountWitnesses,
         GetBlockByNumber,
         GetBlockHeaderByNumber,
         GetCodeWitnesses,
@@ -142,6 +185,7 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
         GetTransactionsById,
         SubmitProvenBatch,
         SubmitProvenTx,
+        SyncAccount,
         SyncAccountVault,
         SyncChainMmr,
         SyncNotes,
@@ -160,6 +204,14 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
             let field = info.metadata.get("field").map(String::as_str);
             parse_v2_submission_error(reason, field, status.message())?.into()
         },
+        (
+            GetAccountInfos
+            | GetAccountStorageWitnesses
+            | GetAccountVaultWitnesses
+            | GetAccountWitnesses
+            | SyncAccount,
+            reason,
+        ) => parse_v2_account_error(reason)?.into(),
         (GetCodeWitnesses, InternalError) => GetCodeWitnessesError::Internal.into(),
         (GetCodeWitnesses, CodeTreeRootUnavailable) => {
             GetCodeWitnessesError::CodeTreeRootUnavailable.into()
@@ -195,6 +247,20 @@ fn parse_v2_node_error(endpoint: RpcEndpoint, status: &Status) -> Option<Endpoin
             SyncAccountStorageMapsError::HistoryUnavailable.into()
         },
         (SyncStorageMaps, AccountNotPublic) => SyncAccountStorageMapsError::AccountNotPublic.into(),
+        _ => return None,
+    })
+}
+
+/// Returns the account error for a reason that the `v2` account endpoints report.
+fn parse_v2_account_error(reason: ErrorReason) -> Option<GetAccountError> {
+    Some(match reason {
+        ErrorReason::InternalError => GetAccountError::Internal,
+        ErrorReason::AccountNotFound => GetAccountError::AccountNotFound,
+        ErrorReason::AccountNotPublic => GetAccountError::AccountNotPublic,
+        ErrorReason::FutureTarget => GetAccountError::UnknownBlock,
+        ErrorReason::HistoryUnavailable => GetAccountError::BlockPruned,
+        ErrorReason::StorageSlotNotFound => GetAccountError::StorageSlotNotFound,
+        ErrorReason::StorageSlotNotMap => GetAccountError::StorageSlotNotMap,
         _ => return None,
     })
 }
@@ -254,6 +320,11 @@ pub(crate) fn parse_status_error(
         | RpcEndpoint::GetNotesById
         | RpcEndpoint::GetNoteScriptByRoot
         | RpcEndpoint::GetAccount
+        | RpcEndpoint::GetAccountInfos
+        | RpcEndpoint::GetAccountStorageWitnesses
+        | RpcEndpoint::GetAccountVaultWitnesses
+        | RpcEndpoint::GetAccountWitnesses
+        | RpcEndpoint::SyncAccount
         | RpcEndpoint::SyncChainMmr
         | RpcEndpoint::Status
         | RpcEndpoint::GetCodeWitnesses
@@ -397,6 +468,32 @@ mod tests {
     fn v2_status(domain: &str, reason: &str) -> Status {
         let details = tonic_types::ErrorDetails::with_error_info(reason, domain, []);
         Status::with_error_details(tonic::Code::OutOfRange, "message", details)
+    }
+
+    #[test]
+    fn v2_accept_header_reasons_are_accept_header_errors() {
+        let context = || AcceptHeaderContext { genesis_commitment: "none".to_string() };
+
+        for reason in [
+            ErrorReason::GenesisRequired,
+            ErrorReason::GenesisMismatch,
+            ErrorReason::UnsupportedAcceptMediaType,
+        ] {
+            let status = v2_status(NODE_ERROR_DOMAIN, reason.as_str_name());
+            assert!(matches!(
+                parse_v2_accept_header_error(&status, context()),
+                Some(AcceptHeaderError::NoSupportedMediaRange(_))
+            ));
+        }
+
+        let status = v2_status(NODE_ERROR_DOMAIN, ErrorReason::InvalidAcceptHeader.as_str_name());
+        assert!(matches!(
+            parse_v2_accept_header_error(&status, context()),
+            Some(AcceptHeaderError::ParsingError(_))
+        ));
+
+        let status = v2_status(NODE_ERROR_DOMAIN, ErrorReason::FutureTarget.as_str_name());
+        assert!(parse_v2_accept_header_error(&status, context()).is_none());
     }
 
     #[test]

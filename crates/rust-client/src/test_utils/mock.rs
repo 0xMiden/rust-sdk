@@ -1196,6 +1196,7 @@ impl NodeRpcClient for MockRpcApi {
                     chain_tip: page_chain_tip,
                     block_number: page_block_number,
                     map_entries,
+                    removed_maps: BTreeSet::new(),
                 });
             }
 

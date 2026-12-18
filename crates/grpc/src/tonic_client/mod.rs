@@ -1,9 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use miden_client_core::errors::{AcceptHeaderContext, AcceptHeaderError, GrpcError, RpcError};
-use miden_client_core::rpc::domain::account::{AccountProof, GetAccountRequest};
+use miden_client_core::rpc::domain::account::{
+    AccountDetails,
+    AccountProof,
+    AccountStorageDetails,
+    GetAccountRequest,
+    VaultFetch,
+};
 use miden_client_core::rpc::domain::account_vault::AccountVaultInfo;
 use miden_client_core::rpc::domain::block::{SubscribedBlock, SubscribedProof};
 use miden_client_core::rpc::domain::note::{FetchedNote, SyncNotesBlock};
@@ -16,9 +22,14 @@ use miden_client_core::rpc::encryption::{
     AttestedTransactionEncryptionKey,
     SealedTransactionInputs,
 };
-use miden_client_core::rpc::{NodeRpcClient, RpcEndpoint, RpcLimits};
+use miden_client_core::rpc::{AccountStateAt, NodeRpcClient, RpcEndpoint, RpcLimits};
 use miden_protocol::Word;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{
+    AccountId,
+    AccountVaultPatch,
+    StorageMapPatchEntries,
+    StorageSlotName,
+};
 use miden_protocol::address::NetworkId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
@@ -33,10 +44,16 @@ use miden_protocol::vm::ExecutionProof;
 use tonic::Status;
 
 use crate::generated::{self as proto};
-use crate::node_errors::{ApiVersion, parse_node_error_for_version, parse_status_error};
+use crate::node_errors::{
+    ApiVersion,
+    parse_node_error_for_version,
+    parse_status_error,
+    parse_v2_accept_header_error,
+};
 use crate::rpc_stream_method::{boxed, validate_items};
 use crate::{Endpoint, RpcMethod, RpcStream, RpcStreamMethod, v1, v2};
 
+mod account;
 mod api_client;
 mod retry;
 
@@ -387,12 +404,13 @@ impl GrpcClient {
         )
         .await?;
         rpc_api
-            .status(proto::node::v1::StatusRequest {})
+            .v2
+            .status(proto::node::v2::StatusRequest {})
             .await
             .map_err(|status| {
-                self.rpc_error_from_status(ApiVersion::V1, RpcEndpoint::Status, status)
+                self.rpc_error_from_status(ApiVersion::V2, RpcEndpoint::Status, status)
             })
-            .map(tonic::Response::into_inner)
+            .map(|response| proto::node::v1::StatusResponse::from(response.into_inner()))
             .and_then(RpcStatusInfo::try_from)
     }
 
@@ -459,7 +477,7 @@ impl NodeRpcClient for GrpcClient {
     async fn get_transaction_encryption_key(
         &self,
     ) -> Result<AttestedTransactionEncryptionKey, RpcError> {
-        self.call(v1::GetTransactionEncryptionKey).await
+        self.call(v2::GetTransactionEncryptionKey).await
     }
 
     async fn submit_proven_transaction(
@@ -467,7 +485,7 @@ impl NodeRpcClient for GrpcClient {
         proven_transaction: &ProvenTransaction,
         sealed_transaction_inputs: SealedTransactionInputs,
     ) -> Result<BlockNumber, RpcError> {
-        self.call(v1::SubmitProvenTx {
+        self.call(v2::SubmitProvenTx {
             transaction: proven_transaction,
             sealed_transaction_inputs,
         })
@@ -480,7 +498,7 @@ impl NodeRpcClient for GrpcClient {
         proposed_batch: &ProposedBatch,
         sealed_transaction_inputs: Vec<SealedTransactionInputs>,
     ) -> Result<BlockNumber, RpcError> {
-        self.call(v1::SubmitProvenTxBatch {
+        self.call(v2::SubmitProvenTxBatch {
             proven_batch,
             proposed_batch,
             sealed_transaction_inputs,
@@ -494,7 +512,7 @@ impl NodeRpcClient for GrpcClient {
         include_mmr_proof: bool,
     ) -> Result<(BlockHeader, Option<MmrProof>), RpcError> {
         let response = self
-            .call(v1::GetBlockHeaderByNumber {
+            .call(v2::GetBlockHeaderByNumber {
                 block_num,
                 include_mmr_proof,
                 include_protocol_config: false,
@@ -506,7 +524,7 @@ impl NodeRpcClient for GrpcClient {
 
     async fn get_genesis_block_header(&self) -> Result<(BlockHeader, ProtocolConfig), RpcError> {
         let response = self
-            .call(v1::GetBlockHeaderByNumber {
+            .call(v2::GetBlockHeaderByNumber {
                 block_num: Some(BlockNumber::GENESIS),
                 include_mmr_proof: false,
                 include_protocol_config: true,
@@ -524,18 +542,27 @@ impl NodeRpcClient for GrpcClient {
         &self,
         block_from: BlockNumber,
     ) -> Result<RpcStream<SubscribedBlock>, RpcError> {
-        self.subscribe(v1::BlockSubscription::new(block_from)).await
+        self.subscribe(v2::BlockSubscription::new(block_from)).await
     }
 
     async fn subscribe_proofs(
         &self,
         block_from: BlockNumber,
     ) -> Result<RpcStream<SubscribedProof>, RpcError> {
-        self.subscribe(v1::ProofSubscription::new(block_from)).await
+        self.subscribe(v2::ProofSubscription::new(block_from)).await
     }
 
     async fn get_notes_by_id(&self, note_ids: &[NoteId]) -> Result<Vec<FetchedNote>, RpcError> {
-        self.call(v1::GetNotesById { note_ids }).await
+        if note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let limits = self.get_v2_limits().await?;
+        let mut notes = Vec::with_capacity(note_ids.len());
+        for chunk in note_ids.chunks(limits.note_ids_limit as usize) {
+            notes.extend(self.call(v2::GetNotesById { note_ids: chunk }).await?);
+        }
+        Ok(notes)
     }
 
     async fn sync_chain_mmr(
@@ -543,7 +570,15 @@ impl NodeRpcClient for GrpcClient {
         current_block_height: BlockNumber,
         upper_bound: SyncTarget,
     ) -> Result<ChainMmrInfo, RpcError> {
-        self.call(v1::SyncChainMmr { current_block_height, upper_bound }).await
+        let response = self
+            .call(v2::SyncChainMmr {
+                current_block_height,
+                upper_bound,
+                target_block_num: None,
+            })
+            .await?;
+
+        Ok(response.checkpoint)
     }
 
     /// Sends a `GetAccount` request to the Miden node, and extracts the [`AccountProof`] from the
@@ -557,11 +592,124 @@ impl NodeRpcClient for GrpcClient {
     /// - There was an error sending the request to the node.
     /// - The answer had a `None` for one of the expected fields.
     /// - There is an error during storage deserialization.
+    /// The `miden.node.v2` API has no single endpoint for this data. This method calls
+    /// [`v2::GetAccountWitnesses`] and, for a public account, [`v2::GetAccountInfos`]. It calls
+    /// [`v2::SyncAccount`] if the request asks for all entries of a storage map or for all assets.
+    /// It calls [`v2::GetAccountStorageWitnesses`] and [`v2::GetAccountVaultWitnesses`] if the
+    /// request holds keys of storage maps or asset IDs.
+    ///
+    /// The node does not send an account that is over its entry limit in one response. For this
+    /// account, a request for all entries of a map gets `StorageMapEntries::LimitExceeded`, and a
+    /// request for all assets gets `AccountVaultDetails::TooManyAssets`.
+    ///
+    /// The node sends the procedure roots of the account code. If the request holds code with the
+    /// same commitment, the response carries that code. If it does not, the response carries code
+    /// that refers to each procedure by its root. The code registry holds the code of these
+    /// procedures.
     async fn get_account(
         &self,
         request: GetAccountRequest,
     ) -> Result<(BlockNumber, AccountProof), RpcError> {
-        self.call(v1::GetAccount { request }).await
+        let GetAccountRequest { account_id, fetch, at, known_code } = &request;
+        let account_id = *account_id;
+
+        let block_num = match *at {
+            AccountStateAt::Block(block_num) => block_num,
+            AccountStateAt::ChainTip => self
+                .call(v2::GetBlockHeaderByNumber {
+                    block_num: None,
+                    include_mmr_proof: false,
+                    include_protocol_config: false,
+                })
+                .await?
+                .block_header
+                .block_num(),
+        };
+
+        let witness = self
+            .call(v2::GetAccountWitnesses { block_num, account_ids: &[account_id] })
+            .await?
+            .pop()
+            .ok_or_else(|| RpcError::ExpectedDataMissing("AccountWitness".into()))?;
+
+        let details = if account_id.is_public() {
+            let headers = match self
+                .call(v2::GetAccountInfos {
+                    block_num,
+                    accounts: &[(account_id, None)],
+                })
+                .await?
+                .pop()
+            {
+                Some(v2::AccountInfo::Headers(headers)) => headers,
+                Some(v2::AccountInfo::NotFound) => return Err(account::account_not_found()),
+                Some(v2::AccountInfo::Unchanged) | None => {
+                    return Err(RpcError::ExpectedDataMissing("AccountHeaders".into()));
+                },
+            };
+            let v2::AccountHeaders {
+                account_header,
+                storage_header,
+                procedure_roots,
+            } = headers;
+
+            let code = match known_code {
+                Some(code) if code.commitment() == account_header.code_commitment() => code.clone(),
+                _ => account::account_code_from_roots(&procedure_roots)?,
+            };
+
+            let changed_vault = match fetch.vault() {
+                VaultFetch::Always => true,
+                VaultFetch::IfChangedFrom(root) => *root != account_header.vault_root(),
+                VaultFetch::Skip | VaultFetch::Assets(_) => false,
+            };
+            let contents = if changed_vault
+                || account::requests_all_entries(&storage_header, fetch.storage())
+            {
+                account::fetch_snapshot(self, account_id, block_num).await?
+            } else {
+                None
+            };
+            let (maps, vault) = contents.map(|contents| (contents.maps, contents.vault)).unzip();
+
+            let map_details = account::fetch_map_details(
+                self,
+                account_id,
+                block_num,
+                &storage_header,
+                fetch.storage(),
+                maps,
+            )
+            .await?;
+            let storage_details = AccountStorageDetails { header: storage_header, map_details };
+            storage_details.validate_against_request(fetch.storage())?;
+
+            let vault_root = account_header.vault_root();
+            let vault_details = account::fetch_vault_details(
+                self,
+                account_id,
+                block_num,
+                vault_root,
+                fetch.vault(),
+                vault,
+            )
+            .await?
+            .validate_against_request(vault_root, fetch.vault())?;
+
+            Some(AccountDetails {
+                header: account_header,
+                storage_details,
+                code,
+                vault_details,
+            })
+        } else {
+            None
+        };
+
+        let proof = AccountProof::new(witness, details)
+            .map_err(|err| RpcError::InvalidResponse(err.to_string()))?;
+
+        Ok((block_num, proof))
     }
 
     async fn register_account(
@@ -586,7 +734,49 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         note_tags: &BTreeSet<NoteTag>,
     ) -> Result<Vec<SyncNotesBlock>, RpcError> {
-        self.call(v1::SyncNotes { block_from, block_to, note_tags }).await
+        if note_tags.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let limits = self.get_v2_limits().await?;
+        let range = v2::SyncRange::new(block_from.checked_sub(1), block_to);
+        let tags: Vec<NoteTag> = note_tags.iter().copied().collect();
+
+        // A block can hold notes whose tags are in different chunks, so more than one stream can
+        // send the same block.
+        let mut blocks: BTreeMap<BlockNumber, SyncNotesBlock> = BTreeMap::new();
+        for chunk in tags.chunks(limits.note_tags_limit as usize) {
+            let mut items = self
+                .subscribe(v2::SyncNotes::new(range, chunk.iter().copied().collect()))
+                .await?;
+            let mut current_block_num = None;
+
+            while let Some(item) = items.next().await {
+                match item? {
+                    v2::SyncNotesItem::Block(block) => {
+                        let block_num = block.block_header.block_num();
+                        blocks.entry(block_num).or_insert_with(|| SyncNotesBlock {
+                            block_header: block.block_header,
+                            mmr_path: block.mmr_path,
+                            notes: BTreeMap::new(),
+                        });
+                        current_block_num = Some(block_num);
+                    },
+                    v2::SyncNotesItem::Note(record) => {
+                        let block = current_block_num
+                            .and_then(|block_num| blocks.get_mut(&block_num))
+                            .ok_or_else(|| {
+                                RpcError::InvalidResponse(
+                                    "node sent a note before its block frame".into(),
+                                )
+                            })?;
+                        block.notes.entry(*record.note.note_id()).or_insert(record.note);
+                    },
+                }
+            }
+        }
+
+        Ok(blocks.into_values().collect())
     }
 
     async fn sync_nullifiers(
@@ -595,7 +785,20 @@ impl NodeRpcClient for GrpcClient {
         block_from: BlockNumber,
         block_to: BlockNumber,
     ) -> Result<Vec<NullifierUpdate>, RpcError> {
-        self.call(v1::SyncNullifiers { prefixes, block_from, block_to }).await
+        let limits = self.get_v2_limits().await?;
+        let range = v2::SyncRange::new(block_from.checked_sub(1), block_to);
+
+        let mut nullifiers = BTreeSet::new();
+        for chunk in prefixes.chunks(limits.nullifiers_limit as usize) {
+            let updates: Vec<NullifierUpdate> = self
+                .subscribe(v2::SyncNullifiers::new(range, chunk.to_vec()))
+                .await?
+                .try_collect()
+                .await?;
+            nullifiers.extend(updates);
+        }
+
+        Ok(nullifiers.into_iter().collect())
     }
 
     async fn get_block_by_number(
@@ -603,11 +806,11 @@ impl NodeRpcClient for GrpcClient {
         block_num: BlockNumber,
         include_proof: bool,
     ) -> Result<(SignedBlock, Option<ExecutionProof>), RpcError> {
-        self.call(v1::GetBlockByNumber { block_num, include_proof }).await
+        self.call(v2::GetBlockByNumber { block_num, include_proof }).await
     }
 
     async fn get_note_script_by_root(&self, root: Word) -> Result<Option<NoteScript>, RpcError> {
-        self.call(v1::GetNoteScriptByRoot { root }).await
+        self.call(v2::GetNoteScriptByRoot { root }).await
     }
 
     async fn get_transaction_logs(
@@ -624,7 +827,34 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_id: AccountId,
     ) -> Result<StorageMapInfo, RpcError> {
-        self.call(v1::SyncAccountStorageMaps { block_from, block_to, account_id }).await
+        let range = v2::SyncRange::new(block_from.checked_sub(1), block_to);
+        let mut updates =
+            self.subscribe(v2::SyncAccountStorageMaps::new(range, account_id)).await?;
+
+        // The stream sends the changes in block order, so the last value of a key is its value at
+        // `block_to`.
+        let mut map_entries: BTreeMap<StorageSlotName, StorageMapPatchEntries> = BTreeMap::new();
+        let mut removed_maps = BTreeSet::new();
+        while let Some(update) = updates.next().await {
+            let v2::StorageMapUpdate { slot_name, change, .. } = update?;
+            match change {
+                v2::StorageMapChange::EntryUpdate { key, value } => {
+                    map_entries.entry(slot_name).or_default().insert(key, value);
+                },
+                // The entries that the stream sent before the removal are not in the map.
+                v2::StorageMapChange::MapRemoved => {
+                    map_entries.remove(&slot_name);
+                    removed_maps.insert(slot_name);
+                },
+            }
+        }
+
+        Ok(StorageMapInfo {
+            chain_tip: block_to,
+            block_number: block_to,
+            map_entries,
+            removed_maps,
+        })
     }
 
     async fn sync_account_vault(
@@ -633,7 +863,23 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_id: AccountId,
     ) -> Result<AccountVaultInfo, RpcError> {
-        self.call(v1::SyncAccountVault { block_from, block_to, account_id }).await
+        let range = v2::SyncRange::new(block_from.checked_sub(1), block_to);
+        let mut updates = self.subscribe(v2::SyncAccountVault::new(range, account_id)).await?;
+
+        let mut vault_patch = AccountVaultPatch::default();
+        while let Some(update) = updates.next().await {
+            let v2::AccountVaultUpdate { asset_id, asset, .. } = update?;
+            match asset {
+                Some(asset) => vault_patch.insert_asset(asset),
+                None => vault_patch.remove_asset(asset_id),
+            }
+        }
+
+        Ok(AccountVaultInfo {
+            chain_tip: block_to,
+            block_number: block_to,
+            vault_patch,
+        })
     }
 
     async fn sync_transactions(
@@ -642,7 +888,24 @@ impl NodeRpcClient for GrpcClient {
         block_to: BlockNumber,
         account_ids: Vec<AccountId>,
     ) -> Result<Vec<TransactionRecord>, RpcError> {
-        self.call(v1::SyncTransactions { block_from, block_to, account_ids }).await
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let limits = self.get_v2_limits().await?;
+        let range = v2::SyncRange::new(block_from.checked_sub(1), block_to);
+
+        let mut transactions = Vec::new();
+        for chunk in account_ids.chunks(limits.account_ids_limit as usize) {
+            let records: Vec<TransactionRecord> = self
+                .subscribe(v2::SyncTransactions::new(range, chunk.to_vec()))
+                .await?
+                .try_collect()
+                .await?;
+            transactions.extend(records);
+        }
+
+        Ok(transactions)
     }
 
     async fn get_network_id(&self) -> Result<NetworkId, RpcError> {
@@ -656,7 +919,21 @@ impl NodeRpcClient for GrpcClient {
             return Ok(limits);
         }
 
-        let limits = self.call(v1::GetLimits).await?;
+        let v2::LimitsResponse {
+            note_ids_limit,
+            note_tags_limit,
+            nullifiers_limit,
+            account_ids_limit,
+            vault_assets_limit,
+            ..
+        } = self.get_v2_limits().await?;
+        let limits = RpcLimits {
+            note_ids_limit,
+            nullifiers_limit,
+            account_ids_limit,
+            note_tags_limit,
+            vault_assets_limit,
+        };
 
         // Cache fetched values
         self.limits.write().replace(limits);
@@ -679,7 +956,7 @@ impl NodeRpcClient for GrpcClient {
         &self,
         note_id: NoteId,
     ) -> Result<NetworkNoteStatusInfo, RpcError> {
-        self.call(v1::GetNetworkNoteStatus { note_id }).await
+        self.call(v2::GetNetworkNoteStatus { note_id }).await
     }
 }
 
@@ -700,7 +977,8 @@ fn rpc_error_from_status(
     let context = AcceptHeaderContext { genesis_commitment };
 
     if let Some(accept_error) =
-        AcceptHeaderError::try_from_message_with_context(status.message(), context)
+        AcceptHeaderError::try_from_message_with_context(status.message(), context.clone())
+            .or_else(|| parse_v2_accept_header_error(&status, context))
     {
         return RpcError::AcceptHeaderError(accept_error);
     }

@@ -247,6 +247,7 @@ impl MockV2Service {
                         ("SyncTransactions", "account_id", 1000),
                         ("GetTransactionsById", "transaction_id", 1000),
                         ("GetCodeWitnesses", "procedure_root", 2),
+                        ("GetAccountVaultWitnesses", "vault_asset", 64),
                     ] {
                         endpoints.insert(
                             endpoint.into(),
@@ -573,19 +574,19 @@ async fn get_notes_by_id_caches_v2_limits_and_chunks_requests() {
     let client = GrpcClient::new(&endpoint, 5_000);
 
     // An empty list sends no requests and does not fetch limits.
-    let empty = client.call(GetNotesById { note_ids: &[] }).await.unwrap();
+    let empty = client.get_notes_by_id(&[]).await.unwrap();
     assert!(empty.is_empty());
     assert_eq!(state.get_limits_calls.load(Ordering::SeqCst), 0);
     assert!(state.note_id_chunks.lock().unwrap().is_empty());
 
     let five: Vec<NoteId> = (1..=5).map(note_id).collect();
-    client.call(GetNotesById { note_ids: &five }).await.unwrap();
+    client.get_notes_by_id(&five).await.unwrap();
     assert_eq!(state.get_limits_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.note_id_chunks.lock().unwrap().as_slice(), &[2, 2, 1]);
 
     // A later call reuses the cached v2 limits.
     let three: Vec<NoteId> = (10..=12).map(note_id).collect();
-    client.call(GetNotesById { note_ids: &three }).await.unwrap();
+    client.get_notes_by_id(&three).await.unwrap();
     assert_eq!(state.get_limits_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.note_id_chunks.lock().unwrap().as_slice(), &[2, 2, 1, 2, 1]);
 

@@ -70,10 +70,11 @@ use alloc::vec::Vec;
 
 use miden_client_core::store::AccountRecord;
 use miden_protocol::account::{AccountCode, AccountCodeInterface, AccountId, PartialAccount};
-use miden_protocol::assembly::mast::{MastForest, SparseMastForest};
+use miden_protocol::assembly::mast::{MastForest, MastNodeId, SparseMastForest};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::SequentialCommit;
 use miden_protocol::errors::AssetError;
 use miden_protocol::note::{
@@ -1849,7 +1850,11 @@ pub(crate) async fn fetch_public_account_inputs(
     if let Some(inputs) =
         Box::pin(local_account_inputs(store, rpc_api, account_id, account_state_at)).await?
     {
-        return Ok(inputs);
+        let (account, witness) = inputs.into_parts();
+        return Ok(AccountInputs::new(
+            Box::pin(with_account_procedure_code(store, account)).await?,
+            witness,
+        ));
     }
 
     if let VaultFetch::Assets(asset_ids) = fetch.vault() {
@@ -1872,7 +1877,9 @@ pub(crate) async fn fetch_public_account_inputs(
         )
         .await?;
 
-    let account_inputs = account_proof.into_account_inputs()?;
+    let (account, witness) = account_proof.into_account_inputs()?.into_parts();
+    let account_inputs =
+        AccountInputs::new(Box::pin(with_account_procedure_code(store, account)).await?, witness);
 
     let _ = store
         .upsert_foreign_account_code(account_id, account_inputs.code().clone())
@@ -1886,6 +1893,69 @@ pub(crate) async fn fetch_public_account_inputs(
         });
 
     Ok(account_inputs)
+}
+
+/// Returns `account` with the code of each procedure that its code holds only the root of.
+///
+/// The node sends the code of a public account as procedure roots. The validators execute a
+/// transaction with the code in its inputs and in the built-in libraries. The inputs must hold the
+/// code of any other procedure, and the code registry of the store provides it. The account stays
+/// unchanged if the registry does not hold one of these procedures.
+pub(crate) async fn with_account_procedure_code(
+    store: &Arc<dyn Store>,
+    account: PartialAccount,
+) -> Result<PartialAccount, ClientError> {
+    let code = account.code();
+    let code_mast = code.mast();
+    let local_roots: BTreeSet<Word> = code_mast.local_procedure_digests().collect();
+    let missing_roots: Vec<Word> = code
+        .procedure_roots()
+        .filter(|root| !local_roots.contains(root) && !is_known_code(*root))
+        .collect();
+    if missing_roots.is_empty() {
+        return Ok(account);
+    }
+
+    // The registry can hold the procedures in more than one forest.
+    let mut sources: BTreeMap<Word, (Arc<MastForest>, Vec<MastNodeId>)> = BTreeMap::new();
+    for root in missing_roots {
+        let Some(forest) = store.get_procedure(ProcedureRoot::from_raw(root)).await? else {
+            return Ok(account);
+        };
+        let Some(node_id) = forest.find_procedure_root(root) else {
+            return Ok(account);
+        };
+        sources
+            .entry(forest.commitment())
+            .or_insert_with(|| (forest, Vec::new()))
+            .1
+            .push(node_id);
+    }
+
+    // Each forest holds only the code that the procedures reach.
+    let mut forests = Vec::with_capacity(sources.len());
+    for (forest, node_ids) in sources.into_values() {
+        let Ok((mast, _)) =
+            SparseMastForest::from_procedure_roots_with_externals(&forest, &node_ids, |_| false)
+                .and_then(|selected| selected.to_mast_forest_with_externals())
+        else {
+            return Ok(account);
+        };
+        forests.push(mast);
+    }
+
+    // The merge replaces a reference to a procedure with the code of the procedure.
+    let Ok((mast, _)) =
+        MastForest::merge(core::iter::once(code_mast.as_ref()).chain(forests.iter()))
+    else {
+        return Ok(account);
+    };
+    let Ok(code) = AccountCode::from_parts(Arc::new(mast), code.procedures().to_vec()) else {
+        return Ok(account);
+    };
+
+    let (id, vault, storage, _, nonce, seed) = account.into_parts();
+    Ok(PartialAccount::new(id, nonce, code, storage, vault, seed)?)
 }
 
 /// Promotes a submission failure whose outcome is unknown, attaching everything a retry needs. Any

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use miden_client_core::errors::RpcError;
 use miden_client_core::rpc::domain::storage_map::StorageMapInfo;
@@ -43,6 +43,7 @@ impl TryFrom<proto::node::v1::SyncAccountStorageMapsResponse> for StorageMapInfo
             chain_tip: pagination_info.chain_tip.into(),
             block_number: pagination_info.block_num.into(),
             map_entries,
+            removed_maps: BTreeSet::new(),
         })
     }
 }

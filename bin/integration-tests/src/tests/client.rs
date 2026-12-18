@@ -664,12 +664,12 @@ pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
         Err(RpcError::RequestError { error_kind: GrpcError::OutOfRange, .. })
     );
 
-    let v1_limits = grpc.get_rpc_limits().await?;
+    let rpc_limits = grpc.get_rpc_limits().await?;
     let limits = grpc.call(v2::GetLimits).await?;
-    assert_eq!(limits.note_ids_limit, v1_limits.note_ids_limit);
-    assert_eq!(limits.note_tags_limit, v1_limits.note_tags_limit);
-    assert_eq!(limits.nullifiers_limit, v1_limits.nullifiers_limit);
-    assert_eq!(limits.account_ids_limit, v1_limits.account_ids_limit);
+    assert_eq!(limits.note_ids_limit, rpc_limits.note_ids_limit);
+    assert_eq!(limits.note_tags_limit, rpc_limits.note_tags_limit);
+    assert_eq!(limits.nullifiers_limit, rpc_limits.nullifiers_limit);
+    assert_eq!(limits.account_ids_limit, rpc_limits.account_ids_limit);
     assert!(limits.transaction_ids_limit > 0);
     assert!(limits.procedure_roots_limit > 0);
 

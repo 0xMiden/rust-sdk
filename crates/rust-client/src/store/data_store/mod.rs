@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,7 +45,7 @@ use crate::rpc::domain::account::{
 use crate::rpc::node::{EndpointError, GetCodeWitnessesError};
 use crate::rpc::{AccountStateAt, NodeRpcClient};
 use crate::store::StoreError;
-use crate::transaction::fetch_public_account_inputs;
+use crate::transaction::{fetch_public_account_inputs, with_account_procedure_code};
 use crate::utils::LazyLock;
 
 mod account_code_store;
@@ -375,41 +376,49 @@ impl DataStore for ClientDataStore {
         // Cache the reference block so lazy-loading methods can use it
         self.cache.set_ref_block(ref_block);
 
-        let partial_account =
-            if let Some(partial_account) = self.cache.get_partial_account(account_id) {
-                partial_account
-            } else {
-                let partial_account_record = self
+        let partial_account = if let Some(partial_account) =
+            self.cache.get_partial_account(account_id)
+        {
+            partial_account
+        } else {
+            let partial_account_record = self
+                .store
+                .get_minimal_partial_account(account_id)
+                .await
+                .map_err(store_to_data_store_error)?
+                .ok_or(DataStoreError::AccountNotFound(account_id))?;
+
+            // New accounts (nonce == 0) need full storage maps as advice inputs for the kernel to
+            // validate during account creation. For these, fetch the full account and convert to
+            // PartialAccount (which includes full storage for new accounts). Existing accounts use
+            // the minimal partial record directly.
+            let partial_account: PartialAccount = if partial_account_record.nonce() == ZERO {
+                let full_record = self
                     .store
-                    .get_minimal_partial_account(account_id)
+                    .get_account(account_id)
                     .await
                     .map_err(store_to_data_store_error)?
                     .ok_or(DataStoreError::AccountNotFound(account_id))?;
-
-                // New accounts (nonce == 0) need full storage maps as advice inputs for the kernel
-                // to validate during account creation. For these, fetch the full account and
-                // convert to PartialAccount (which includes full storage for new accounts).
-                // Existing accounts use the minimal partial record directly.
-                let partial_account: PartialAccount = if partial_account_record.nonce() == ZERO {
-                    let full_record = self
-                        .store
-                        .get_account(account_id)
-                        .await
-                        .map_err(store_to_data_store_error)?
-                        .ok_or(DataStoreError::AccountNotFound(account_id))?;
-                    let account: Account = full_record
-                        .try_into()
-                        .map_err(|_| DataStoreError::AccountNotFound(account_id))?;
-                    PartialAccount::from(&account)
-                } else {
-                    partial_account_record
-                        .try_into()
-                        .map_err(|_| DataStoreError::AccountNotFound(account_id))?
-                };
-
-                self.cache.insert_partial_account(&partial_account);
-                partial_account
+                let account: Account = full_record
+                    .try_into()
+                    .map_err(|_| DataStoreError::AccountNotFound(account_id))?;
+                PartialAccount::from(&account)
+            } else {
+                partial_account_record
+                    .try_into()
+                    .map_err(|_| DataStoreError::AccountNotFound(account_id))?
             };
+
+            let partial_account =
+                Box::pin(with_account_procedure_code(&self.store, partial_account))
+                    .await
+                    .map_err(|err| {
+                        DataStoreError::other_with_source("failed to load the account code", err)
+                    })?;
+
+            self.cache.insert_partial_account(&partial_account);
+            partial_account
+        };
 
         let (block_header, partial_blockchain) = if let Some((block_header, partial_blockchain)) =
             self.cache.get_blockchain(&block_refs)

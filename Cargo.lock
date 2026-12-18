@@ -3259,9 +3259,9 @@ dependencies = [
 
 [[package]]
 name = "miden-node-proto-build"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d091ab6943f4e04a4fdebd280b610aee0587cd563b280390c7928799380ccc7"
+checksum = "ba5c156ed1e3f23dd653d606e544a61c34cd9734c23825a294852954464e6650"
 dependencies = [
  "build-rs",
  "codegen",

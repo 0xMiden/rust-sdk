@@ -45,7 +45,7 @@ use crate::rpc::{AccountStateAt, NodeRpcClient, RpcError};
 use crate::store::input_note_states::UnverifiedNoteState;
 use crate::store::{InputNoteRecord, OutputNoteRecord, StoreError};
 use crate::sync::{NoteContentFetch, ResolvedSyncNotesBlock, SyncedNote, sync_notes_with_content};
-use crate::transaction::TransactionRecord;
+use crate::transaction::{TransactionId, TransactionRecord};
 
 /// Maximum number of `get_account` requests kept in flight while syncing the state.
 pub(crate) const MAX_CONCURRENT_ACCOUNT_FETCHES: usize = 4;
@@ -344,6 +344,8 @@ impl StateSync {
         let note_tags = Arc::new(note_tags);
         let account_ids: Vec<AccountId> = accounts.iter().map(AccountHeader::id).collect();
 
+        let uncommitted_transaction_ids: BTreeSet<TransactionId> =
+            uncommitted_transactions.iter().map(|transaction| transaction.id).collect();
         let note_updates = NoteUpdateTracker::new(input_notes, output_notes);
         let transaction_updates = TransactionUpdateTracker::new(uncommitted_transactions);
         let mut account_updates = AccountUpdateTracker::default();
@@ -371,6 +373,15 @@ impl StateSync {
             protocol_config,
         } = sync_data;
 
+        let inclusion_block_timestamps = self
+            .fetch_inclusion_block_timestamps(
+                &transactions,
+                &uncommitted_transaction_ids,
+                &chain_tip_header,
+                &note_blocks,
+            )
+            .await?;
+
         let new_commitments = derive_account_commitments(&transactions);
         let superseded_states = self
             .account_state_sync(
@@ -389,6 +400,7 @@ impl StateSync {
                 mmr_delta,
                 note_blocks_awaiting_screening: note_blocks,
                 transactions,
+                inclusion_block_timestamps,
                 relevant_note_blocks: Vec::new(),
                 protocol_config,
             }),
@@ -436,6 +448,7 @@ impl StateSync {
         self.apply_transactions_and_nullifiers(
             &advance.chain_tip_header,
             &advance.transactions,
+            &advance.inclusion_block_timestamps,
             note_updates,
             transaction_updates,
         )?;
@@ -726,6 +739,52 @@ impl StateSync {
         .map_err(ClientError::RpcError)
     }
 
+    /// Returns the timestamp of each block that includes a transaction in
+    /// `uncommitted_transaction_ids`, keyed by block number.
+    ///
+    /// The commit timestamp of a transaction is the timestamp of its inclusion block. The chain tip
+    /// header and the note block headers supply the timestamps that the sync already has. This
+    /// method fetches the header of each other block from the node, one request per block.
+    ///
+    /// The fetched headers are not verified against the MMR. The client only stores the timestamp
+    /// as information for the user and does not use it in the client logic.
+    async fn fetch_inclusion_block_timestamps(
+        &self,
+        transactions: &[RpcTransactionRecord],
+        uncommitted_transaction_ids: &BTreeSet<TransactionId>,
+        chain_tip_header: &BlockHeader,
+        note_blocks: &[ResolvedSyncNotesBlock],
+    ) -> Result<BTreeMap<BlockNumber, u32>, ClientError> {
+        let inclusion_blocks: BTreeSet<BlockNumber> = transactions
+            .iter()
+            .filter(|record| uncommitted_transaction_ids.contains(&record.transaction_header.id()))
+            .map(|record| record.block_num)
+            .collect();
+
+        let known_headers = core::iter::once(chain_tip_header)
+            .chain(note_blocks.iter().map(|block| &block.block_header));
+        let mut timestamps = BTreeMap::new();
+        for header in known_headers {
+            if inclusion_blocks.contains(&header.block_num()) {
+                timestamps.insert(header.block_num(), header.timestamp());
+            }
+        }
+
+        for block_num in inclusion_blocks {
+            if timestamps.contains_key(&block_num) {
+                continue;
+            }
+            let (header, _) = self
+                .rpc_api
+                .get_block_header_by_number(Some(block_num), false)
+                .await
+                .map_err(ClientError::RpcError)?;
+            timestamps.insert(block_num, header.timestamp());
+        }
+
+        Ok(timestamps)
+    }
+
     /// Syncs the transaction records of `account_ids` over `[block_from, block_to]`.
     async fn fetch_transactions(
         &self,
@@ -1010,16 +1069,23 @@ impl StateSync {
         &self,
         chain_tip_header: &BlockHeader,
         transactions: &[RpcTransactionRecord],
+        inclusion_block_timestamps: &BTreeMap<BlockNumber, u32>,
         note_updates: &mut NoteUpdateTracker,
         transaction_updates: &mut TransactionUpdateTracker,
     ) -> Result<(), ClientError> {
         note_updates.record_nullifier_positions(consumed_nullifier_positions(transactions));
 
         for record in transactions {
+            // The map holds the block of every local transaction. The tracker ignores the timestamp
+            // of an external transaction, so the fallback value has no effect.
+            let timestamp = inclusion_block_timestamps
+                .get(&record.block_num)
+                .copied()
+                .unwrap_or_else(|| chain_tip_header.timestamp());
             transaction_updates.apply_transaction_inclusion(
                 record.block_num,
                 &record.transaction_header,
-                u64::from(chain_tip_header.timestamp()),
+                u64::from(timestamp),
             ); //TODO: Change timestamps from u64 to u32
         }
         transaction_updates
@@ -1623,6 +1689,8 @@ struct ChainAdvance {
     note_blocks_awaiting_screening: Vec<ResolvedSyncNotesBlock>,
     /// Transaction records in commit order, read by [`StateSync::derive_state_updates`].
     transactions: Vec<RpcTransactionRecord>,
+    /// Timestamp of each block that includes a local transaction, keyed by block number.
+    inclusion_block_timestamps: BTreeMap<BlockNumber, u32>,
     /// Screened blocks holding a client-relevant note, each with its `sync_notes` MMR path.
     relevant_note_blocks: Vec<RelevantNoteBlock>,
     /// The protocol configuration active at `chain_tip_header`, when the node sent it.

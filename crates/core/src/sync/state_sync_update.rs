@@ -242,25 +242,53 @@ impl PartialBlockchainUpdates {
     }
 }
 
-/// Final transaction records that the store must write for one sync.
+/// Transaction records that the store must write for one sync, and the account changes that follow
+/// from them.
 #[derive(Debug, Default)]
 pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
+    stale: Vec<TransactionRecord>,
+    undone_account_states: Vec<(AccountId, Word)>,
+    reapplied: Vec<TransactionId>,
 }
 
 impl TransactionUpdates {
-    /// Collects the terminal records. Pending records need no store write.
-    pub fn new(records: impl IntoIterator<Item = TransactionRecord>) -> Self {
+    /// Collects the records that changed status in this sync. Each item is a record and the status
+    /// that it had when the sync started.
+    pub fn new(records: impl IntoIterator<Item = (TransactionRecord, TransactionStatus)>) -> Self {
         let mut updates = Self::default();
-        for record in records {
+        for (record, initial_status) in records {
+            if record.status == initial_status {
+                continue;
+            }
+
+            let was_applied = initial_status == TransactionStatus::Pending;
+            let account_state = (record.details.account_id, record.details.final_account_state);
+
             match record.status {
                 TransactionStatus::Committed { .. } => updates.committed.push(record),
-                TransactionStatus::Discarded(_) => updates.discarded.push(record),
+                TransactionStatus::Discarded(_) => {
+                    if was_applied {
+                        updates.undone_account_states.push(account_state);
+                    }
+                    updates.discarded.push(record);
+                },
+                TransactionStatus::Stale => {
+                    updates.undone_account_states.push(account_state);
+                    updates.stale.push(record);
+                },
                 TransactionStatus::Pending => {},
             }
         }
         updates
+    }
+
+    /// Sets the committed transactions whose account change the store must apply again, in order.
+    #[must_use]
+    pub fn with_reapplied_transactions(mut self, reapplied: Vec<TransactionId>) -> Self {
+        self.reapplied = reapplied;
+        self
     }
 
     /// Returns the transactions committed in this sync.
@@ -273,9 +301,26 @@ impl TransactionUpdates {
         self.discarded.iter()
     }
 
+    /// Returns the transactions that became stale in this sync.
+    pub fn stale_transactions(&self) -> impl Iterator<Item = &TransactionRecord> {
+        self.stale.iter()
+    }
+
+    /// Returns the account states that the store must undo. Each one is the final account state of
+    /// a transaction that was applied to its account and is now stale or discarded.
+    pub fn undone_account_states(&self) -> &[(AccountId, Word)] {
+        &self.undone_account_states
+    }
+
+    /// Returns the transactions of private accounts that were stale and committed. The store must
+    /// apply their account changes again, in order.
+    pub fn reapplied_transactions(&self) -> &[TransactionId] {
+        &self.reapplied
+    }
+
     /// Returns the IDs of all transactions changed by this sync.
     pub fn updated_transaction_ids(&self) -> impl Iterator<Item = TransactionId> + '_ {
-        self.committed.iter().chain(&self.discarded).map(|tx| tx.id)
+        self.committed.iter().chain(&self.discarded).chain(&self.stale).map(|tx| tx.id)
     }
 }
 

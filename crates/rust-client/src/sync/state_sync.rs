@@ -58,7 +58,8 @@ enum PublicAccountSync {
     /// Node is newer — apply its state to the store.
     Apply(Box<PublicAccountUpdate>),
     /// Same nonce but different state — the local transaction lost the race and must be discarded.
-    Superseded,
+    /// Carries the node state to apply after the discard, if the node returned the full account.
+    Superseded(Option<Box<PublicAccountUpdate>>),
     /// Node is behind the local (potentially optimistic) state — leave the local state untouched.
     Ignore,
 }
@@ -458,17 +459,24 @@ impl StateSync {
             block_from,
             advance,
             mut note_updates,
-            transaction_updates,
-            account_updates,
+            mut transaction_updates,
+            mut account_updates,
             code_registry_update,
             ..
         } = chain_sync_data;
 
         // Release notes after the nullifier check. Keep notes consumed on chain in their consumed
         // state.
-        for transaction in transaction_updates.discarded_transactions() {
+        for transaction in transaction_updates.released_transactions() {
             note_updates.apply_transaction_discarded(transaction.id)?;
         }
+
+        // Do not lock a private account if transactions that were stale and committed in this sync
+        // explain its network state. The nullifier check can still discard transactions, so this
+        // runs after it.
+        account_updates.retain_private_mismatches(|account_id, network_commitment| {
+            !transaction_updates.reapply_promoted_transactions(account_id, network_commitment)
+        });
 
         let mut partial_blockchain_updates = PartialBlockchainUpdates::default();
 
@@ -1022,6 +1030,11 @@ impl StateSync {
                 u64::from(chain_tip_header.timestamp()),
             ); //TODO: Change timestamps from u64 to u32
         }
+        // Run this after every inclusion is applied, so that a transaction included in this sync is
+        // committed and not discarded.
+        for record in transactions {
+            transaction_updates.apply_consumed_account_state(&record.transaction_header);
+        }
         transaction_updates
             .apply_sync_height_update(chain_tip_header.block_num(), self.tx_discard_delta);
 
@@ -1222,8 +1235,12 @@ impl StateSync {
                 PublicAccountSync::Apply(public_update) => {
                     account_updates.apply_public_account_update(*public_update);
                 },
-                PublicAccountSync::Superseded => {
+                PublicAccountSync::Superseded(public_update) => {
                     superseded_states.push(local_header.to_commitment());
+                    // The store applies the node state after it undoes the local state.
+                    if let Some(public_update) = public_update {
+                        account_updates.apply_public_account_update(*public_update);
+                    }
                 },
                 PublicAccountSync::Ignore => {},
             }
@@ -1270,19 +1287,16 @@ impl StateSync {
         let (witness, details) =
             Self::validate_account_proof(proof, proof_block_num, account_id, chain_tip_header)?;
 
-        match details
+        let nonce_order = details
             .header
             .nonce()
             .as_canonical_u64()
-            .cmp(&local_header.nonce().as_canonical_u64())
-        {
-            // Node is behind us: our own transaction was committed yet (will expire naturally
-            // eventually).
-            Ordering::Less => return Ok((witness, PublicAccountSync::Ignore)),
-            // Same height but different state: our transaction definitively lost, drop it.
-            Ordering::Equal => return Ok((witness, PublicAccountSync::Superseded)),
-            // Node moved past us: adopt its state, built below.
-            Ordering::Greater => {},
+            .cmp(&local_header.nonce().as_canonical_u64());
+
+        // Node is behind us: our own transaction was committed yet (will expire naturally
+        // eventually).
+        if nonce_order == Ordering::Less {
+            return Ok((witness, PublicAccountSync::Ignore));
         }
 
         let vault_oversized = details.vault_details.is_too_many_assets();
@@ -1295,7 +1309,23 @@ impl StateSync {
         // TODO: we can handle vault and storage-map oversize independently. Today any oversize
         // routes the whole account through the incremental patch path, which always fetches both
         // `sync_storage_maps` and `sync_account_vault`, even if not needed.
-        let public_update = if vault_oversized || any_map_oversized {
+        let is_oversized = vault_oversized || any_map_oversized;
+
+        // Same height but different state: our transaction definitively lost, drop it and adopt the
+        // node state. An oversized account has no full state in the response, so it only drops the
+        // transaction.
+        if nonce_order == Ordering::Equal {
+            let public_update = if is_oversized {
+                None
+            } else {
+                let account = Account::try_from(&details).map_err(ClientError::RpcError)?;
+                Some(Box::new(PublicAccountUpdate::Full(account)))
+            };
+            return Ok((witness, PublicAccountSync::Superseded(public_update)));
+        }
+
+        // Node moved past us: adopt its state.
+        let public_update = if is_oversized {
             // Some part of the account is oversized — use incremental endpoints.
             self.build_patch_update(account_id, local_header, &details, block_from, proof_block_num)
                 .await?
@@ -1898,7 +1928,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_public_accounts_marks_same_nonce_mismatch_as_superseded() {
+    async fn sync_public_accounts_replaces_a_superseded_same_nonce_state() {
         let mut builder = MockChainBuilder::new();
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
@@ -1924,15 +1954,20 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            account_updates.into_account_updates().updated_public_accounts().is_empty(),
-            "a same-nonce fork must not overwrite the account while its tx is still pending"
-        );
         assert_eq!(
             superseded,
             vec![local_header.to_commitment()],
             "the superseded local state should be reported so its transaction is discarded"
         );
+
+        // The node state replaces the local state.
+        let account_updates = account_updates.into_account_updates();
+        let [PublicAccountUpdate::Full(updated_account)] =
+            account_updates.updated_public_accounts()
+        else {
+            panic!("a same-nonce fork must carry the full node state of the account");
+        };
+        assert_eq!(updated_account.to_commitment(), account.to_commitment());
     }
 
     // PRIVATE ACCOUNT LOCK VERIFICATION TESTS

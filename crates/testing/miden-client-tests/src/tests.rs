@@ -60,8 +60,11 @@ use miden_client::transaction::{
     PswapTransactionData,
     SwapTransactionData,
     TransactionExecutorError,
+    TransactionId,
+    TransactionRequest,
     TransactionRequestBuilder,
     TransactionRequestError,
+    TransactionResult,
     TransactionStatus,
 };
 use miden_client::utils::{Deserializable, Serializable};
@@ -2881,7 +2884,7 @@ async fn account_rollback() {
         .find(|tx| tx.id == tx_id)
         .unwrap();
 
-    assert!(matches!(tx_record.status, TransactionStatus::Discarded(DiscardCause::Stale)));
+    assert!(matches!(tx_record.status, TransactionStatus::Stale));
 
     // Check that the account state has been rolled back after the transaction was discarded
     let account_commitment_after_sync =
@@ -2960,6 +2963,244 @@ async fn account_rollback() {
         account_commitment_after_sync, account_commitment_after_tx,
         "Account commitment should not have changed after sync"
     );
+}
+
+/// Builds a client that marks a pending transaction as stale after [`TX_DISCARD_DELTA`] blocks,
+/// with a funded wallet of the given type.
+async fn client_with_funded_wallet(
+    account_type: AccountType,
+) -> (TestClient, MockRpcApi, AccountId, AccountId) {
+    let mock_rpc_api = prebuilt_rpc_api().await;
+    let mut client = TestClient::from(
+        mock_client_builder(Arc::new(mock_rpc_api.clone()))
+            .await
+            .tx_discard_delta(Some(TX_DISCARD_DELTA))
+            .build()
+            .await
+            .unwrap(),
+    );
+    client.sync_state().await.unwrap();
+
+    let (wallet, faucet) = client.setup_wallet_and_faucet(account_type).await.unwrap();
+    let note = client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap().1;
+    mock_rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+
+    client.consume_notes(wallet.id(), &[note]).await.unwrap();
+    mock_rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+
+    (client, mock_rpc_api, wallet.id(), faucet.id())
+}
+
+/// Builds a request that pays `amount` from the account to itself.
+fn pay_to_self(
+    client: &mut TestClient,
+    account_id: AccountId,
+    faucet_id: AccountId,
+    amount: u64,
+) -> TransactionRequest {
+    let asset = FungibleAsset::new(faucet_id, amount).unwrap();
+    TransactionRequestBuilder::new()
+        .build_pay_to_id(
+            PaymentNoteDescription::new(vec![Asset::from(asset)], account_id, account_id),
+            NoteType::Public,
+            client.rng(),
+        )
+        .unwrap()
+}
+
+/// Executes the request and applies the transaction to the store. The node does not receive it.
+async fn apply_locally(
+    client: &mut TestClient,
+    account_id: AccountId,
+    request: TransactionRequest,
+) -> TransactionResult {
+    let result = Box::pin(client.execute_transaction(account_id, request)).await.unwrap();
+    let submission_height = client.get_sync_height().await.unwrap();
+    Box::pin(client.apply_transaction(&result, submission_height)).await.unwrap();
+    result
+}
+
+/// Proves the transaction, submits it to the node, and syncs past its block.
+async fn submit_and_sync(client: &mut TestClient, rpc: &MockRpcApi, result: &TransactionResult) {
+    let proven = client.prove_transaction(result).await.unwrap();
+    Box::pin(client.submit_proven_transaction(proven, result)).await.unwrap();
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+}
+
+async fn transaction_status(client: &TestClient, tx_id: TransactionId) -> TransactionStatus {
+    client
+        .get_transactions(TransactionFilter::Ids(vec![tx_id]))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .status
+}
+
+async fn is_committed(client: &TestClient, tx_id: TransactionId) -> bool {
+    matches!(transaction_status(client, tx_id).await, TransactionStatus::Committed { .. })
+}
+
+/// A stale transaction commits if the chain includes it later. The account gets the transaction
+/// changes again and is not locked.
+#[rstest]
+#[case::private_account(AccountType::Private)]
+#[case::public_account(AccountType::Public)]
+#[tokio::test]
+async fn stale_transaction_commits_when_the_chain_includes_it(#[case] account_type: AccountType) {
+    let (mut client, rpc, account_id, faucet_id) = client_with_funded_wallet(account_type).await;
+    let account = client.account_reader(account_id);
+
+    let commitment_before_tx = account.commitment().await.unwrap();
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT);
+    let result = apply_locally(&mut client, account_id, request).await;
+    let commitment_after_tx = account.commitment().await.unwrap();
+
+    // The transaction becomes stale and the account returns to the state before it.
+    rpc.advance_blocks(TX_DISCARD_DELTA + 1);
+    client.sync_state().await.unwrap();
+    assert_eq!(transaction_status(&client, result.id()).await, TransactionStatus::Stale);
+    assert_eq!(account.commitment().await.unwrap(), commitment_before_tx);
+
+    submit_and_sync(&mut client, &rpc, &result).await;
+    assert!(is_committed(&client, result.id()).await);
+    assert_eq!(account.commitment().await.unwrap(), commitment_after_tx);
+    assert!(!account.status().await.unwrap().is_locked());
+
+    // The account is usable: a new transaction commits.
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT);
+    let next_tx_id = Box::pin(client.submit_new_transaction(account_id, request)).await.unwrap();
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+    assert!(is_committed(&client, next_tx_id).await);
+}
+
+/// A stale transaction commits while a newer pending transaction from the same account state is
+/// applied to the account. The pending transaction is discarded.
+#[rstest]
+#[case::private_account(AccountType::Private)]
+#[case::public_account(AccountType::Public)]
+#[tokio::test]
+async fn stale_transaction_commits_over_a_newer_pending_transaction(
+    #[case] account_type: AccountType,
+) {
+    let (mut client, rpc, account_id, faucet_id) = client_with_funded_wallet(account_type).await;
+    let account = client.account_reader(account_id);
+
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT);
+    let first = apply_locally(&mut client, account_id, request).await;
+    let commitment_after_first = account.commitment().await.unwrap();
+
+    rpc.advance_blocks(TX_DISCARD_DELTA + 1);
+    client.sync_state().await.unwrap();
+    assert_eq!(transaction_status(&client, first.id()).await, TransactionStatus::Stale);
+
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT + 1);
+    let second = apply_locally(&mut client, account_id, request).await;
+    assert_ne!(account.commitment().await.unwrap(), commitment_after_first);
+
+    submit_and_sync(&mut client, &rpc, &first).await;
+    assert!(is_committed(&client, first.id()).await);
+    assert_eq!(
+        transaction_status(&client, second.id()).await,
+        TransactionStatus::Discarded(DiscardCause::Superseded)
+    );
+    assert_eq!(account.commitment().await.unwrap(), commitment_after_first);
+    assert!(!account.status().await.unwrap().is_locked());
+}
+
+/// A stale transaction that commits consumes its input note, also if a newer pending transaction
+/// took the note after the stale transaction released it.
+#[rstest]
+#[case::note_is_free(false)]
+#[case::note_is_taken_by_a_newer_transaction(true)]
+#[tokio::test]
+async fn stale_transaction_that_commits_consumes_its_input_note(#[case] with_newer_tx: bool) {
+    let (mut client, rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+
+    let note = client.mint_note(account_id, faucet_id, NoteType::Private).await.unwrap().1;
+    rpc.prove_block();
+    let other_note = client.mint_note(account_id, faucet_id, NoteType::Private).await.unwrap().1;
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+
+    let request = TransactionRequestBuilder::new()
+        .build_consume_notes(vec![note.clone()])
+        .unwrap();
+    let first = apply_locally(&mut client, account_id, request).await;
+    let commitment_after_first = client.account_reader(account_id).commitment().await.unwrap();
+
+    rpc.advance_blocks(TX_DISCARD_DELTA + 1);
+    client.sync_state().await.unwrap();
+    assert_eq!(transaction_status(&client, first.id()).await, TransactionStatus::Stale);
+    assert!(client.get_input_note(note.id()).await.unwrap().unwrap().is_committed());
+
+    // The second transaction also consumes another note, so that it has another ID.
+    let second = if with_newer_tx {
+        let request = TransactionRequestBuilder::new()
+            .build_consume_notes(vec![note.clone(), other_note.clone()])
+            .unwrap();
+        Some(apply_locally(&mut client, account_id, request).await)
+    } else {
+        None
+    };
+
+    submit_and_sync(&mut client, &rpc, &first).await;
+    assert!(is_committed(&client, first.id()).await);
+    if let Some(second) = second {
+        assert!(matches!(
+            transaction_status(&client, second.id()).await,
+            TransactionStatus::Discarded(_)
+        ));
+    }
+    let account = client.account_reader(account_id);
+    assert_eq!(account.commitment().await.unwrap(), commitment_after_first);
+    assert!(!account.status().await.unwrap().is_locked());
+
+    let record = client.get_input_note(note.id()).await.unwrap().unwrap();
+    assert!(record.is_consumed(), "the note should be consumed, got: {}", record.state());
+    assert_eq!(record.consumer_transaction_id(), Some(&first.id()));
+
+    // The discarded transaction releases the note that only it consumed.
+    let other_record = client.get_input_note(other_note.id()).await.unwrap().unwrap();
+    assert!(other_record.is_committed(), "got: {}", other_record.state());
+}
+
+/// A stale transaction that expires is discarded. The account stays on the state before it.
+#[tokio::test]
+async fn stale_transaction_is_discarded_when_it_expires() {
+    let (mut client, rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+    let account = client.account_reader(account_id);
+
+    let asset = FungibleAsset::new(faucet_id, TRANSFER_AMOUNT).unwrap();
+    let request = TransactionRequestBuilder::new()
+        .expiration_delta(u16::try_from(TX_DISCARD_DELTA).unwrap() + 10)
+        .build_pay_to_id(
+            PaymentNoteDescription::new(vec![Asset::from(asset)], account_id, account_id),
+            NoteType::Public,
+            client.rng(),
+        )
+        .unwrap();
+    let commitment_before_tx = account.commitment().await.unwrap();
+    let result = apply_locally(&mut client, account_id, request).await;
+
+    rpc.advance_blocks(TX_DISCARD_DELTA + 1);
+    client.sync_state().await.unwrap();
+    assert_eq!(transaction_status(&client, result.id()).await, TransactionStatus::Stale);
+
+    rpc.advance_blocks(10);
+    client.sync_state().await.unwrap();
+    assert_eq!(
+        transaction_status(&client, result.id()).await,
+        TransactionStatus::Discarded(DiscardCause::Expired)
+    );
+    assert_eq!(account.commitment().await.unwrap(), commitment_before_tx);
+    assert!(!account.status().await.unwrap().is_locked());
 }
 
 #[tokio::test]

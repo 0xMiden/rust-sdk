@@ -615,7 +615,9 @@ pub trait Store: Send + Sync {
     ///   their note state. Implementations must persist these fields so that ordered queries (see
     ///   [`Store::get_input_note_after`]) work correctly.
     /// - Removing note tags that are no longer relevant.
-    /// - Updating transactions in the store, marking as `committed` or `discarded`.
+    /// - Updating transactions in the store, marking as `committed`, `discarded` or `stale`.
+    ///   - Removing the undone account states, then applying again the account changes of the
+    ///     re-applied transactions. See [`TransactionUpdates`](crate::sync::TransactionUpdates).
     ///   - In turn, validating private account's state transitions. If a private account's
     ///     commitment locally does not match the `StateSyncUpdate` information, the account may be
     ///     locked.

@@ -13,6 +13,7 @@ use miden_client_core::store::{
     AccountUpdate,
     ClientAccountType,
 };
+use miden_client_core::transaction::TransactionRecord;
 use miden_protocol::account::{
     Account,
     AccountCode,
@@ -50,6 +51,7 @@ use crate::account::rows::{
 };
 use crate::forest::{ScopedAccountForest, SqliteForestBackend, allocate_forest_revision};
 use crate::sql_error::SqlResultExt;
+use crate::transaction::get_transaction_account_update;
 use crate::{
     SqliteStore,
     blob_array,
@@ -967,6 +969,38 @@ impl SqliteStore {
         // Transaction derefs to Connection, so we can pass it where Connection is expected.
 
         Self::apply_account_patch(tx, smt_forest, init_header, new_header, patch)
+    }
+
+    /// Applies again the saved account change of `transaction`, which was stale when it committed.
+    ///
+    /// Locks the account if it is not in the initial state of the transaction, or if the store
+    /// holds no saved change.
+    pub(crate) fn reapply_transaction_account_update(
+        tx: &Transaction<'_>,
+        smt_forest: &mut ScopedAccountForest<'_, '_>,
+        transaction: &TransactionRecord,
+    ) -> Result<(), StoreError> {
+        let account_id = transaction.details.account_id;
+        let stored = Self::require_latest_account_header(tx, account_id)?;
+
+        let saved_update = get_transaction_account_update(tx, transaction.id)?;
+        let Some((final_account_state, account_patch)) = saved_update
+            .filter(|_| stored.header.to_commitment() == transaction.details.init_account_state)
+        else {
+            return Self::lock_account_on_unexpected_commitment(
+                tx,
+                &account_id,
+                &transaction.details.final_account_state,
+            );
+        };
+
+        Self::apply_account_patch(
+            tx,
+            smt_forest,
+            &stored.header,
+            &final_account_state,
+            &account_patch,
+        )
     }
 
     /// Locks the account if the mismatched digest doesn't belong to a previous account state (stale

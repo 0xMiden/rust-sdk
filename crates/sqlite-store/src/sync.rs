@@ -4,8 +4,13 @@ use std::collections::BTreeSet;
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_client_core::sync::{NoteTagRecord, NoteTagSource, PublicAccountUpdate, StateSyncUpdate};
-use miden_protocol::Word;
+use miden_client_core::sync::{
+    NoteTagRecord,
+    NoteTagSource,
+    PublicAccountUpdate,
+    StateSyncUpdate,
+    TransactionUpdates,
+};
 use miden_protocol::account::AccountId;
 use miden_protocol::address::Address;
 use miden_protocol::block::BlockNumber;
@@ -18,7 +23,7 @@ use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::note::apply_note_updates_tx;
 use crate::settings::protocol_config_key;
 use crate::sql_error::SqlResultExt;
-use crate::transaction::upsert_transaction_record;
+use crate::transaction::{remove_transaction_account_updates, upsert_transaction_record};
 use crate::{insert_sql, proto, subst, with_write_tx};
 
 impl SqliteStore {
@@ -165,20 +170,7 @@ impl SqliteStore {
                 remove_note_tag_tx(db_tx, tag)?;
             }
 
-            for transaction_record in transaction_updates
-                .committed_transactions()
-                .chain(transaction_updates.discarded_transactions())
-            {
-                upsert_transaction_record(db_tx, transaction_record)?;
-            }
-
-            // Remove the accounts that are originated from the discarded transactions
-            let discarded_states: Vec<(AccountId, Word)> = transaction_updates
-                .discarded_transactions()
-                .map(|tx| (tx.details.account_id, tx.details.final_account_state))
-                .collect();
-
-            Self::undo_account_state(db_tx, &mut smt_forest, &discarded_states)?;
+            Self::apply_transaction_updates(db_tx, &mut smt_forest, &transaction_updates)?;
 
             // Update public accounts on the db that have been updated onchain
             for update in account_updates.updated_public_accounts() {
@@ -220,6 +212,46 @@ impl SqliteStore {
 
             Ok(())
         })
+    }
+
+    /// Writes the transaction updates of a sync and the account changes that follow from them.
+    fn apply_transaction_updates(
+        db_tx: &Transaction<'_>,
+        smt_forest: &mut ScopedAccountForest<'_, '_>,
+        transaction_updates: &TransactionUpdates,
+    ) -> Result<(), StoreError> {
+        for transaction_record in transaction_updates
+            .committed_transactions()
+            .chain(transaction_updates.discarded_transactions())
+            .chain(transaction_updates.stale_transactions())
+        {
+            upsert_transaction_record(db_tx, transaction_record)?;
+        }
+
+        Self::undo_account_state(db_tx, smt_forest, transaction_updates.undone_account_states())?;
+
+        // Run this after the undo, so that each change finds the initial state of its transaction.
+        for transaction_id in transaction_updates.reapplied_transactions() {
+            let transaction = transaction_updates
+                .committed_transactions()
+                .find(|transaction| transaction.id == *transaction_id)
+                .ok_or_else(|| {
+                    StoreError::DatabaseError(format!(
+                        "transaction {transaction_id} is marked for re-application but is not \
+                         committed in this sync"
+                    ))
+                })?;
+            Self::reapply_transaction_account_update(db_tx, smt_forest, transaction)?;
+        }
+
+        // A final transaction needs no saved account change.
+        remove_transaction_account_updates(
+            db_tx,
+            transaction_updates
+                .committed_transactions()
+                .chain(transaction_updates.discarded_transactions())
+                .map(|transaction| transaction.id),
+        )
     }
 }
 

@@ -631,6 +631,9 @@ impl TestClient {
                     // limiter when many integration tests poll concurrently.
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 },
+                TransactionStatus::Stale => {
+                    anyhow::bail!("transaction became stale before it was committed");
+                },
                 TransactionStatus::Discarded(cause) => {
                     anyhow::bail!("transaction was discarded with cause: {cause:?}");
                 },

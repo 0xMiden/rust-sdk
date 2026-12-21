@@ -24,6 +24,15 @@ impl AccountUpdateTracker {
         self.private_mismatches.push((id, commitment));
     }
 
+    /// Keeps only the private account mismatches for which `keep` returns `true`. The arguments of
+    /// `keep` are the account ID and the account commitment on the network.
+    pub(super) fn retain_private_mismatches(
+        &mut self,
+        mut keep: impl FnMut(AccountId, Word) -> bool,
+    ) {
+        self.private_mismatches.retain(|(id, commitment)| keep(*id, *commitment));
+    }
+
     pub(super) fn has_account_witness(&self, id: AccountId) -> bool {
         self.witnesses.contains_key(&id)
     }

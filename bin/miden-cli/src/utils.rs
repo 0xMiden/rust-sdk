@@ -10,7 +10,7 @@ use miden_client::asset::{Asset, AssetAmount, AssetId, FungibleAsset};
 use miden_client::keystore::Keystore;
 use miden_client::transaction::ExecutedTransaction;
 use miden_client::utils::{Deserializable, DeserializationError, Serializable};
-use miden_client::vm::{ExecutionError, MIN_STACK_DEPTH, OperationError, error_code_from_msg};
+use miden_client::vm::{MIN_STACK_DEPTH, OperationError, ProcessorError, error_code_from_msg};
 use miden_client::{
     AssetError,
     Client,
@@ -853,29 +853,28 @@ const EMPTY_TRANSACTION_REPORT: &str = "The transaction was rejected because it 
 /// Returns true when `error` is the transaction kernel's rejection of a transaction that neither
 /// changed the account state nor consumed a note.
 pub(crate) fn is_empty_transaction_error(error: &ClientError) -> bool {
+    let ClientError::TransactionExecutorError(
+        TransactionExecutorError::TransactionProgramExecutionFailed(error),
+    ) = error
+    else {
+        return false;
+    };
     matches!(
-        error,
-        ClientError::TransactionExecutorError(
-            TransactionExecutorError::TransactionProgramExecutionFailed(
-                ExecutionError::OperationError {
-                    err: OperationError::FailedAssertion { err_code, .. },
-                    ..
-                },
-            ),
-        ) if *err_code == error_code_from_msg(EMPTY_TRANSACTION_ASSERTION)
+        error.kind(),
+        ProcessorError::Operation(OperationError::FailedAssertion { err_code, .. })
+            if *err_code == error_code_from_msg(EMPTY_TRANSACTION_ASSERTION)
     )
 }
 
 /// Builds the error the executor raises for a failed assertion with the message `msg`.
 #[cfg(test)]
 fn assertion_error(msg: &str) -> ClientError {
-    let assertion = OperationError::FailedAssertion {
+    let assertion = ProcessorError::Operation(OperationError::FailedAssertion {
         err_code: error_code_from_msg(msg),
         err_msg: None,
-    }
-    .with_context();
+    });
     ClientError::TransactionExecutorError(
-        TransactionExecutorError::TransactionProgramExecutionFailed(assertion),
+        TransactionExecutorError::TransactionProgramExecutionFailed(assertion.into()),
     )
 }
 

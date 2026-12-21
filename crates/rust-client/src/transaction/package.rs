@@ -2,12 +2,11 @@
 
 use alloc::sync::Arc;
 
-use miden_processor::{ExecutionError, Program};
+use miden_processor::{ExecutionError, PackageSourceDebugContext, ProcessorError, Program};
 use miden_protocol::assembly::{Path, ProcedureName};
 use miden_protocol::transaction::TransactionKernel;
 use miden_protocol::utils::serde::Serializable;
 use miden_protocol::vm::{
-    DebugSourceNodeId,
     Package,
     PackageDebugInfo,
     PackageDebugInfoError,
@@ -21,15 +20,14 @@ use miden_protocol::vm::{
 /// Wraps a program and its debug info into an executable package.
 pub(crate) fn build_debug_package(
     program: &Program,
-    package_debug_info: &PackageDebugInfo,
-    entrypoint_source_node: Option<DebugSourceNodeId>,
+    context: Option<PackageSourceDebugContext<'_>>,
 ) -> Result<Arc<Package>, ExecutionError> {
     // The root is exported as `$exec::$main`, so `Package::try_into_program` gives the same
     // program.
     let entrypoint: Arc<Path> = Path::exec_path().join(ProcedureName::MAIN_PROC_NAME).into();
     let export =
         ProcedureExport::new(entrypoint.clone(), Some(program.entrypoint()), program.hash(), None)
-            .with_source_node(entrypoint_source_node);
+            .with_source_node(context.and_then(|ctx| ctx.source_node_id()));
 
     // Every transaction program depends on the transaction kernel.
     let kernel = TransactionKernel::package();
@@ -42,21 +40,23 @@ pub(crate) fn build_debug_package(
         [kernel.to_dependency()],
     )
     .map_err(|error| {
-        ExecutionError::from(PackageDebugInfoError::InvalidReference {
+        ProcessorError::PackageDebugInfo(Arc::new(PackageDebugInfoError::InvalidReference {
             message: format!("failed to construct debug executable package: {error}"),
-        })
+        }))
     })?;
 
     // Kernel code goes along, so the debugger needs no package store.
     package.sections.push(Section::new(SectionId::KERNEL, kernel.to_bytes()));
 
     // One section holds all debug tables.
-    package
-        .sections
-        .push(Section::new(SectionId::DEBUG_INFO, package_debug_info.to_bytes()));
+    let debug_info = context
+        .map_or_else(|| PackageDebugInfo::default().to_bytes(), |ctx| ctx.debug_info().to_bytes());
+    package.sections.push(Section::new(SectionId::DEBUG_INFO, debug_info));
 
     // Fail on bad debug references here, not inside the engine.
-    package.debug_info()?;
+    package
+        .debug_info()
+        .map_err(|err| ProcessorError::PackageDebugInfo(Arc::new(err)))?;
 
     Ok(Arc::new(package))
 }
@@ -81,8 +81,11 @@ mod tests {
         ];
 
         for (program, debug_info, entrypoint_source_node) in programs {
-            let package = build_debug_package(&program, &debug_info, entrypoint_source_node)
-                .expect("failed to construct debug package");
+            let package = build_debug_package(
+                &program,
+                Some(PackageSourceDebugContext::new_optional(&debug_info, entrypoint_source_node)),
+            )
+            .expect("failed to construct debug package");
 
             assert_eq!(package.try_into_program().unwrap(), program);
             assert_eq!(package.debug_info().unwrap().unwrap_or_default(), *debug_info);

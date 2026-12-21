@@ -467,6 +467,7 @@ mod tests {
             new_header,
             Vec::new(),
             BTreeMap::new(),
+            &BTreeSet::new(),
             AccountVaultPatch::default(),
             AccountCode::mock(),
             Some(AccountCode::mock().commitment()),
@@ -601,7 +602,7 @@ mod tests {
                 miden_protocol::transaction::InputNotes::new_unchecked(vec![]),
                 vec![],
                 Word::empty(),
-                miden_protocol::block::code_tree::CodePatch::default().commitment(),
+                miden_protocol::transaction::TransactionCodePatch::default().commitment(),
             )
             .unwrap();
             transactions.apply_transaction_inclusion(BlockNumber::from(1u32), &header, 0);

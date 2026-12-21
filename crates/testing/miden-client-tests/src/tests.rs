@@ -15,7 +15,7 @@ use miden_client::auth::{
     ECDSA_K256_KECCAK_SCHEME_ID,
     PublicKeyCommitment,
 };
-use miden_client::builder::ClientBuilder;
+use miden_client::builder::{ClientBuilder, GenesisConfig};
 use miden_client::keystore::{FilesystemKeyStore, Keystore};
 use miden_client::note::{
     BlockNumber,
@@ -25,9 +25,9 @@ use miden_client::note::{
     NoteSyncHint,
 };
 use miden_client::pswap::PswapLineageState;
-use miden_client::rpc::NodeRpcClient;
 use miden_client::rpc::domain::note::CommittedNote;
 use miden_client::rpc::encryption::TransactionEncryptionKey;
+use miden_client::rpc::{GrpcError, NodeRpcClient, RpcEndpoint, RpcError};
 use miden_client::store::input_note_states::{
     CommittedNoteState,
     ConsumedAuthenticatedLocalNoteState,
@@ -699,12 +699,7 @@ async fn sync_persists_auth_nodes_for_skipped_blocks() {
     partial_mmr.add(genesis.commitment(), true).unwrap(); // track genesis
 
     // Create a StateSync that discards all notes so intermediate blocks are skipped
-    let state_sync = StateSync::new(
-        Arc::new(rpc_api.clone()),
-        Arc::new(DiscardAllNotes),
-        None,
-        genesis.validator_config().clone(),
-    );
+    let state_sync = StateSync::new(Arc::new(rpc_api.clone()), Arc::new(DiscardAllNotes), None);
 
     // Use the note tag from the prebuilt chain (tag 0) so the mock RPC returns blocks step-by-step
     // (block 1, then block 4, then the chain tip) instead of jumping directly to the chain tip.
@@ -712,6 +707,7 @@ async fn sync_persists_auth_nodes_for_skipped_blocks() {
 
     let state_sync_update = state_sync
         .sync_state(
+            &genesis,
             &mut partial_mmr,
             StateSyncInput {
                 accounts: vec![],
@@ -797,12 +793,7 @@ async fn sync_state_no_redundant_get_account_calls() {
     let mut partial_mmr = PartialMmr::from_peaks(MmrPeaks::new(Forest::empty(), vec![]).unwrap());
     partial_mmr.add(genesis.commitment(), true).unwrap();
 
-    let state_sync = StateSync::new(
-        Arc::new(rpc_api.clone()),
-        Arc::new(DiscardAllNotes),
-        None,
-        genesis.validator_config().clone(),
-    );
+    let state_sync = StateSync::new(Arc::new(rpc_api.clone()), Arc::new(DiscardAllNotes), None);
 
     // Use tag 0 to force multiple sync steps (notes exist in blocks 1 and 4)
     let note_tags = BTreeSet::from([NoteTag::new(0)]);
@@ -815,7 +806,7 @@ async fn sync_state_no_redundant_get_account_calls() {
         uncommitted_transactions: vec![],
     };
     let state_sync_update = state_sync
-        .sync_state(&mut partial_mmr, input, async |_, _| Ok(false))
+        .sync_state(&genesis, &mut partial_mmr, input, async |_, _| Ok(false))
         .await
         .unwrap();
 
@@ -836,12 +827,8 @@ async fn apply_state_sync_rejects_update_built_from_another_sync_height() {
 
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
 
-    let state_sync = StateSync::new(
-        Arc::new(rpc_api.clone()),
-        Arc::new(client.note_screener()),
-        None,
-        client.get_validator_config().await.unwrap(),
-    );
+    let state_sync =
+        StateSync::new(Arc::new(rpc_api.clone()), Arc::new(client.note_screener()), None);
 
     // Build two updates from the same client state.
     let block_from = client.get_sync_height().await.unwrap();
@@ -849,8 +836,9 @@ async fn apply_state_sync_rejects_update_built_from_another_sync_height() {
     for _ in 0..2 {
         let mut partial_mmr = client.get_current_partial_mmr().await.unwrap();
         let input = client.build_sync_input().await.unwrap();
+        let block_header = client.get_latest_block_header().await.unwrap();
         let update = state_sync
-            .sync_state(&mut partial_mmr, input, async |_, _| Ok(false))
+            .sync_state(&block_header, &mut partial_mmr, input, async |_, _| Ok(false))
             .await
             .unwrap();
         assert_eq!(update.block_from(), block_from);
@@ -2637,6 +2625,112 @@ async fn execution_input_cache_matches_uncached_reads() {
 
     let other = cached.get_transaction_inputs(second, blocks).await.unwrap();
     assert_eq!(other.0.id(), second);
+}
+
+/// A MAST forest that is not in memory is read from the code registry of the store. The transaction
+/// kernel and the libraries are served from memory with their debug info. Account code is served
+/// from the data store.
+#[tokio::test]
+async fn data_store_reads_mast_forests_from_the_store() {
+    use miden_client::note::NoteUpdates;
+    use miden_client::sync::{
+        AccountUpdates,
+        CodeRegistryUpdate,
+        PartialBlockchainUpdates,
+        StateSyncUpdate,
+        TransactionUpdates,
+    };
+    use miden_client::testing::{ClientDataStore, DataStore};
+    use miden_protocol::ProtocolLib;
+    use miden_protocol::block::code_tree::CodeTree;
+    use miden_protocol::code::ProcedureRoot;
+
+    let (mut client, _mock_rpc_api) = Box::pin(create_test_client()).await;
+    let (wallet, _faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
+    let data_store =
+        ClientDataStore::new(client.test_store().clone(), client.test_rpc_api().clone());
+
+    let protocol_root =
+        ProtocolLib::default().mast_forest().local_procedure_digests().next().unwrap();
+    let forest = data_store
+        .get_mast_forest(ProcedureRoot::from_raw(protocol_root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(forest.package_debug_info().unwrap().is_some());
+
+    let registered = client
+        .code_builder()
+        .compile_tx_script("@transaction_script pub proc main push.1 drop end")
+        .unwrap()
+        .mast();
+    let expected_root =
+        CodeTree::with_entries(registered.local_procedure_digests().map(ProcedureRoot::from_raw))
+            .unwrap()
+            .root();
+    let sync_height = client.get_sync_height().await.unwrap();
+    let update = StateSyncUpdate::from_parts(
+        sync_height,
+        sync_height,
+        PartialBlockchainUpdates::default(),
+        NoteUpdates::default(),
+        TransactionUpdates::default(),
+        AccountUpdates::default(),
+        None,
+    )
+    .with_code_registry_update(CodeRegistryUpdate::new(vec![registered.clone()], expected_root));
+    client.test_store().apply_state_sync(update).await.unwrap();
+    let registered_root = registered.local_procedure_digests().next().unwrap();
+
+    let forest = data_store
+        .get_mast_forest(ProcedureRoot::from_raw(registered_root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(forest.mast_forest().commitment(), registered.commitment());
+
+    let account_code = wallet.code();
+    let account_root = account_code.mast().local_procedure_digests().next().unwrap();
+    data_store.account_code().load_account_code(account_code);
+    let forest = data_store
+        .get_mast_forest(ProcedureRoot::from_raw(account_root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(forest.mast_forest().commitment(), account_code.mast().commitment());
+
+    let missing_root = ProcedureRoot::from_raw(Word::from([1u32, 2, 3, 4]));
+    assert!(data_store.get_mast_forest(missing_root).await.unwrap().is_none());
+}
+
+/// The data store opens code witnesses against the code tree of the last synced block from the
+/// store. It does not request them from the node.
+#[tokio::test]
+async fn data_store_opens_code_witnesses_of_the_synced_code_tree_from_the_store() {
+    use miden_client::testing::{ClientDataStore, DataStore};
+    use miden_protocol::ProtocolLib;
+    use miden_protocol::code::ProcedureRoot;
+
+    let (mut client, mock_rpc_api) = Box::pin(create_test_client()).await;
+    mock_rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+    let data_store =
+        ClientDataStore::new(client.test_store().clone(), client.test_rpc_api().clone());
+
+    let code_tree_root = client.get_latest_block_header().await.unwrap().code_tree_root();
+    let protocol_root =
+        ProtocolLib::default().mast_forest().local_procedure_digests().next().unwrap();
+
+    // The call fails if the data store requests the witnesses from the node.
+    mock_rpc_api.fail_next_call(
+        RpcEndpoint::GetCodeWitnesses,
+        RpcError::InvalidResponse("the data store requested the code witnesses".into()),
+    );
+    let witnesses = data_store
+        .get_code_witnesses(code_tree_root, vec![ProcedureRoot::from_raw(protocol_root)])
+        .await
+        .unwrap();
+    assert_eq!(witnesses.len(), 1);
 }
 
 #[tokio::test]
@@ -4893,6 +4987,169 @@ async fn consume_note_with_custom_script() {
 
     mock_rpc_api.prove_block();
     client.sync_state().await.unwrap();
+}
+
+/// The chain keeps only the script root of a public note, and the code registry holds the code. A
+/// client that never held the script syncs the registry and consumes the note.
+#[tokio::test]
+async fn synced_public_note_with_custom_script_is_consumed() {
+    let (mut sender, mock_rpc_api) = create_test_client().await;
+    let mut receiver = TestClient::from(
+        mock_client_builder(Arc::new(mock_rpc_api.clone())).await.build().await.unwrap(),
+    );
+
+    let sender_id = sender.insert_wallet(AccountType::Private).await.unwrap().id();
+    let receiver_id = receiver.insert_wallet(AccountType::Private).await.unwrap().id();
+
+    let note_script = sender
+        .code_builder()
+        .compile_note_script(
+            "
+            use miden::core::sys
+            @note_script
+            pub proc main
+                push.1 drop
+                exec.sys::truncate_stack
+            end
+            ",
+        )
+        .unwrap();
+    let note = Note::new(
+        NoteAssets::new(vec![]).unwrap(),
+        PartialNoteMetadata::new(sender_id, NoteType::Public)
+            .with_tag(NoteTag::with_account_target(receiver_id)),
+        NoteRecipient::new(
+            sender.rng().random::<Word>(),
+            note_script.clone(),
+            NoteStorage::new(vec![]).unwrap(),
+        ),
+    );
+
+    let tx_request = TransactionRequestBuilder::new()
+        .own_output_notes(vec![note.clone()])
+        .build()
+        .unwrap();
+    Box::pin(sender.submit_new_transaction(sender_id, tx_request)).await.unwrap();
+    mock_rpc_api.prove_block();
+
+    receiver.sync_state().await.unwrap();
+    let synced_note: Note = receiver
+        .get_input_note(note.id())
+        .await
+        .unwrap()
+        .expect("the receiver should track the note")
+        .try_into()
+        .unwrap();
+    assert!(
+        synced_note.script().mast().local_procedure_digests().next().is_none(),
+        "the node should return only the script root"
+    );
+
+    let tx_request =
+        TransactionRequestBuilder::new().build_consume_notes(vec![synced_note]).unwrap();
+    let result = Box::pin(receiver.execute_transaction(receiver_id, tx_request)).await.unwrap();
+
+    // The validators need the script code in the transaction inputs.
+    let executed_script = result
+        .executed_transaction()
+        .tx_inputs()
+        .input_notes()
+        .get_note(0)
+        .note()
+        .script();
+    assert_eq!(executed_script.root(), note_script.root());
+    assert!(executed_script.mast().local_procedure_digests().next().is_some());
+}
+
+/// The node fails a code registry request if the merged code of the range exceeds the limits of a
+/// patch. The client then requests the range in parts.
+#[tokio::test]
+async fn code_registry_sync_splits_a_range_that_the_node_rejects() {
+    let (mut client, mock_rpc_api) = create_test_client().await;
+    mock_rpc_api.prove_block();
+    mock_rpc_api.prove_block();
+
+    mock_rpc_api.fail_next_call(
+        RpcEndpoint::SyncCodeRegistry,
+        RpcError::RequestError {
+            endpoint: RpcEndpoint::SyncCodeRegistry,
+            error_kind: GrpcError::Internal,
+            endpoint_error: None,
+            source: None,
+        },
+    );
+    client.sync_state().await.unwrap();
+
+    let chain_tip_header = client.get_latest_block_header().await.unwrap();
+    assert_eq!(
+        client.test_store().get_code_tree_root().await.unwrap(),
+        chain_tip_header.code_tree_root()
+    );
+}
+
+/// The first sync inserts the code of the genesis configuration into the code registry, and the
+/// client does not request this code from the node.
+#[tokio::test]
+async fn seeded_genesis_code_is_not_requested_from_the_node() {
+    use miden_protocol::transaction::TransactionKernel;
+    use miden_protocol::{CoreLibrary, ProtocolLib};
+    use miden_standards::StandardsLib;
+
+    // The genesis block of the default mock chain registers the code of these libraries.
+    let genesis_code = [
+        TransactionKernel::package(),
+        CoreLibrary::default().package(),
+        ProtocolLib::default().package(),
+        StandardsLib::default().package(),
+    ]
+    .map(|library| library.mast_forest().clone());
+
+    let rpc_api = MockRpcApi::default();
+    rpc_api.prove_block();
+    let mut client = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api.clone()))
+            .await
+            .genesis(GenesisConfig::new().with_code(genesis_code))
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    // The sync fails if the client requests the code registry.
+    rpc_api.fail_next_call(
+        RpcEndpoint::SyncCodeRegistry,
+        RpcError::InvalidResponse("the client requested the code registry".into()),
+    );
+    client.sync_state().await.unwrap();
+
+    let chain_tip_header = client.get_latest_block_header().await.unwrap();
+    assert_eq!(
+        client.test_store().get_code_tree_root().await.unwrap(),
+        chain_tip_header.code_tree_root()
+    );
+}
+
+/// The sync fails if the code of the genesis configuration does not produce the code tree root of
+/// the genesis block.
+#[tokio::test]
+async fn genesis_code_that_does_not_match_the_genesis_block_fails_the_sync() {
+    use miden_protocol::ProtocolLib;
+
+    // The genesis block of the default mock chain registers more code than this library.
+    let genesis_code = [ProtocolLib::default().package().mast_forest().clone()];
+
+    let rpc_api = MockRpcApi::default();
+    let mut client = TestClient::from(
+        mock_client_builder(Arc::new(rpc_api))
+            .await
+            .genesis(GenesisConfig::new().with_code(genesis_code))
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let err = client.sync_state().await.unwrap_err();
+    assert!(matches!(err, ClientError::StoreError(_)));
 }
 
 // PAGINATION TESTS

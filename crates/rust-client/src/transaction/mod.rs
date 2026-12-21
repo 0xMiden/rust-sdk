@@ -70,9 +70,11 @@ use alloc::vec::Vec;
 
 use miden_client_core::store::AccountRecord;
 use miden_protocol::account::{AccountCode, AccountCodeInterface, AccountId, PartialAccount};
+use miden_protocol::assembly::mast::{MastForest, MastNodeId, SparseMastForest};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::SequentialCommit;
 use miden_protocol::errors::AssetError;
 use miden_protocol::note::{
@@ -82,6 +84,7 @@ use miden_protocol::note::{
     NoteId,
     NoteRecipient,
     NoteScript,
+    NoteScriptRoot,
     NoteTag,
 };
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -107,7 +110,11 @@ use crate::note::{NoteScreenerError, NoteUpdates, StandardNote};
 use crate::rpc::domain::account::{AccountFetch, GetAccountRequest, VaultFetch};
 use crate::rpc::encryption::{TransactionEncryptionKey, seal_transaction_inputs};
 use crate::rpc::{AccountStateAt, NodeRpcClient, RpcError};
-use crate::store::data_store::{ClientDataStore, build_partial_mmr_and_headers_with_fallback};
+use crate::store::data_store::{
+    ClientDataStore,
+    build_partial_mmr_and_headers_with_fallback,
+    is_known_code,
+};
 use crate::store::input_note_states::ExpectedNoteState;
 use crate::store::{
     InputNoteRecord,
@@ -173,12 +180,14 @@ pub use miden_protocol::transaction::{
     LogTopic,
     OutputNote,
     OutputNotes,
+    ProvableTransaction,
     ProvenTransaction,
     PublicOutputNote,
     PublicTransactionLogs,
     RawOutputNote,
     RawOutputNotes,
     TransactionArgs,
+    TransactionCodePatch,
     TransactionFee,
     TransactionFeeError,
     TransactionId,
@@ -354,6 +363,31 @@ where
         .await
     }
 
+    /// Executes a transaction that needs signatures and returns the [`TransactionSummary`] that the
+    /// signers sign. It does not change the local database.
+    ///
+    /// The auth procedure of the account stops the execution when the signatures are missing, and
+    /// reports the summary of the transaction.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ClientError::NoSignaturesRequired`] if the execution succeeds, because
+    ///   the auth procedure of the account needs no more signatures.
+    /// - Returns the errors of [`Self::execute_transaction`].
+    pub async fn execute_for_summary(
+        &self,
+        account_id: AccountId,
+        transaction_request: TransactionRequest,
+    ) -> Result<TransactionSummary, ClientError> {
+        match self.execute_transaction(account_id, transaction_request).await {
+            Err(ClientError::TransactionExecutorError(TransactionExecutorError::Unauthorized(
+                summary,
+            ))) => Ok(*summary),
+            Ok(_) => Err(ClientError::NoSignaturesRequired),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Returns the block header at the client's current sync height and a partial blockchain
     /// consistent with it, tracking the blocks in `tracked_blocks` (in addition to the reference
     /// block itself, which needs no tracking).
@@ -396,15 +430,18 @@ where
     /// a DAP client can attach and step through the whole transaction — kernel, note scripts, and
     /// account code — instead of only a standalone transaction script.
     ///
-    /// This is a debugging entry point: it runs the transaction interactively under the debug
-    /// adapter and does not prove, submit, or apply the result. The listen address (and optional
-    /// replay-snapshot path) are taken from the globally installed
-    /// [`DapConfig`](miden_debug::DapConfig).
+    /// The debug adapter does not record an execution witness. The client cannot prove this result.
+    /// [`DapConfig`](miden_debug::DapConfig) sets the listen address and the optional replay
+    /// snapshot path.
     ///
     /// # Errors
     ///
     /// This applies the same request preparation and output-recipient validation as
     /// [`Self::execute_transaction`], and returns the corresponding [`ClientError`] on failure.
+    ///
+    /// The debug adapter cannot wait for the store during the execution, so the transaction can
+    /// only use code that is in memory: the transaction kernel, the libraries and the account code.
+    /// Code that is only in the code registry is not available.
     #[cfg(feature = "dap")]
     pub async fn execute_transaction_with_dap(
         &self,
@@ -434,14 +471,13 @@ where
         let prep = self.prepare_transaction(&account, transaction_request).await?;
 
         let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
-        data_store.register_note_scripts(prep.output_note_scripts());
         data_store.register_block_numbers(prep.block_numbers.iter().copied());
         for fpi_account in &prep.foreign_account_inputs {
-            data_store.mast_store().load_account_code(fpi_account.code());
+            data_store.account_code().load_account_code(fpi_account.code());
         }
         data_store.register_foreign_account_inputs(prep.foreign_account_inputs);
 
-        data_store.mast_store().load_account_code(account.code());
+        data_store.account_code().load_account_code(account.code());
 
         let mut notes = prep.notes;
         if prep.ignore_invalid_notes {
@@ -456,22 +492,26 @@ where
                 .await?;
         }
 
-        let executed_transaction = match execution_mode {
+        let result = match execution_mode {
             TransactionExecutionMode::Standard => {
-                self.build_executor(&data_store)?
-                    .execute_transaction(account_id, prep.block_num, notes, prep.tx_args)
-                    .await?
+                let transaction = self
+                    .build_executor(&data_store)?
+                    .execute_provable_transaction(account_id, prep.block_num, notes, prep.tx_args)
+                    .await?;
+                TransactionResult::from_provable(transaction, prep.future_notes)
             },
             #[cfg(feature = "dap")]
             TransactionExecutionMode::Dap => {
-                self.build_dap_executor(&data_store)?
+                let transaction = self
+                    .build_dap_executor(&data_store)?
                     .execute_transaction(account_id, prep.block_num, notes, prep.tx_args)
-                    .await?
+                    .await?;
+                TransactionResult::new(transaction, prep.future_notes)
             },
         };
 
-        validate_executed_transaction(&executed_transaction, &prep.output_recipients)?;
-        Ok(TransactionResult::new(executed_transaction, prep.future_notes))
+        validate_executed_transaction(result.executed_transaction(), &prep.output_recipients)?;
+        Ok(result)
     }
 
     /// Performs the data-store-independent setup shared by `execute_transaction` and
@@ -549,6 +589,7 @@ where
         stored_note_records.retain(InputNoteRecord::is_authenticated);
 
         let notes = transaction_request.build_input_notes(stored_note_records)?;
+        let notes = self.with_note_script_code(notes).await?;
 
         let output_recipients = transaction_request
             .expected_output_own_notes()
@@ -620,7 +661,56 @@ where
         })
     }
 
+    /// Returns `notes` with the code of each note script that holds only its root.
+    ///
+    /// The node returns a public note with the root of its script. The validators execute a
+    /// transaction with the code in its inputs and in the built-in libraries. The inputs must hold
+    /// the code of any other script, and the code registry of the store provides it. A script that
+    /// the registry does not hold stays unchanged.
+    async fn with_note_script_code(
+        &self,
+        notes: InputNotes<InputNote>,
+    ) -> Result<InputNotes<InputNote>, ClientError> {
+        let mut resolved_notes = Vec::with_capacity(notes.num_notes().into());
+        for input_note in notes.into_vec() {
+            let script = input_note.note().script();
+            let root = script.root();
+            let needs_code = script.mast().local_procedure_digests().next().is_none()
+                && !is_known_code(root.as_word());
+            let script = if needs_code {
+                self.store
+                    .get_procedure(root.into())
+                    .await?
+                    .and_then(|forest| note_script_from_forest(&forest, root))
+            } else {
+                None
+            };
+            let Some(script) = script else {
+                resolved_notes.push(input_note);
+                continue;
+            };
+
+            let proof = input_note.proof().cloned();
+            let (assets, metadata, recipient, attachments) = input_note.into_note().into_parts();
+            let (serial_num, _, storage) = recipient.into_parts();
+            let note = Note::with_attachments(
+                assets,
+                metadata.into_partial_metadata(),
+                NoteRecipient::new(serial_num, script, storage),
+                attachments,
+            );
+            resolved_notes.push(match proof {
+                Some(proof) => InputNote::authenticated(note, proof),
+                None => InputNote::unauthenticated(note),
+            });
+        }
+
+        Ok(InputNotes::new_unchecked(resolved_notes))
+    }
+
     /// Proves the specified transaction using the prover configured for this client.
+    ///
+    /// Use [`Self::execute_transaction`] to record the execution witness that the prover needs.
     pub async fn prove_transaction(
         &self,
         tx_result: &TransactionResult,
@@ -632,7 +722,7 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns a [`ClientError::TransactionProvingError`] if the prover fails to produce a proof.
+    /// - Returns [`ClientError::TransactionProvingError`] for an invalid witness or a proof failure.
     /// - Returns a [`ClientError::MismatchedProvenTransaction`] if the prover returns a proof of a
     ///   transaction other than the requested one.
     pub async fn prove_transaction_with(
@@ -640,22 +730,23 @@ where
         tx_result: &TransactionResult,
         tx_prover: Arc<dyn TransactionProver>,
     ) -> Result<ProvenTransaction, ClientError> {
+        Self::prove_witness(tx_result.transaction_witness()?, tx_prover).await
+    }
+
+    async fn prove_witness(
+        witness: TransactionWitness,
+        tx_prover: Arc<dyn TransactionProver>,
+    ) -> Result<ProvenTransaction, ClientError> {
         info!("Proving transaction...");
 
-        let executed_transaction = tx_result.executed_transaction();
-        let proven_transaction = tx_prover.prove(executed_transaction.clone().into()).await?;
+        let requested = witness.effects().transaction_id();
+        let proven_transaction = tx_prover.prove(witness).await?;
 
-        // A prover is trusted with the witness, but not with choosing which transaction gets
-        // submitted. Everything downstream (submission, the local store update, the returned id) is
-        // derived from `tx_result`, so a proof of anything else would be submitted while the local
-        // state recorded the transaction that never reached the network.
-        //
-        // The id commits to the initial and final account commitments and to the input and output
-        // note commitments; the account commitments in turn commit to the account id, so a matching
-        // id covers the account as well.
-        if proven_transaction.id() != executed_transaction.id() {
+        // The store applies the effects of the local execution. Reject a proof for a different
+        // transaction before submission.
+        if proven_transaction.id() != requested {
             return Err(ClientError::MismatchedProvenTransaction {
-                requested: executed_transaction.id(),
+                requested,
                 returned: proven_transaction.id(),
             });
         }
@@ -1233,10 +1324,10 @@ where
         let data_store = ClientDataStore::new(self.store.clone(), self.rpc_api.clone());
 
         // Ensure code is loaded on MAST store
-        data_store.mast_store().load_account_code(&account_code);
+        data_store.account_code().load_account_code(&account_code);
 
         for fpi_account in &foreign_account_inputs {
-            data_store.mast_store().load_account_code(fpi_account.code());
+            data_store.account_code().load_account_code(fpi_account.code());
         }
 
         data_store.register_foreign_account_inputs(foreign_account_inputs);
@@ -1459,12 +1550,15 @@ pub(crate) struct PreparedTransaction {
     pub(crate) ignore_invalid_notes: bool,
 }
 
-impl PreparedTransaction {
-    /// Returns the scripts of the request's expected output notes. These must be registered on the
-    /// executor's data store so output note creation can resolve them during execution.
-    pub(crate) fn output_note_scripts(&self) -> impl Iterator<Item = NoteScript> + '_ {
-        self.output_recipients.iter().map(|recipient| recipient.script().clone())
-    }
+/// Returns the note script with root `root` and only the code that it reaches in `forest`.
+fn note_script_from_forest(forest: &MastForest, root: NoteScriptRoot) -> Option<NoteScript> {
+    let source_root = forest.find_procedure_root(root.as_word())?;
+    let (mast, _) =
+        SparseMastForest::from_procedure_roots_with_externals(forest, &[source_root], |_| false)
+            .and_then(|selected| selected.to_mast_forest_with_externals())
+            .ok()?;
+    let entrypoint = mast.find_procedure_root(root.as_word())?;
+    NoteScript::from_parts(Arc::new(mast), entrypoint).ok()
 }
 
 /// Helper to get the account outgoing assets.
@@ -1756,7 +1850,11 @@ pub(crate) async fn fetch_public_account_inputs(
     if let Some(inputs) =
         Box::pin(local_account_inputs(store, rpc_api, account_id, account_state_at)).await?
     {
-        return Ok(inputs);
+        let (account, witness) = inputs.into_parts();
+        return Ok(AccountInputs::new(
+            Box::pin(with_account_procedure_code(store, account)).await?,
+            witness,
+        ));
     }
 
     if let VaultFetch::Assets(asset_ids) = fetch.vault() {
@@ -1779,7 +1877,9 @@ pub(crate) async fn fetch_public_account_inputs(
         )
         .await?;
 
-    let account_inputs = account_proof.into_account_inputs()?;
+    let (account, witness) = account_proof.into_account_inputs()?.into_parts();
+    let account_inputs =
+        AccountInputs::new(Box::pin(with_account_procedure_code(store, account)).await?, witness);
 
     let _ = store
         .upsert_foreign_account_code(account_id, account_inputs.code().clone())
@@ -1793,6 +1893,69 @@ pub(crate) async fn fetch_public_account_inputs(
         });
 
     Ok(account_inputs)
+}
+
+/// Returns `account` with the code of each procedure that its code holds only the root of.
+///
+/// The node sends the code of a public account as procedure roots. The validators execute a
+/// transaction with the code in its inputs and in the built-in libraries. The inputs must hold the
+/// code of any other procedure, and the code registry of the store provides it. The account stays
+/// unchanged if the registry does not hold one of these procedures.
+pub(crate) async fn with_account_procedure_code(
+    store: &Arc<dyn Store>,
+    account: PartialAccount,
+) -> Result<PartialAccount, ClientError> {
+    let code = account.code();
+    let code_mast = code.mast();
+    let local_roots: BTreeSet<Word> = code_mast.local_procedure_digests().collect();
+    let missing_roots: Vec<Word> = code
+        .procedure_roots()
+        .filter(|root| !local_roots.contains(root) && !is_known_code(*root))
+        .collect();
+    if missing_roots.is_empty() {
+        return Ok(account);
+    }
+
+    // The registry can hold the procedures in more than one forest.
+    let mut sources: BTreeMap<Word, (Arc<MastForest>, Vec<MastNodeId>)> = BTreeMap::new();
+    for root in missing_roots {
+        let Some(forest) = store.get_procedure(ProcedureRoot::from_raw(root)).await? else {
+            return Ok(account);
+        };
+        let Some(node_id) = forest.find_procedure_root(root) else {
+            return Ok(account);
+        };
+        sources
+            .entry(forest.commitment())
+            .or_insert_with(|| (forest, Vec::new()))
+            .1
+            .push(node_id);
+    }
+
+    // Each forest holds only the code that the procedures reach.
+    let mut forests = Vec::with_capacity(sources.len());
+    for (forest, node_ids) in sources.into_values() {
+        let Ok((mast, _)) =
+            SparseMastForest::from_procedure_roots_with_externals(&forest, &node_ids, |_| false)
+                .and_then(|selected| selected.to_mast_forest_with_externals())
+        else {
+            return Ok(account);
+        };
+        forests.push(mast);
+    }
+
+    // The merge replaces a reference to a procedure with the code of the procedure.
+    let Ok((mast, _)) =
+        MastForest::merge(core::iter::once(code_mast.as_ref()).chain(forests.iter()))
+    else {
+        return Ok(account);
+    };
+    let Ok(code) = AccountCode::from_parts(Arc::new(mast), code.procedures().to_vec()) else {
+        return Ok(account);
+    };
+
+    let (id, vault, storage, _, nonce, seed) = account.into_parts();
+    Ok(PartialAccount::new(id, nonce, code, storage, vault, seed)?)
 }
 
 /// Promotes a submission failure whose outcome is unknown, attaching everything a retry needs. Any

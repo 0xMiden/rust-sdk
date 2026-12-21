@@ -9,7 +9,7 @@ use miden_client::asset::{Asset, AssetAmount, FungibleAsset};
 use miden_client::auth::{AuthSchemeId, AuthSecretKey};
 use miden_client::keystore::Keystore;
 use miden_client::note::{NoteType, NoteUpdates};
-use miden_client::rpc::{GrpcError, NodeRpcClient, RpcEndpoint, RpcError};
+use miden_client::rpc::{AddTransactionError, GrpcError, NodeRpcClient, RpcEndpoint, RpcError};
 use miden_client::store::{StoreError, TransactionFilter};
 use miden_client::sync::NoteTagRecord;
 use miden_client::testing::common::{MINT_AMOUNT, TRANSFER_AMOUNT, TestClient};
@@ -33,11 +33,11 @@ use miden_protocol::account::{
     StorageSlotName,
 };
 use miden_protocol::note::{Note, NoteId};
-use miden_protocol::transaction::ExecutedTransaction;
+use miden_protocol::transaction::{ProvenTransaction, TransactionInputs};
 use miden_protocol::{Felt, Word};
 use miden_standards::account::auth::Approver;
 use miden_standards::account::wallets::BasicWallet;
-use miden_testing::{Auth, MockChainBuilder, MockTransactionInput};
+use miden_testing::{Auth, MockChainBuilder, MockTransaction, MockTransactionInput};
 use rand::Rng;
 
 use crate::tests::{create_test_client, mock_client_builder};
@@ -786,9 +786,10 @@ async fn batch_builder_cross_account_note_flow() {
 async fn register_mock_chain_account(client: &mut TestClient, rpc_api: &MockRpcApi) -> AccountId {
     let account_id = rpc_api.first_account_id();
 
-    let account = rpc_api.mock_chain.read().committed_account(account_id).unwrap().clone();
-    client.add_account(&account, false).await.unwrap();
+    // The chain keeps only the procedure roots of the account code. The node returns the code with
+    // the procedure bodies.
     client.sync_state().await.unwrap();
+    client.import_account_by_id(account_id).await.unwrap();
 
     account_id
 }
@@ -883,7 +884,7 @@ async fn indeterminate_batch_submission_is_retryable_with_the_attached_payload()
 }
 
 /// A deliberate rejection stays a plain `ClientError::RpcError` instead of promoting to
-/// `BatchSubmissionOutcomeUnknown`. `FailedPrecondition` also evicts the cached encryption key.
+/// `BatchSubmissionOutcomeUnknown`. A stale key rejection also evicts the cached encryption key.
 #[tokio::test]
 async fn deliberately_rejected_batch_submission_stays_an_rpc_error() {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
@@ -894,7 +895,7 @@ async fn deliberately_rejected_batch_submission_stays_an_rpc_error() {
         RpcError::RequestError {
             endpoint: RpcEndpoint::SubmitProvenBatch,
             error_kind: GrpcError::FailedPrecondition,
-            endpoint_error: None,
+            endpoint_error: Some(AddTransactionError::EncryptionKeyUnavailable.into()),
             source: None,
         },
     );
@@ -921,8 +922,7 @@ async fn deliberately_rejected_batch_submission_stays_an_rpc_error() {
         other => panic!("expected ClientError::RpcError(FailedPrecondition), got: {other:?}"),
     }
 
-    // A `FailedPrecondition` from a submit endpoint evicts the cached encryption key
-    // unconditionally; this test pins that.
+    // A stale key rejection from a submit endpoint evicts the cached encryption key.
     assert!(
         client.test_store().get_transaction_encryption_key().await.unwrap().is_none(),
         "a rejected submission must evict the stale encryption key"
@@ -1006,21 +1006,43 @@ async fn setup_client_with_untracked_account()
     (TestClient::from(client), rpc_api, local_account.id(), other_account.id(), note)
 }
 
-/// Executes a transaction of `account_id` that consumes `notes` on the mock chain, as another party
-/// does before it gives the transaction to the batch.
-async fn execute_on_mock_chain(
+fn mock_transaction(
     rpc_api: &MockRpcApi,
     account_id: AccountId,
     notes: impl IntoIterator<Item = NoteId>,
-) -> ExecutedTransaction {
-    let tx = rpc_api
+) -> MockTransaction {
+    rpc_api
         .mock_chain
         .read()
         .build_transaction(MockTransactionInput::AccountId(account_id))
         .authenticated_input_notes(notes)
         .build()
-        .unwrap();
-    Box::pin(tx.execute()).await.unwrap()
+        .unwrap()
+}
+
+/// Keep the inputs for the batch because the prover consumes the transaction.
+async fn prove_on_mock_chain(
+    rpc_api: &MockRpcApi,
+    account_id: AccountId,
+    notes: impl IntoIterator<Item = NoteId>,
+) -> (ProvenTransaction, TransactionInputs) {
+    let tx = mock_transaction(rpc_api, account_id, notes);
+    let provable = Box::pin(tx.execute_provable()).await.unwrap();
+    let inputs = provable.executed_transaction().tx_inputs().clone();
+    let proven = LocalTransactionProver::default().prove(provable).unwrap();
+    (proven, inputs)
+}
+
+async fn prove_dummy_on_mock_chain(
+    rpc_api: &MockRpcApi,
+    account_id: AccountId,
+    notes: impl IntoIterator<Item = NoteId>,
+) -> (ProvenTransaction, TransactionInputs) {
+    let tx = mock_transaction(rpc_api, account_id, notes);
+    let executed = Box::pin(tx.execute()).await.unwrap();
+    let inputs = executed.tx_inputs().clone();
+    let proven = LocalTransactionProver::default().prove_dummy(executed).unwrap();
+    (proven, inputs)
 }
 
 /// A batch submits a transaction that another party proved for an account that the client does not
@@ -1032,8 +1054,7 @@ async fn batch_builder_submits_proven_transaction_of_untracked_account() {
     let (mut client, rpc_api, local_id, other_id, _note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, []).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let (proven, inputs) = prove_on_mock_chain(&rpc_api, other_id, []).await;
     let other_commitment =
         rpc_api.mock_chain.read().committed_account(other_id).unwrap().to_commitment();
 
@@ -1042,7 +1063,7 @@ async fn batch_builder_submits_proven_transaction_of_untracked_account() {
         client
             .push_to_batch(&mut batch, local_id, TransactionRequestBuilder::new().build().unwrap())
             .await?;
-        client.push_proven_transaction(&mut batch, proven, executed).await?;
+        client.push_proven_transaction(&mut batch, proven, inputs).await?;
         assert_eq!(batch.len(), 2);
 
         rpc_api.prove_block();
@@ -1088,9 +1109,8 @@ async fn batch_builder_rejects_proven_transaction_with_consumed_nullifier() {
         .unwrap();
     Box::pin(client.push_to_batch(&mut batch, local_id, request)).await.unwrap();
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
-    let proven = LocalTransactionProver::default().prove_dummy(executed.clone()).unwrap();
-    match client.push_proven_transaction(&mut batch, proven, executed).await {
+    let (proven, inputs) = prove_dummy_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
+    match client.push_proven_transaction(&mut batch, proven, inputs).await {
         Err(ClientError::BatchBuilder(BatchBuilderError::DuplicateNullifier(nullifier))) => {
             assert_eq!(nullifier, note.nullifier());
         },
@@ -1106,10 +1126,9 @@ async fn batch_builder_rejects_local_transaction_with_note_consumed_by_proven_tr
     let (client, rpc_api, local_id, other_id, note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let (proven, inputs) = prove_on_mock_chain(&rpc_api, other_id, [note.id()]).await;
     let mut batch = client.new_transaction_batch();
-    client.push_proven_transaction(&mut batch, proven, executed).await.unwrap();
+    client.push_proven_transaction(&mut batch, proven, inputs).await.unwrap();
 
     let request = TransactionRequestBuilder::new()
         .build_consume_notes(vec![note.clone()])
@@ -1129,10 +1148,9 @@ async fn batch_builder_rejects_proven_transaction_of_tracked_account() {
     let (client, rpc_api, local_id, _other_id, _note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, local_id, []).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let (proven, inputs) = prove_on_mock_chain(&rpc_api, local_id, []).await;
     let mut batch = client.new_transaction_batch();
-    match client.push_proven_transaction(&mut batch, proven, executed).await {
+    match client.push_proven_transaction(&mut batch, proven, inputs).await {
         Err(ClientError::BatchBuilder(BatchBuilderError::ProvenTransactionOfTrackedAccount(
             id,
         ))) => {
@@ -1149,12 +1167,11 @@ async fn batch_builder_rejects_proven_transaction_with_invalid_proof() {
     let (client, rpc_api, _local_id, other_id, _note) =
         Box::pin(setup_client_with_untracked_account()).await;
 
-    let executed = execute_on_mock_chain(&rpc_api, other_id, []).await;
-    let proven = LocalTransactionProver::default().prove_dummy(executed.clone()).unwrap();
+    let (proven, inputs) = prove_dummy_on_mock_chain(&rpc_api, other_id, []).await;
     let tx_id = proven.id();
 
     let mut batch = client.new_transaction_batch();
-    match client.push_proven_transaction(&mut batch, proven, executed).await {
+    match client.push_proven_transaction(&mut batch, proven, inputs).await {
         Err(ClientError::BatchBuilder(BatchBuilderError::InvalidTransactionProof {
             tx_id: id,
             ..
@@ -1172,12 +1189,11 @@ async fn batch_builder_rejects_transaction_ahead_of_sync_height() {
 
     // The chain moves on without a client sync, and the other party references the new tip.
     rpc_api.prove_block();
-    let executed = execute_on_mock_chain(&rpc_api, other_id, []).await;
-    let proven = LocalTransactionProver::default().prove(executed.clone()).unwrap();
+    let (proven, inputs) = prove_on_mock_chain(&rpc_api, other_id, []).await;
     let ref_block = proven.ref_block_num();
 
     let mut batch = client.new_transaction_batch();
-    client.push_proven_transaction(&mut batch, proven, executed).await.unwrap();
+    client.push_proven_transaction(&mut batch, proven, inputs).await.unwrap();
     match Box::pin(client.submit_transaction_batch(batch)).await {
         Err(ClientError::StoreError(StoreError::BlockHeaderNotFound(block_num))) => {
             assert_eq!(block_num, ref_block);

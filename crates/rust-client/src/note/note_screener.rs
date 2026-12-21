@@ -4,11 +4,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use async_trait::async_trait;
-use miden_processor::ExecutionError;
+use miden_processor::ProcessorError;
 use miden_processor::mast::error_code_from_msg;
 use miden_processor::operation::OperationError;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountCode, AccountId};
+use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{Note, NoteId};
 use miden_standards::note::NoteConsumptionStatus;
@@ -18,7 +19,6 @@ use miden_tx::{
     NoteConsumptionInfo,
     TransactionExecutor,
     TransactionExecutorError,
-    TransactionMastStore,
 };
 use thiserror::Error;
 
@@ -35,7 +35,7 @@ use crate::transaction::{
     NATIVE_FEE_CONVERSION_SALT,
     TransactionArgs,
 };
-use crate::utils::LazyLock;
+use crate::utils::RwLock;
 
 /// Represents the consumability of a note by a specific account.
 ///
@@ -60,7 +60,7 @@ fn is_relevant(consumption_status: &NoteConsumptionStatus) -> bool {
 /// combination of script root and note inputs. For example, a P2ID note is relevant for a specific
 /// account ID if this ID is its first note input.
 ///
-/// Screening calls share the MAST store. Each call reads current execution inputs from the store.
+/// Each call reads current execution inputs from the store.
 #[derive(Clone)]
 pub struct NoteScreener {
     /// A reference to the client's store, used to fetch necessary data to check consumability.
@@ -69,8 +69,9 @@ pub struct NoteScreener {
     tx_args: Option<TransactionArgs>,
     /// RPC client used for lazy-loading foreign account data during note screening.
     rpc_api: Arc<dyn NodeRpcClient>,
-    /// Shared code loaded when the first screening pass needs it.
-    mast_store: Arc<LazyLock<Arc<TransactionMastStore>>>,
+    /// Code that the chain registered and that the code registry of the store does not hold. The
+    /// clones of a screener share this code.
+    registered_code: Arc<RwLock<Vec<Arc<MastForest>>>>,
 }
 
 impl NoteScreener {
@@ -79,8 +80,17 @@ impl NoteScreener {
             store,
             tx_args: None,
             rpc_api,
-            mast_store: Arc::new(LazyLock::new(|| Arc::new(TransactionMastStore::new()))),
+            registered_code: Arc::default(),
         }
+    }
+
+    /// Sets the code that the consumability checks can load in addition to the code registry of the
+    /// store.
+    ///
+    /// A sync writes the code of its blocks to the store only when it applies its update. The sync
+    /// screens notes before that, and their scripts can use this code.
+    pub(crate) fn set_registered_code(&self, code: Vec<Arc<MastForest>>) {
+        *self.registered_code.write() = code;
     }
 
     /// Sets the transaction arguments to use when checking note consumability. If not set, a
@@ -98,12 +108,9 @@ impl NoteScreener {
     }
 
     fn data_store(&self) -> ClientDataStore {
-        ClientDataStore::new_with_mast_store(
-            self.store.clone(),
-            self.rpc_api.clone(),
-            LazyLock::force(&self.mast_store).clone(),
-        )
-        .with_execution_input_cache()
+        ClientDataStore::new(self.store.clone(), self.rpc_api.clone())
+            .with_execution_input_cache()
+            .with_registered_code(&self.registered_code.read())
     }
 
     /// Checks whether the provided note could be consumed by any of the accounts tracked by this
@@ -176,11 +183,11 @@ impl NoteScreener {
 
         for account_id in account_ids {
             let account_code = self.get_account_code(account_id).await?;
-            data_store.mast_store().load_account_code(&account_code);
+            data_store.account_code().load_account_code(&account_code);
 
-            let account_tx_args = self
-                .with_default_auth_args(tx_args.clone(), account_id, &account_code, block_ref)
-                .await?;
+            let layout = AuthArgsLayout::of(&account_code.interface(account_id));
+            let account_tx_args =
+                self.with_default_auth_args(tx_args.clone(), &layout, block_ref).await?;
 
             for note in notes {
                 let consumption_status = match consumption_checker
@@ -222,9 +229,8 @@ impl NoteScreener {
     ) -> Result<NoteConsumptionInfo, NoteScreenerError> {
         let block_ref = self.store.get_sync_height().await?;
         let account_code = self.get_account_code(account_id).await?;
-        let tx_args = self
-            .with_default_auth_args(self.tx_args(), account_id, &account_code, block_ref)
-            .await?;
+        let layout = AuthArgsLayout::of(&account_code.interface(account_id));
+        let tx_args = self.with_default_auth_args(self.tx_args(), &layout, block_ref).await?;
 
         let data_store = self.data_store();
         let transaction_executor: TransactionExecutor<'_, '_, _, ()> =
@@ -232,7 +238,7 @@ impl NoteScreener {
 
         let consumption_checker = NoteConsumptionChecker::new(&transaction_executor);
 
-        data_store.mast_store().load_account_code(&account_code);
+        data_store.account_code().load_account_code(&account_code);
         // The future of the trial execution is large, so it lives on the heap.
         let note_consumption_info = Box::pin(
             consumption_checker.check_notes_consumability(account_id, block_ref, notes, tx_args),
@@ -242,27 +248,22 @@ impl NoteScreener {
         Ok(note_consumption_info)
     }
 
-    /// Returns `tx_args` carrying the auth arg the account needs to settle its fee.
+    /// Returns `tx_args` with the auth args that a real execution of the account would use.
     ///
-    /// Screening runs the full kernel, so a fee it cannot pay aborts the trial execution, and
-    /// [`NoteConsumptionChecker`] reports that as [`NoteConsumptionStatus::UnconsumableConditions`]
-    /// — which [`is_relevant`] drops from the sync. Only custom-script notes reach execution;
-    /// standard ones are answered without it. The auth args come from
-    /// [`AuthArgsLayout::default_auth_args`], so screening measures the fee execution would pay.
+    /// Screening runs a trial transaction to check if the account can consume a note. On a chain
+    /// that charges fees, the auth args tell the transaction how to pay the fee. Without them, the
+    /// trial fails in the fee payment and the note is dropped, even if the account can consume it.
     ///
-    /// A multisig account is an exception. Its auth procedure pays the fee after the signature
-    /// check, and the trial has no signatures. The trial thus stops before the fee payment, and
-    /// screening does not detect a fee that the account cannot pay.
+    /// If the account does not hold enough of the fee asset, the trial reports
+    /// [`NoteConsumptionStatus::InsufficientFee`] and the note is kept.
     ///
-    /// TODO: remove once the checker can report a note as consumable-but-unaffordable, which would
-    /// make the fee irrelevant to screening rather than something to satisfy:
-    /// <https://github.com/0xMiden/protocol/issues/3710>. That would also cover the case this
-    /// cannot: an account whose vault is too empty to pay even with the info attached.
+    /// A multisig account checks the signatures before it pays the fee. The trial has no
+    /// signatures, so it stops before the fee payment. Screening thus does not check if a multisig
+    /// account can pay the fee.
     async fn with_default_auth_args(
         &self,
         tx_args: TransactionArgs,
-        account_id: AccountId,
-        account_code: &AccountCode,
+        layout: &AuthArgsLayout,
         block_ref: BlockNumber,
     ) -> Result<TransactionArgs, NoteScreenerError> {
         // Auth args the caller set are the caller's business, as on the execution path.
@@ -275,7 +276,6 @@ impl NoteScreener {
             return Ok(tx_args);
         };
 
-        let layout = AuthArgsLayout::of(&account_code.interface(account_id));
         let multisig = matches!(layout, AuthArgsLayout::Multisig(_));
 
         // Without a fee, only multisig components read auth args. Returning here also skips loading
@@ -423,16 +423,14 @@ const NON_FUNGIBLE_ASSET_TO_ADD_ALREADY_EXISTS: &str =
 /// non-fungible asset that is already in the account vault.
 fn adds_existing_non_fungible_asset(err: &NoteCheckerError) -> bool {
     let NoteCheckerError::PrologueExecution(
-        TransactionExecutorError::TransactionProgramExecutionFailed(
-            ExecutionError::OperationError {
-                err: OperationError::FailedAssertion { err_code, .. },
-                ..
-            },
-        ),
+        TransactionExecutorError::TransactionProgramExecutionFailed(error),
     ) = err
     else {
         return false;
     };
-
-    *err_code == error_code_from_msg(NON_FUNGIBLE_ASSET_TO_ADD_ALREADY_EXISTS)
+    matches!(
+        error.kind(),
+        ProcessorError::Operation(OperationError::FailedAssertion { err_code, .. })
+            if *err_code == error_code_from_msg(NON_FUNGIBLE_ASSET_TO_ADD_ALREADY_EXISTS)
+    )
 }

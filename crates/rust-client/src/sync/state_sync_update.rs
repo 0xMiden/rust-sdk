@@ -102,10 +102,16 @@ impl From<&StateSyncUpdate> for SyncSummary {
 /// `Update` operations. It carries `code` only if the code commitment differs from
 /// `local_code_commitment`, which means that the account upgraded its code. The caller must
 /// validate `code` against the on-chain code commitment.
+///
+/// `removed_maps` holds the map slots that the account removed. A removed map with entries in
+/// `map_entries` is a `Create` operation, which replaces the entries of the map. A removed map
+/// without entries in `map_entries` is a `Remove` operation. The caller must add empty entries for
+/// a removed map that is an empty map in the new storage header.
 pub(crate) fn build_account_patch(
     new_header: &AccountHeader,
     value_slot_updates: Vec<(StorageSlotName, Word)>,
     map_entries: BTreeMap<StorageSlotName, StorageMapPatchEntries>,
+    removed_maps: &BTreeSet<StorageSlotName>,
     vault_patch: AccountVaultPatch,
     code: AccountCode,
     local_code_commitment: Option<Word>,
@@ -121,8 +127,14 @@ pub(crate) fn build_account_patch(
         (slot_name, StorageSlotPatch::Value(value_patch))
     });
 
+    let removed_map_entries = removed_maps
+        .iter()
+        .filter(|slot_name| !map_entries.contains_key(*slot_name))
+        .map(|slot_name| (slot_name.clone(), StorageSlotPatch::Map(StorageMapPatch::Remove)))
+        .collect::<Vec<_>>();
+
     let map_entries = map_entries.into_iter().map(|(slot_name, entries)| {
-        let map_patch = if is_new_account {
+        let map_patch = if is_new_account || removed_maps.contains(&slot_name) {
             StorageMapPatch::Create { entries }
         } else {
             StorageMapPatch::Update { entries }
@@ -130,7 +142,9 @@ pub(crate) fn build_account_patch(
         (slot_name, StorageSlotPatch::Map(map_patch))
     });
 
-    let storage = AccountStoragePatch::from_entries(value_entries.chain(map_entries))?;
+    let storage = AccountStoragePatch::from_entries(
+        value_entries.chain(map_entries).chain(removed_map_entries),
+    )?;
 
     // A patch without a known local code commitment carries the code. This happens when the store
     // rolls the account back before it applies the patch, so the code it holds then is unknown
@@ -191,6 +205,7 @@ mod tests {
             &header_with_nonce(new_nonce),
             value_slot_updates,
             map_entries,
+            &BTreeSet::new(),
             AccountVaultPatch::default(),
             AccountCode::mock(),
             Some(AccountCode::mock().commitment()),
@@ -238,13 +253,14 @@ mod tests {
     }
 
     /// A newly created account (final nonce 1) observed via the oversized sync path yields a
-    /// creation patch carrying the supplied code, rather than failing to build.
+    /// creation patch carrying the supplied code, rather than failing to build. The patch of a new
+    /// public account keeps only the procedure roots of the code.
     #[test]
     fn build_patch_for_new_account_carries_code() {
         let value_slot = slot_name("miden::test::value");
         let patch = build_patch(1, vec![(value_slot, word(1))], BTreeMap::new()).unwrap();
 
-        assert_eq!(patch.code().as_code(), Some(&AccountCode::mock()));
+        assert_eq!(patch.code().as_code(), Some(&AccountCode::mock().to_minimal()));
         assert_eq!(patch.final_nonce(), Some(ONE));
         assert!(patch.try_to_new_account().is_ok());
     }
@@ -261,6 +277,7 @@ mod tests {
             &header_with_nonce(3),
             vec![(value_slot.clone(), word(3))],
             BTreeMap::new(),
+            &BTreeSet::new(),
             AccountVaultPatch::default(),
             AccountCode::mock(),
             Some(local_code_commitment),
@@ -280,6 +297,7 @@ mod tests {
             &header_with_nonce(3),
             Vec::new(),
             BTreeMap::new(),
+            &BTreeSet::new(),
             AccountVaultPatch::default(),
             AccountCode::mock(),
             None,
@@ -312,8 +330,8 @@ mod tests {
         assert!(patch.storage().created_map(&map_slot).is_some());
     }
 
-    /// An update to an existing account (final nonce > 1) emits map slots as `Update`, never
-    /// `Create`, so the sync path never asks the store to re-create a populated map.
+    /// An update to an existing account (final nonce > 1) emits a map slot that the account did not
+    /// remove as `Update`.
     #[test]
     fn build_patch_emits_map_update_for_existing_account() {
         let map_slot = slot_name("miden::test::map");
@@ -324,5 +342,33 @@ mod tests {
         let patch = build_patch(2, vec![], map_entries).unwrap();
 
         assert!(patch.storage().updated_map(&map_slot).is_some());
+    }
+
+    /// A removed map with entries replaces the map. A removed map without entries removes the slot.
+    #[test]
+    fn build_patch_replaces_or_removes_a_removed_map() {
+        let new_map = slot_name("miden::test::new_map");
+        let removed_map = slot_name("miden::test::removed_map");
+        let mut entries = StorageMapPatchEntries::new();
+        entries.insert(StorageMapKey::from_raw(word(1)), word(100));
+        let map_entries = BTreeMap::from([(new_map.clone(), entries)]);
+        let removed_maps = BTreeSet::from([new_map.clone(), removed_map.clone()]);
+
+        let patch = build_account_patch(
+            &header_with_nonce(2),
+            vec![],
+            map_entries,
+            &removed_maps,
+            AccountVaultPatch::default(),
+            AccountCode::mock(),
+            Some(AccountCode::mock().commitment()),
+        )
+        .unwrap();
+
+        assert!(patch.storage().created_map(&new_map).is_some());
+        assert!(matches!(
+            patch.storage().maps().find(|(slot_name, _)| *slot_name == &removed_map),
+            Some((_, StorageMapPatch::Remove))
+        ));
     }
 }

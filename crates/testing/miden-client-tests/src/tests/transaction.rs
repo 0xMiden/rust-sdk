@@ -49,7 +49,7 @@ use miden_protocol::account::{
     StorageSlot,
     StorageSlotName,
 };
-use miden_protocol::assembly::diagnostics::miette::GraphicalReportHandler;
+use miden_protocol::assembly::diagnostics::reporting::PrintDiagnostic;
 use miden_protocol::asset::{Asset, FungibleAsset, PartialVault};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{NoteRecipient, NoteStorage, NoteType};
@@ -198,10 +198,7 @@ async fn transaction_error_reports_source_line() {
         ClientError::TransactionExecutorError(
             TransactionExecutorError::TransactionProgramExecutionFailed(exec_err),
         ) => {
-            let mut rendered = String::new();
-            GraphicalReportHandler::new()
-                .render_report(&mut rendered, exec_err.as_ref())
-                .unwrap();
+            let rendered = PrintDiagnostic::new(&exec_err).to_string();
 
             assert!(
                 rendered.contains(source_snippet),
@@ -445,11 +442,15 @@ async fn prover_fallback_pattern_allows_retry_with_different_prover() {
     ))
     .await;
 
-    // Verify first attempt fails with TransactionProvingError
-    assert!(
-        matches!(result, Err(ClientError::TransactionProvingError(_))),
-        "expected TransactionProvingError on first attempt"
-    );
+    // Verify first attempt fails with TransactionProvingError, and that the error of the prover
+    // reaches the caller unchanged.
+    let Err(ClientError::TransactionProvingError(TransactionProverError::Other {
+        error_msg, ..
+    })) = result
+    else {
+        panic!("expected TransactionProvingError on first attempt, got {result:?}");
+    };
+    assert_eq!(error_msg.as_ref(), "simulated remote prover failure");
 
     // Retry with the client's default prover (which should work)
     let tx_id = Box::pin(client.submit_new_transaction(faucet.id(), tx_request)).await;
@@ -1254,4 +1255,18 @@ async fn discarded_transaction_releases_its_input_notes(#[case] authenticated: b
     let record = client.get_input_note(note.id()).await.unwrap().unwrap();
     assert!(record.is_consumed(), "the note should be consumed, got: {}", record.state());
     assert_eq!(record.consumer_transaction_id(), Some(&second_tx_id));
+}
+
+#[tokio::test]
+async fn execute_for_summary_rejects_a_transaction_that_needs_no_signatures() {
+    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
+    let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Private).await.unwrap();
+    let note = client.mint_note(wallet.id(), faucet.id(), NoteType::Private).await.unwrap().1;
+    rpc_api.prove_block();
+    client.sync_state().await.unwrap();
+
+    let request = TransactionRequestBuilder::new().build_consume_notes(vec![note]).unwrap();
+    let err = Box::pin(client.execute_for_summary(wallet.id(), request)).await.unwrap_err();
+
+    assert!(matches!(err, ClientError::NoSignaturesRequired));
 }

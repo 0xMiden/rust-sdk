@@ -12,7 +12,7 @@ use miden_protocol::note::{
     NoteMetadata,
     Nullifier,
 };
-use miden_protocol::transaction::{InputNoteCommitment, InputNotes, TransactionId};
+use miden_protocol::transaction::TransactionId;
 use miden_standards::note::NetworkAccountTarget;
 
 use crate::ClientError;
@@ -89,10 +89,8 @@ pub(crate) struct NoteUpdateTracker {
     input_notes_by_id: BTreeMap<NoteId, NoteDetailsCommitment>,
     /// Fast lookup map from nullifier to output note id.
     output_notes_by_nullifier: BTreeMap<Nullifier, NoteId>,
-    /// Map from nullifier to its per-account position in the consuming transaction order.
-    /// Nullifiers from the same account are in execution order; ordering across different accounts
-    /// is not guaranteed.
-    nullifier_order: BTreeMap<Nullifier, u32>,
+    /// Map from nullifier to the position of its consuming transaction in the block.
+    nullifier_positions: BTreeMap<Nullifier, u32>,
 }
 
 impl NoteUpdateTracker {
@@ -199,10 +197,10 @@ impl NoteUpdateTracker {
         self.output_notes_by_nullifier.get(&nullifier).copied()
     }
 
-    /// Returns the position of the given nullifier in the consuming transaction order, or `None` if
-    /// it is not present.
-    fn get_nullifier_order(&self, nullifier: Nullifier) -> Option<u32> {
-        self.nullifier_order.get(&nullifier).copied()
+    /// Returns the position of the transaction that consumed the note with the given nullifier in
+    /// its block, or `None` if the nullifier is not present.
+    fn get_nullifier_position(&self, nullifier: Nullifier) -> Option<u32> {
+        self.nullifier_positions.get(&nullifier).copied()
     }
 
     /// Returns the details commitment of a tracked metadata-less note whose id, combined with
@@ -236,13 +234,16 @@ impl NoteUpdateTracker {
         }
     }
 
-    /// Records the consumption order of the input notes. Call once per transaction in account
-    /// execution order.
-    pub(crate) fn record_input_note_order(&mut self, inputs: &InputNotes<InputNoteCommitment>) {
-        for input in inputs.iter() {
-            let next_pos =
-                u32::try_from(self.nullifier_order.len()).expect("nullifier count exceeds u32");
-            self.nullifier_order.entry(input.nullifier()).or_insert(next_pos);
+    /// Records the position in the block of the transaction that consumed the note of each
+    /// nullifier.
+    ///
+    /// The first position recorded for a nullifier is kept.
+    pub(crate) fn record_nullifier_positions(
+        &mut self,
+        positions: impl IntoIterator<Item = (Nullifier, u32)>,
+    ) {
+        for (nullifier, position) in positions {
+            self.nullifier_positions.entry(nullifier).or_insert(position);
         }
     }
 
@@ -441,11 +442,14 @@ impl NoteUpdateTracker {
             });
 
         if let Some((nullifier, consumer_account)) = unconsumed_input {
+            // The consuming transaction is in the synced records only if the consumer is tracked.
+            // Position 0 keeps the note visible to ordered queries when the position is unknown.
+            let position = self.get_nullifier_position(nullifier).unwrap_or(0);
             let input_note = self
                 .get_input_note_by_id(note_id)
                 .expect("input note was just found in the tracker");
             input_note.consumed_externally(nullifier, block_num, consumer_account)?;
-            input_note.set_consumed_tx_order(Some(0));
+            input_note.set_consumed_tx_order(Some(position));
         }
 
         Ok(())
@@ -469,10 +473,9 @@ impl NoteUpdateTracker {
         }
         let nullifier = note.nullifier();
         // The consuming transaction belongs to this sync, so its nullifier must have a position in
-        // the execution order; storing the record without one would break the ordering guarantees
-        // of `InputNoteReader`.
+        // the block. `InputNoteReader` skips records without a position.
         let order = self
-            .get_nullifier_order(nullifier)
+            .get_nullifier_position(nullifier)
             .ok_or(ClientError::MissingConsumedNoteOrder(note_id))?;
         let mut record = InputNoteRecord::from(note);
         record.consumed_externally(nullifier, block_num, Some(consumer))?;
@@ -502,7 +505,7 @@ impl NoteUpdateTracker {
         let nullifier = consumption.nullifier;
         let block_num = consumption.block_num;
         let external_consumer = consumption.external_consumer;
-        let order = self.get_nullifier_order(nullifier);
+        let order = self.get_nullifier_position(nullifier);
         let input_present = self.has_input_note_with_nullifier(nullifier);
 
         if let Some(input_note_update) = self.get_input_note_update_by_nullifier(nullifier) {
@@ -678,19 +681,6 @@ mod tests {
 
     // TESTS
     // --------------------------------------------------------------------------------------------
-
-    #[test]
-    fn records_each_input_note_in_transaction_order() {
-        use miden_protocol::note::Nullifier;
-        use miden_protocol::transaction::{InputNoteCommitment, InputNotes};
-
-        let nullifiers = [3, 1, 2]
-            .map(|seed| Nullifier::from_raw([Felt::new_unchecked(seed), ZERO, ZERO, ZERO].into()));
-        let inputs = InputNotes::new_unchecked(nullifiers.map(InputNoteCommitment::from).into());
-        let mut tracker = NoteUpdateTracker::default();
-        tracker.record_input_note_order(&inputs);
-        assert_eq!(nullifiers.map(|n| tracker.get_nullifier_order(n)), [Some(0), Some(1), Some(2)]);
-    }
 
     #[test]
     fn external_consumption_retains_note_id() {

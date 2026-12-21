@@ -3,6 +3,7 @@
 mod state_sync_update;
 pub use state_sync_update::{
     AccountUpdates,
+    CodeRegistryUpdate,
     PartialBlockchainUpdates,
     PublicAccountUpdate,
     StateSyncUpdate,

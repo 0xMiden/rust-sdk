@@ -23,22 +23,15 @@ use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::smt::{PartialSmt, SmtProof};
-use miden_protocol::note::{NoteScript, NoteScriptRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, ExecutedTransaction, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
 use miden_protocol::{EMPTY_WORD, MastForest, Word, ZERO};
-use miden_tx::{
-    DataStore,
-    DataStoreError,
-    LoadedMastForest,
-    MastForestStore,
-    TransactionMastStore,
-};
+use miden_tx::{DataStore, DataStoreError, LoadedMastForest};
 
 use super::staged_smt::StagedSmt;
 use crate::ClientError;
-use crate::store::data_store::ClientDataStore;
+use crate::store::data_store::{AccountCodeStore, ClientDataStore};
 
 // IN-MEMORY BATCH DATA STORE
 // ================================================================================================
@@ -262,10 +255,10 @@ impl InMemoryBatchDataStore {
         Ok(())
     }
 
-    /// Returns the inner [`ClientDataStore`]'s MAST store so callers can load account or note code
-    /// prior to execution.
-    pub(crate) fn mast_store(&self) -> Arc<TransactionMastStore> {
-        self.inner.mast_store()
+    /// Returns the account code store of the inner [`ClientDataStore`] so callers can load account
+    /// code before execution.
+    pub(crate) fn account_code(&self) -> &AccountCodeStore {
+        self.inner.account_code()
     }
 
     /// Registers foreign account inputs on the inner [`ClientDataStore`] so the executor can
@@ -283,12 +276,6 @@ impl InMemoryBatchDataStore {
         block_numbers: impl IntoIterator<Item = BlockNumber>,
     ) {
         self.inner.register_block_numbers(block_numbers);
-    }
-
-    /// Registers note scripts on the inner [`ClientDataStore`] so the executor can resolve the
-    /// request's output note scripts during transaction execution.
-    pub(crate) fn register_note_scripts(&self, note_scripts: impl IntoIterator<Item = NoteScript>) {
-        self.inner.register_note_scripts(note_scripts);
     }
 
     /// Returns the in-batch account state if a transaction earlier in the batch cached one. `None`
@@ -458,13 +445,6 @@ impl DataStore for InMemoryBatchDataStore {
         self.inner.get_foreign_account_inputs(foreign_account_id, ref_block).await
     }
 
-    fn get_note_script(
-        &self,
-        script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        self.inner.get_note_script(script_root)
-    }
-
     fn get_code_witnesses(
         &self,
         code_tree_root: CodeTreeRoot,
@@ -479,13 +459,11 @@ impl DataStore for InMemoryBatchDataStore {
     ) -> impl FutureMaybeSend<Result<Vec<Arc<MastForest>>, DataStoreError>> {
         self.inner.get_code_to_register(procedure_roots)
     }
-}
 
-// MAST FOREST STORE IMPL
-// ================================================================================================
-
-impl MastForestStore for InMemoryBatchDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.inner.get(procedure_hash)
+    fn get_mast_forest(
+        &self,
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        self.inner.get_mast_forest(procedure_root)
     }
 }

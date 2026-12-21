@@ -10,8 +10,14 @@ use miden_client_core::rpc::domain::transaction::{TransactionLogsInfo, Transacti
 use miden_protocol::account::AccountId;
 use miden_protocol::asset::AssetId;
 use miden_protocol::block::account_tree::AccountWitness;
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockBody, BlockHeader, BlockNumber, BlockSignatures, SignedBlock};
+use miden_protocol::block::{
+    BlockBody,
+    BlockCodePatch,
+    BlockHeader,
+    BlockNumber,
+    BlockSignatures,
+    SignedBlock,
+};
 use miden_protocol::crypto::merkle::{MerklePath, SparseMerklePath};
 use miden_protocol::note::{
     NoteAttachments,
@@ -34,6 +40,7 @@ use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionId,
     TransactionLogDetails,
@@ -96,6 +103,7 @@ fn signed_block(block_num: u32) -> SignedBlock {
         Vec::new(),
         vec![OrderedTransactionHeaders::new_unchecked(Vec::new())],
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).expect("no signatures is a valid set");
 
@@ -151,6 +159,7 @@ fn sync_notes_block(block_num: u32, tags: &[NoteTag]) -> SyncNotesBlock {
 fn transaction_record(account_id: AccountId) -> TransactionRecord {
     TransactionRecord::new(
         BlockNumber::GENESIS,
+        0,
         TransactionHeader::new(
             account_id,
             Word::default(),
@@ -158,7 +167,7 @@ fn transaction_record(account_id: AccountId) -> TransactionRecord {
             InputNotes::new_unchecked(vec![]),
             vec![],
             Word::empty(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .unwrap(),
         vec![],

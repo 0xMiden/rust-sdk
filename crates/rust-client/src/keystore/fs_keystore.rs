@@ -179,17 +179,12 @@ impl KeyIndex {
     fn get_commitments(&self, account_id: &AccountId) -> BTreeSet<PublicKeyCommitment> {
         let account_id_hex = account_id.to_hex();
 
-        self.mappings
-            .get(&account_id_hex)
-            .map(|commitments| {
-                commitments
-                    .iter()
-                    .filter_map(|hex| {
-                        Word::try_from(hex.as_str()).ok().map(PublicKeyCommitment::from)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.mappings.get(&account_id_hex).map_or_default(|commitments| {
+            commitments
+                .iter()
+                .filter_map(|hex| Word::try_from(hex.as_str()).ok().map(PublicKeyCommitment::from))
+                .collect()
+        })
     }
 }
 

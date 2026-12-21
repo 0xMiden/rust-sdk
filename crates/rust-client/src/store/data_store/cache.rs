@@ -1,15 +1,13 @@
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
 use miden_protocol::account::{AccountId, PartialAccount, StorageMapKey, StorageMapWitness};
 use miden_protocol::asset::{AssetId, AssetWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
-use miden_protocol::note::NoteScript;
 use miden_protocol::transaction::{AccountInputs, PartialBlockchain};
-use miden_tx::TransactionMastStore;
 
+use super::AccountCodeStore;
 use crate::utils::RwLock;
 
 // DATA STORE CACHE
@@ -35,14 +33,10 @@ type VaultWitnessCache = BTreeMap<(Word, AssetId), AssetWitness>;
 /// output note scripts) plus data cached lazily while the transaction executes (RPC-fetched foreign
 /// accounts and storage map witnesses, the reference block).
 pub(super) struct DataStoreCache {
-    /// Store used to provide MAST nodes to the transaction executor.
-    pub(super) mast_store: Arc<TransactionMastStore>,
+    /// The account code served to the executor.
+    pub(super) account_code: AccountCodeStore,
     /// Foreign account inputs that should be returned to the executor on demand.
     foreign_account_inputs: RwLock<BTreeMap<AccountId, AccountInputs>>,
-    /// Note scripts known only to the in-flight transaction request (e.g. its expected output note
-    /// scripts): they must be resolvable while the transaction executes, but they are persisted
-    /// only as part of the store update applied after the transaction succeeds.
-    note_scripts: RwLock<BTreeMap<Word, NoteScript>>,
     /// Blocks that the in-flight transaction request must be able to authenticate.
     block_numbers: RwLock<BTreeSet<BlockNumber>>,
     /// Storage map witnesses, keyed by (`map_root`, `map_key`). Avoids redundant RPC calls when the
@@ -69,11 +63,10 @@ pub(super) struct DataStoreCache {
 }
 
 impl DataStoreCache {
-    pub(super) fn new(mast_store: Arc<TransactionMastStore>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            mast_store,
+            account_code: AccountCodeStore::default(),
             foreign_account_inputs: RwLock::new(BTreeMap::new()),
-            note_scripts: RwLock::new(BTreeMap::new()),
             block_numbers: RwLock::new(BTreeSet::new()),
             storage_map_witnesses: RwLock::new(BTreeMap::new()),
             partial_accounts: RwLock::new(BTreeMap::new()),
@@ -137,19 +130,6 @@ impl DataStoreCache {
         f: impl FnOnce(&AccountInputs) -> R,
     ) -> Option<R> {
         self.foreign_account_inputs.read().get(&account_id).map(f)
-    }
-
-    /// Registers note scripts, keyed by their root. Scripts accumulate across calls.
-    pub(super) fn insert_note_scripts(&self, note_scripts: impl IntoIterator<Item = NoteScript>) {
-        let mut cache = self.note_scripts.write();
-        for script in note_scripts {
-            cache.insert(script.root().into(), script);
-        }
-    }
-
-    /// Returns the registered note script with the given root, if any.
-    pub(super) fn get_note_script(&self, script_root: Word) -> Option<NoteScript> {
-        self.note_scripts.read().get(&script_root).cloned()
     }
 
     /// Caches a storage map witness for the given (`map_root`, `map_key`) pair.

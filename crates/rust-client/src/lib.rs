@@ -123,8 +123,6 @@ pub mod note;
 pub mod note_transport;
 pub mod protocol_config;
 pub mod pswap;
-#[cfg(feature = "tonic")]
-pub mod remote_prover;
 pub mod rpc;
 pub mod settings;
 pub mod store;
@@ -296,9 +294,9 @@ pub mod address {
 /// Provides types for working with the virtual machine within the Miden network.
 pub mod vm {
     pub use miden_assembly_syntax::ast::types::signatures as typed;
-    pub use miden_processor::ExecutionError;
     pub use miden_processor::mast::error_code_from_msg;
     pub use miden_processor::operation::OperationError;
+    pub use miden_processor::{ExecutionError, ProcessorError};
     pub use miden_protocol::vm::{
         AdviceInputs,
         AdviceMap,
@@ -318,7 +316,10 @@ pub mod vm {
 
 pub use async_trait::async_trait;
 pub use errors::*;
+#[cfg(feature = "tonic")]
+pub use miden_client_grpc::remote_prover::{self, RemoteTransactionProver};
 use miden_protocol::assembly::SourceManagerSync;
+use miden_protocol::assembly::mast::MastForest;
 pub use miden_protocol::{
     EMPTY_WORD,
     Felt,
@@ -332,8 +333,6 @@ pub use miden_protocol::{
     ZERO,
 };
 pub use miden_tx::{ExecutionOptions, NetworkNotePricer, NotePricingError};
-#[cfg(feature = "tonic")]
-pub use remote_prover::RemoteTransactionProver;
 
 /// Provides test utilities for working with accounts and account IDs within the Miden network. This
 /// module is only available when the `testing` feature is enabled.
@@ -344,12 +343,12 @@ pub mod testing {
     pub use miden_standards::testing as standards;
     pub use miden_standards::testing::note::NoteBuilder;
     pub use miden_testing::*;
-    /// The data store the executor reads from, the MAST forest store trait it also serves, and the
-    /// MAST store that [`ClientDataStore::mast_store`] returns. Exposed here so that tests can
-    /// exercise them on their own, without going through a transaction or a note screening pass.
+    /// The data store the executor reads from, the MAST forest store trait, and the MAST store that
+    /// miden-tx preloads with the known packages. Exposed here so that tests can exercise them on
+    /// their own, without going through a transaction or a note screening pass.
     pub use miden_tx::{DataStore, MastForestStore, TransactionMastStore};
 
-    pub use crate::store::data_store::ClientDataStore;
+    pub use crate::store::data_store::{AccountCodeStore, ClientDataStore};
     pub use crate::test_utils::*;
 }
 
@@ -414,6 +413,9 @@ pub struct Client<AUTH> {
     partial_mmr: Option<CachedPartialMmr>,
     /// Observers fired by `apply_transaction`. See [`Client::with_transaction_observer`].
     transaction_observers: Vec<Arc<dyn transaction::TransactionObserver>>,
+    /// The code that the genesis block of the chain registered. See
+    /// [`GenesisConfig::with_code`](builder::GenesisConfig::with_code).
+    genesis_code: Vec<Arc<MastForest>>,
 }
 
 /// Cached [`PartialMmr`] with a two-part freshness fingerprint:

@@ -111,6 +111,7 @@ impl SqliteStore {
             transaction_updates,
             account_updates,
             protocol_config,
+            code_registry_update,
         ) = state_sync_update.into_parts();
 
         with_write_tx(conn, |db_tx| {
@@ -199,6 +200,14 @@ impl SqliteStore {
                     db_tx,
                     &protocol_config_key(config.to_commitment()),
                     config,
+                )?;
+            }
+
+            if let Some(code_registry_update) = &code_registry_update {
+                Self::write_procedures(
+                    db_tx,
+                    code_registry_update.code(),
+                    code_registry_update.code_tree_root(),
                 )?;
             }
 

@@ -11,6 +11,7 @@ use miden_protocol::note::{
     NoteAttachmentHeader,
     NoteAttachmentScheme,
     NoteAttachments,
+    NoteDetailsCommitment,
     NoteId,
     NoteInclusionProof,
     NoteMetadata,
@@ -269,6 +270,11 @@ impl TryFrom<proto::node::v1::CommittedNote> for FetchedNote {
         let (note_id, inclusion_proof): (NoteId, NoteInclusionProof) =
             proto_inclusion_proof.decode_and_verify()?;
 
+        let details_commitment = value
+            .details_commitment
+            .ok_or_else(|| proto::node::v1::CommittedNote::missing_field("details_commitment"))?;
+        let details_commitment = NoteDetailsCommitment::from_raw(details_commitment.try_into()?);
+
         let note = value
             .note
             .ok_or_else(|| proto::node::v1::CommittedNote::missing_field(stringify!(note)))?;
@@ -282,7 +288,7 @@ impl TryFrom<proto::node::v1::CommittedNote> for FetchedNote {
 
         // The note type decides which variant the response describes. The details are checked
         // against it, since a note is not usable when the two disagree.
-        match partial_metadata.note_type() {
+        let fetched = match partial_metadata.note_type() {
             NoteType::Public => {
                 if note.note_details.is_none() {
                     return Err(RpcConversionError::InvalidField(format!(
@@ -290,7 +296,7 @@ impl TryFrom<proto::node::v1::CommittedNote> for FetchedNote {
                     )));
                 }
 
-                Ok(FetchedNote::Public(note.decode_and_verify()?, inclusion_proof))
+                FetchedNote::Public(note.decode_and_verify()?, inclusion_proof)
             },
             NoteType::Private => {
                 if note.note_details.is_some() {
@@ -309,9 +315,17 @@ impl TryFrom<proto::node::v1::CommittedNote> for FetchedNote {
                     .decode_and_verify()?;
                 let metadata = NoteMetadata::new(partial_metadata, &attachments);
 
-                Ok(FetchedNote::Private(note_id, metadata, attachments, inclusion_proof))
+                FetchedNote::Private(note_id, metadata, attachments, inclusion_proof)
             },
+        };
+
+        if fetched.id() != note_id || NoteId::new(details_commitment, fetched.metadata()) != note_id
+        {
+            return Err(RpcConversionError::InvalidField(format!(
+                "note details and metadata do not match the inclusion proof for {note_id}"
+            )));
         }
+        Ok(fetched)
     }
 }
 

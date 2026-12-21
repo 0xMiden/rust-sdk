@@ -33,7 +33,16 @@ use miden_client::rpc::domain::account::{
     StorageMapFetch,
     VaultFetch,
 };
-use miden_client::rpc::{AddTransactionError, EndpointError, GrpcClient, NodeRpcClient};
+use miden_client::rpc::domain::sync::SyncTarget;
+use miden_client::rpc::node::{SyncAccountStorageMapsError, SyncAccountVaultError};
+use miden_client::rpc::{
+    AddTransactionError,
+    EndpointError,
+    GrpcClient,
+    GrpcError,
+    NodeRpcClient,
+    RpcError,
+};
 use miden_client::store::{
     InputNoteRecord,
     InputNoteState,
@@ -46,15 +55,12 @@ use miden_client::testing::common::*;
 use miden_client::transaction::{
     DiscardCause,
     PaymentNoteDescription,
-    ProvenTransaction,
-    TransactionProver,
-    TransactionProverError,
     TransactionRequest,
     TransactionRequestBuilder,
     TransactionStatus,
-    TransactionWitness,
 };
 use miden_client::{ClientError, Felt, Word};
+use miden_client_grpc::v2;
 use miden_client_sqlite_store::SqliteStore;
 use rand::Rng;
 use tracing::info;
@@ -587,6 +593,226 @@ pub async fn test_subscribe_proofs(client_config: ClientConfig) -> Result<()> {
     Ok(())
 }
 
+/// Verifies that the `miden.node.v2` API syncs the chain MMR up to an explicit block, rejects a
+/// block above the chain tip, and agrees with the `miden.node.v1` API on the shared endpoints.
+pub async fn test_node_v2_api_syncs_chain_mmr_to_an_explicit_block(
+    client_config: ClientConfig,
+) -> Result<()> {
+    let grpc = GrpcClient::new(&client_config.rpc_endpoint, client_config.rpc_timeout_ms);
+
+    let status = grpc.call(v2::Status).await?;
+    let chain_tip = BlockNumber::from(status.chain_tip);
+    // A block below the chain tip shows that the node does not select the block.
+    let target = chain_tip.parent().unwrap_or(chain_tip);
+
+    let sync = |current_block_height, target_block_num| {
+        grpc.call(v2::SyncChainMmr {
+            current_block_height,
+            upper_bound: SyncTarget::CommittedChainTip,
+            target_block_num,
+        })
+    };
+
+    // A validator change can end a checkpoint before the target.
+    let mut current = BlockNumber::GENESIS;
+    let info = loop {
+        let response = sync(current, Some(target)).await?;
+        assert!(response.chain_tip >= target);
+        let info = response.checkpoint;
+        assert_eq!(info.block_from, current);
+        if current == BlockNumber::GENESIS {
+            assert!(info.protocol_config.is_some());
+        }
+        if info.block_to == target {
+            break info;
+        }
+        assert!(current < info.block_to && info.block_to < target);
+        current = info.block_to;
+    };
+
+    let (expected_header, _) = grpc.get_block_header_by_number(Some(target), false).await?;
+    assert_eq!(info.block_header.commitment(), expected_header.commitment());
+    let header = grpc
+        .call(v2::GetBlockHeaderByNumber {
+            block_num: Some(target),
+            include_mmr_proof: true,
+            include_protocol_config: false,
+        })
+        .await?;
+    assert_eq!(header.block_header.commitment(), expected_header.commitment());
+    assert!(header.mmr_proof.is_some());
+
+    let (block, _) = grpc
+        .call(v2::GetBlockByNumber { block_num: target, include_proof: false })
+        .await?;
+    assert_eq!(block.header().commitment(), expected_header.commitment());
+
+    let mut block_stream = grpc.subscribe(v2::BlockSubscription::new(target)).await?;
+    let first_block = block_stream
+        .next()
+        .await
+        .context("block subscription stream ended before returning the target block")??;
+    assert_eq!(first_block.block.header().commitment(), expected_header.commitment());
+
+    let response = sync(BlockNumber::GENESIS, None).await?;
+    assert!(response.chain_tip >= chain_tip);
+    assert!(response.checkpoint.block_to <= response.chain_tip);
+
+    let above_tip = BlockNumber::from(response.chain_tip.as_u32() + 1_000_000);
+    assert_matches!(
+        sync(BlockNumber::GENESIS, Some(above_tip)).await.map(|_| ()),
+        Err(RpcError::RequestError { error_kind: GrpcError::OutOfRange, .. })
+    );
+
+    let rpc_limits = grpc.get_rpc_limits().await?;
+    let limits = grpc.call(v2::GetLimits).await?;
+    assert_eq!(limits.note_ids_limit, rpc_limits.note_ids_limit);
+    assert_eq!(limits.note_tags_limit, rpc_limits.note_tags_limit);
+    assert_eq!(limits.nullifiers_limit, rpc_limits.nullifiers_limit);
+    assert_eq!(limits.account_ids_limit, rpc_limits.account_ids_limit);
+    assert!(limits.transaction_ids_limit > 0);
+    assert!(limits.procedure_roots_limit > 0);
+
+    Ok(())
+}
+
+/// Verifies the `miden.node.v2` streaming sync endpoints and transaction lookup against a live
+/// node.
+pub async fn test_node_v2_streaming_sync_and_transaction_lookup(
+    client_config: ClientConfig,
+) -> Result<()> {
+    let rpc_endpoint = client_config.rpc_endpoint.clone();
+    let rpc_timeout = client_config.rpc_timeout_ms;
+    let mut client = client_config.into_client().await?;
+
+    let (wallet, faucet) = client.setup_wallet_and_faucet(AccountType::Public).await?;
+    let start_height = client.get_sync_height().await?;
+
+    let (mint_tx_id, note) = client.mint_note(wallet.id(), faucet.id(), NoteType::Public).await?;
+    client.wait_for_tx(mint_tx_id).await?;
+    client.consume_notes_and_wait(wallet.id(), std::slice::from_ref(&note)).await?;
+
+    let end_height = client.get_sync_height().await?;
+    let range = v2::SyncRange::new(Some(start_height), end_height);
+    let grpc = GrpcClient::new(&rpc_endpoint, rpc_timeout);
+
+    // Fetch the minted note by ID over v2.
+    let fetched_notes = grpc.call(v2::GetNotesById { note_ids: &[note.id()] }).await?;
+    assert!(
+        fetched_notes.iter().any(|fetched| fetched.id() == note.id()),
+        "expected v2::GetNotesById to return the minted note"
+    );
+
+    // Stream matching notes and verify block framing precedes the note.
+    let mut note_stream = grpc
+        .subscribe(v2::SyncNotes::new(range, BTreeSet::from([note.metadata().tag()])))
+        .await?;
+    let mut saw_block = false;
+    let mut saw_note = false;
+    while let Some(item) = note_stream.next().await {
+        match item? {
+            v2::SyncNotesItem::Block(_) => saw_block = true,
+            v2::SyncNotesItem::Note(record) if *record.note.note_id() == note.id() => {
+                saw_note = true;
+            },
+            v2::SyncNotesItem::Note(_) => {},
+        }
+    }
+    assert!(
+        saw_block && saw_note,
+        "expected v2::SyncNotes to emit the minted note and its block"
+    );
+
+    // Stream nullifiers and verify the consumed note's nullifier appears.
+    let mut nullifier_stream = grpc
+        .subscribe(v2::SyncNullifiers::new(range, vec![note.nullifier().prefix()]))
+        .await?;
+    let mut saw_nullifier = false;
+    while let Some(update) = nullifier_stream.next().await {
+        if update?.nullifier == note.nullifier() {
+            saw_nullifier = true;
+        }
+    }
+    assert!(saw_nullifier, "expected v2::SyncNullifiers to emit the consumed nullifier");
+
+    // Stream account transactions and verify both the faucet mint and wallet consume appear.
+    let mut tx_stream = grpc
+        .subscribe(v2::SyncTransactions::new(range, vec![faucet.id(), wallet.id()]))
+        .await?;
+    let mut tx_records = Vec::new();
+    while let Some(record) = tx_stream.next().await {
+        tx_records.push(record?);
+    }
+    assert!(
+        tx_records.iter().any(|record| record.transaction_header.id() == mint_tx_id),
+        "expected v2::SyncTransactions to include the mint transaction"
+    );
+    assert!(
+        tx_records
+            .iter()
+            .any(|record| record.transaction_header.account_id() == wallet.id()),
+        "expected v2::SyncTransactions to include the wallet consume transaction"
+    );
+
+    // Look up the mint transaction by ID at the target block.
+    let mut lookup_stream = grpc
+        .subscribe(v2::GetTransactionsById::new(end_height, vec![mint_tx_id]))
+        .await?;
+    let mut looked_up = Vec::new();
+    while let Some(record) = lookup_stream.next().await {
+        looked_up.push(record?);
+    }
+    assert_eq!(looked_up.len(), 1);
+    assert_eq!(looked_up[0].transaction_header.id(), mint_tx_id);
+
+    // Stream public account vault updates and verify the minted fungible asset appears.
+    let expected_asset = Asset::from(FungibleAsset::new(faucet.id(), MINT_AMOUNT)?);
+    let mut vault_stream = grpc.subscribe(v2::SyncAccountVault::new(range, wallet.id())).await?;
+    let mut saw_asset = false;
+    while let Some(update) = vault_stream.next().await {
+        if update?.asset == Some(expected_asset) {
+            saw_asset = true;
+        }
+    }
+    assert!(saw_asset, "expected v2::SyncAccountVault to include the minted asset");
+
+    // Stream public account storage-map updates to completion.
+    let mut map_stream =
+        grpc.subscribe(v2::SyncAccountStorageMaps::new(range, wallet.id())).await?;
+    while let Some(update) = map_stream.next().await {
+        update?;
+    }
+
+    // Reject private accounts with the typed v2 AccountNotPublic error.
+    let private_account = AccountIdBuilder::new()
+        .account_type(AccountType::Private)
+        .build_with_rng(client.rng());
+    assert_matches!(
+        grpc.subscribe(v2::SyncAccountVault::new(range, private_account))
+            .await
+            .map(|_| ()),
+        Err(RpcError::RequestError {
+            endpoint_error: Some(EndpointError::SyncAccountVault(
+                SyncAccountVaultError::AccountNotPublic
+            )),
+            ..
+        })
+    );
+    assert_matches!(
+        grpc.subscribe(v2::SyncAccountStorageMaps::new(range, private_account))
+            .await
+            .map(|_| ()),
+        Err(RpcError::RequestError {
+            endpoint_error: Some(EndpointError::SyncStorageMaps(
+                SyncAccountStorageMapsError::AccountNotPublic
+            )),
+            ..
+        })
+    );
+
+    Ok(())
+}
+
 /// Verifies the client chunks for an over-the-limit `sync_transactions` request
 pub async fn test_sync_transactions_chunks_when_exceeding_limits(
     client_config: ClientConfig,
@@ -632,7 +858,8 @@ pub async fn test_sync_transactions_chunks_when_exceeding_limits(
 }
 
 /// This test runs 3 mint transactions that get included in different blocks so that once we sync we
-/// can check that each transaction gets marked as committed in the corresponding block.
+/// can check that each transaction gets marked as committed in the corresponding block. It then
+/// prunes the account history of the faucet and checks that the current state does not change.
 pub async fn test_multiple_transactions_can_be_committed_in_different_blocks_without_sync(
     client_config: ClientConfig,
 ) -> Result<()> {
@@ -781,6 +1008,20 @@ pub async fn test_multiple_transactions_can_be_committed_in_different_blocks_wit
             panic!("All three TXs should be committed in different blocks")
         },
     }
+
+    // Each mint advanced the faucet nonce, so the store holds older committed states of the faucet.
+    // Pruning up to nonce 1 deletes them and leaves the current state unchanged.
+    let faucet_before = client.get_account(faucet_account_id).await?.unwrap();
+    let deleted = client.prune_account_history(faucet_account_id, Felt::from(1u32)).await?;
+    assert!(deleted > 0, "Should have pruned old committed states");
+
+    let faucet_after = client.get_account(faucet_account_id).await?.unwrap();
+    assert_eq!(
+        faucet_before.to_commitment(),
+        faucet_after.to_commitment(),
+        "Account state should be identical after pruning"
+    );
+    assert!(client.get_account(from_account_id).await?.is_some());
     Ok(())
 }
 
@@ -1143,60 +1384,6 @@ pub async fn test_discarded_transaction(client_config: ClientConfig) -> Result<(
         account_hash_after_sync, account_hash_before_tx,
         "Account hash should be rolled back to the value before the transaction"
     );
-    Ok(())
-}
-
-struct AlwaysFailingProver;
-
-impl AlwaysFailingProver {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait::async_trait]
-impl TransactionProver for AlwaysFailingProver {
-    async fn prove(
-        &self,
-        _witness: TransactionWitness,
-    ) -> Result<ProvenTransaction, TransactionProverError> {
-        return Err(TransactionProverError::other("This prover always fails"));
-    }
-}
-
-pub async fn test_custom_transaction_prover_error_caught(
-    client_config: ClientConfig,
-) -> Result<()> {
-    let mut client = client_config.into_client().await?;
-    let (first_regular_account, faucet_account_header) =
-        client.setup_wallet_and_faucet(AccountType::Private).await?;
-
-    let from_account_id = first_regular_account.id();
-    let faucet_account_id = faucet_account_header.id();
-
-    let fungible_asset = FungibleAsset::new(faucet_account_id, MINT_AMOUNT).unwrap();
-
-    let tx_request = TransactionRequestBuilder::new().build_mint_fungible_asset(
-        fungible_asset,
-        from_account_id,
-        NoteType::Private,
-        client.rng(),
-    )?;
-
-    let transaction_result =
-        client.execute_transaction(faucet_account_id, tx_request.clone()).await.unwrap();
-
-    let result = client
-        .prove_transaction_with(&transaction_result, Arc::new(AlwaysFailingProver::new()))
-        .await;
-
-    let Err(ClientError::TransactionProvingError(TransactionProverError::Other {
-        error_msg, ..
-    })) = result
-    else {
-        panic!("expected different prover error");
-    };
-    assert_eq!(error_msg.as_ref(), "This prover always fails");
     Ok(())
 }
 
@@ -1775,50 +1962,6 @@ pub async fn test_get_account_returns_vault_details(client_config: ClientConfig)
         assets.is_empty(),
         "expected empty assets when vault commitment is not requested"
     );
-
-    Ok(())
-}
-
-/// Tests that pruning account history removes old committed states without affecting the current
-/// account state. Sets up a faucet, mints twice to build up history, then verifies that
-/// `prune_account_history` deletes intermediate states while keeping the account readable and
-/// unchanged.
-pub async fn test_prune_account_history(client_config: ClientConfig) -> Result<()> {
-    let mut client = client_config.into_client().await?;
-
-    let (basic_account, faucet_account) =
-        client.setup_wallet_and_faucet(AccountType::Private).await?;
-
-    let faucet_id = faucet_account.id();
-    let wallet_id = basic_account.id();
-
-    // Mint twice: each mint advances the faucet nonce, creating historical entries.
-    let (tx_id_1, _) = client.mint_note(wallet_id, faucet_id, NoteType::Public).await?;
-    client.wait_for_tx(tx_id_1).await?;
-
-    let (tx_id_2, _) = client.mint_note(wallet_id, faucet_id, NoteType::Public).await?;
-    client.wait_for_tx(tx_id_2).await?;
-
-    // Record faucet state before pruning.
-    let faucet_before = client.get_account(faucet_id).await?.unwrap();
-
-    // Prune faucet history up to nonce 1: should remove old committed states.
-    let deleted = client.prune_account_history(faucet_id, Felt::from(1u32)).await?;
-    assert!(deleted > 0, "Should have pruned old committed states");
-
-    // Account should still be fully readable and unchanged.
-    let faucet_after = client.get_account(faucet_id).await?.unwrap();
-    assert_eq!(
-        faucet_before.to_commitment(),
-        faucet_after.to_commitment(),
-        "Account state should be identical after pruning"
-    );
-
-    // Both accounts should still be readable.
-    assert!(client.get_account(wallet_id).await?.is_some());
-    assert!(client.get_account(faucet_id).await?.is_some());
-
-    info!(deleted_single = deleted, "Prune account history test completed");
 
     Ok(())
 }

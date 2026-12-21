@@ -68,6 +68,7 @@ testing = [
   "dep:uuid",
   "miden-agglayer/testing",
   "miden-client-core/testing",
+  "miden-client-grpc?/testing",
   "miden-protocol/testing",
   "miden-standards/testing",
   "miden-tx/testing",

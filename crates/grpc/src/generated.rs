@@ -1,3 +1,8 @@
+//! The messages and the service clients that `build.rs` generates from the node RPC definitions.
+//!
+//! The module is public only with the `testing` feature. A test uses it to build the messages that
+//! a node sends, and to decode the messages that the client sends.
+
 #[cfg(feature = "std")]
 #[rustfmt::skip]
 #[allow(dead_code)]

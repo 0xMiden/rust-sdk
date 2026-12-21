@@ -19,6 +19,8 @@ crate-type = ["lib"]
 [features]
 default = ["std"]
 std     = ["miden-client-core/std", "miden-objects/std", "miden-protocol/std"]
+# Makes the `generated` module public, for tests that serve the responses of a node.
+testing = []
 
 [dependencies]
 # Miden dependencies

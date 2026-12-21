@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc.2 (TBD)
+
+### Features
+
+* [FEATURE][rust] Added the `testing` feature to `miden-client-grpc`. It makes the `generated` module public, and `miden-client` re-exports the module as `rpc::generated` with its `testing` and `tonic` features. A test can build the node RPC messages that a node sends and decode the messages that the client sends ([#2879](https://github.com/0xMiden/rust-sdk/pull/2879)).
+
 ## 1.0.0-rc.1 (2026-12-18)
 
 ### Breaking Changes

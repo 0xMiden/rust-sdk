@@ -25,6 +25,7 @@ pub enum TransactionStatusFilter {
     Committed,
     Discarded,
     Stale,
+    Draft,
 }
 
 impl From<&TransactionStatusFilter> for TransactionStatusVariant {
@@ -34,6 +35,7 @@ impl From<&TransactionStatusFilter> for TransactionStatusVariant {
             TransactionStatusFilter::Committed => TransactionStatusVariant::Committed,
             TransactionStatusFilter::Discarded => TransactionStatusVariant::Discarded,
             TransactionStatusFilter::Stale => TransactionStatusVariant::Stale,
+            TransactionStatusFilter::Draft => TransactionStatusVariant::Draft,
         }
     }
 }
@@ -269,6 +271,7 @@ mod tests {
                 TransactionStatus::Discarded(DiscardCause::Expired),
             ),
             (TransactionStatusFilter::Stale, TransactionStatus::Stale),
+            (TransactionStatusFilter::Draft, TransactionStatus::Draft),
         ];
 
         for (filter, status) in cases {

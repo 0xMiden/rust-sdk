@@ -38,14 +38,14 @@ impl TransactionRecord {
     /// Updates (if necessary) the transaction status to signify that the transaction was committed.
     /// Will return true if the record was modified, false otherwise.
     ///
-    /// A pending transaction and a stale transaction can be committed.
+    /// A transaction that is not final can be committed.
     pub fn commit_transaction(
         &mut self,
         commit_height: BlockNumber,
         commit_timestamp: u64,
     ) -> bool {
         match self.status {
-            TransactionStatus::Pending | TransactionStatus::Stale => {
+            TransactionStatus::Draft | TransactionStatus::Pending | TransactionStatus::Stale => {
                 self.status = TransactionStatus::Committed {
                     block_number: commit_height,
                     commit_timestamp,
@@ -59,10 +59,10 @@ impl TransactionRecord {
     /// Updates (if necessary) the transaction status to signify that the transaction is stale. Will
     /// return true if the record was modified, false otherwise.
     ///
-    /// Only a pending transaction can become stale.
+    /// A draft transaction and a pending transaction can become stale.
     pub fn mark_stale(&mut self) -> bool {
         match self.status {
-            TransactionStatus::Pending => {
+            TransactionStatus::Draft | TransactionStatus::Pending => {
                 self.status = TransactionStatus::Stale;
                 true
             },
@@ -75,10 +75,10 @@ impl TransactionRecord {
     /// Updates (if necessary) the transaction status to signify that the transaction was discarded.
     /// Will return true if the record was modified, false otherwise.
     ///
-    /// A pending transaction and a stale transaction can be discarded.
+    /// A transaction that is not final can be discarded.
     pub fn discard_transaction(&mut self, cause: DiscardCause) -> bool {
         match self.status {
-            TransactionStatus::Pending | TransactionStatus::Stale => {
+            TransactionStatus::Draft | TransactionStatus::Pending | TransactionStatus::Stale => {
                 self.status = TransactionStatus::Discarded(cause);
                 true
             },
@@ -102,7 +102,9 @@ pub struct TransactionDetails {
     pub output_notes: RawOutputNotes,
     /// Block number for the block against which the transaction was executed.
     pub block_num: BlockNumber,
-    /// Block number at which the transaction was submitted.
+    /// Block number at which the transaction was submitted. For a draft, the sync height at which
+    /// the client saved it.
+    // TODO: Make this field optional and give a draft its own save height.
     pub submission_height: BlockNumber,
     /// Block number at which the transaction is set to expire.
     pub expiration_block_num: BlockNumber,
@@ -149,6 +151,9 @@ impl fmt::Display for DiscardCause {
 /// Represents the status of a transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransactionStatus {
+    /// Transaction is saved before its submission. It stays a draft until the client knows that the
+    /// node accepted it. The account does not hold its changes. Its input notes are reserved.
+    Draft,
     /// Transaction has been submitted but not yet committed.
     Pending,
     /// Transaction stayed pending for too many blocks. The account does not hold its changes. The
@@ -171,6 +176,7 @@ pub enum TransactionStatusVariant {
     Committed = 1,
     Discarded = 2,
     Stale = 3,
+    Draft = 4,
 }
 
 impl TransactionStatus {
@@ -180,6 +186,7 @@ impl TransactionStatus {
             TransactionStatus::Committed { .. } => TransactionStatusVariant::Committed,
             TransactionStatus::Discarded(_) => TransactionStatusVariant::Discarded,
             TransactionStatus::Stale => TransactionStatusVariant::Stale,
+            TransactionStatus::Draft => TransactionStatusVariant::Draft,
         }
     }
 
@@ -192,6 +199,7 @@ impl TransactionStatus {
 impl fmt::Display for TransactionStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TransactionStatus::Draft => write!(f, "Draft"),
             TransactionStatus::Pending => write!(f, "Pending"),
             TransactionStatus::Stale => write!(f, "Stale"),
             TransactionStatus::Committed { block_number, .. } => {

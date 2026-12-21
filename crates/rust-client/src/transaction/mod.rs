@@ -126,7 +126,7 @@ use crate::store::{
     StoreError,
     TransactionFilter,
 };
-use crate::sync::NoteTagRecord;
+use crate::sync::{NoteTagRecord, TransactionUpdateTracker};
 
 pub mod batch;
 pub use batch::{BatchBuilder, BatchBuilderError, ProvenBatchSubmission};
@@ -288,6 +288,9 @@ where
         transaction_request: TransactionRequest,
         tx_prover: Arc<dyn TransactionProver>,
     ) -> Result<TransactionId, ClientError> {
+        // Fail before any proof if the account cannot take a new submission.
+        self.ensure_no_draft_transaction([account_id], &[]).await?;
+
         // Register any missing NTX scripts before the main transaction. The registration path
         // contains its own full execute -> prove -> submit pipeline.
         if !transaction_request.expected_ntx_scripts().is_empty() {
@@ -303,18 +306,47 @@ where
         let tx_id = tx_result.executed_transaction().id();
 
         let proven_transaction = self.prove_transaction_with(&tx_result, tx_prover).await?;
-        let submission_height =
-            self.submit_proven_transaction(proven_transaction, &tx_result).await?;
+        Box::pin(self.submit_and_apply_transaction(proven_transaction, &tx_result)).await?;
 
-        // The transaction has been accepted by the node; the local store update is a separate step
-        // that can fail independently. On failure, return a distinct error carrying the pending
-        // update so the caller can decide how to recover (re-apply later via
-        // `apply_transaction_update`, persist for the next session, etc.).
-        //
+        Ok(tx_id)
+    }
+
+    /// Saves the transaction as a draft, submits it to the network, and applies it to the local
+    /// database when the node accepts it. Returns the chain tip of the node at mempool admission.
+    ///
+    /// The draft keeps the transaction data if the submission has no definite outcome. A later sync
+    /// commits the draft if the network included the transaction. If the node rejects the
+    /// transaction, the draft becomes stale.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ClientError::AccountHasDraftTransaction`] if the account has another draft.
+    /// - Returns [`ClientError::TransactionAlreadyTracked`] if the transaction is pending or final.
+    /// - Returns [`ClientError::SubmissionOutcomeUnknown`] if the submission came back without a
+    ///   definite answer.
+    /// - Returns [`ClientError::ApplyTransactionAfterSubmitFailed`] if the node accepted the
+    ///   transaction and the local store update failed. The draft stays in the store.
+    pub async fn submit_and_apply_transaction(
+        &mut self,
+        proven_transaction: ProvenTransaction,
+        tx_result: &TransactionResult,
+    ) -> Result<BlockNumber, ClientError> {
+        let tx_id = tx_result.id();
+        self.save_draft_transactions(core::slice::from_ref(tx_result)).await?;
+
+        let submission_height =
+            match self.submit_proven_transaction(proven_transaction, tx_result).await {
+                Ok(submission_height) => submission_height,
+                Err(err) => {
+                    self.release_rejected_drafts(&err, &[tx_id]).await;
+                    return Err(err);
+                },
+            };
+
         // The update is boxed so it does not inflate the enclosing future across await points
         // (triggers clippy::large_futures).
         let tx_update =
-            Box::new(self.get_transaction_store_update(&tx_result, submission_height).await?);
+            Box::new(self.get_transaction_store_update(tx_result, submission_height).await?);
 
         if let Err(apply_err) = self.apply_transaction_update((*tx_update).clone()).await {
             info!(
@@ -334,11 +366,155 @@ where
             crate::errors::log_observer_failure(
                 observer.name(),
                 "TransactionObserver::apply",
-                observer.apply(&tx_result).await,
+                observer.apply(tx_result).await,
             );
         }
 
-        Ok(tx_id)
+        Ok(submission_height)
+    }
+
+    // DRAFT TRANSACTIONS
+    // --------------------------------------------------------------------------------------------
+
+    /// Saves the transaction as a draft: the store keeps the transaction and its notes, reserves
+    /// its input notes, and does not change the account.
+    ///
+    /// Call this before [`Self::submit_proven_transaction`], so that the transaction data is not
+    /// lost if the submission has no definite outcome. [`Self::apply_transaction`] makes the draft
+    /// pending. [`Self::mark_transactions_stale`] releases a draft that the node rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::AccountHasDraftTransaction`] if the account has another draft.
+    pub async fn save_draft_transaction(
+        &self,
+        tx_result: &TransactionResult,
+    ) -> Result<(), ClientError> {
+        self.save_draft_transactions(core::slice::from_ref(tx_result)).await
+    }
+
+    /// Saves the transactions of one submission as drafts, atomically.
+    pub(crate) async fn save_draft_transactions(
+        &self,
+        tx_results: &[TransactionResult],
+    ) -> Result<(), ClientError> {
+        let transaction_ids: Vec<TransactionId> =
+            tx_results.iter().map(TransactionResult::id).collect();
+        let account_ids: BTreeSet<AccountId> = tx_results
+            .iter()
+            .map(|tx_result| tx_result.executed_transaction().account_id())
+            .collect();
+
+        for account_id in &account_ids {
+            if self.account_reader(*account_id).status().await?.is_locked() {
+                return Err(ClientError::AccountLocked(*account_id));
+            }
+        }
+        self.ensure_no_draft_transaction(account_ids, &transaction_ids).await?;
+
+        // A draft replaces only a draft or a stale record of the same transaction. The account
+        // holds the changes of a pending transaction, and a final record must not change.
+        let tracked = self
+            .store
+            .get_transactions(TransactionFilter::Ids(transaction_ids.clone()))
+            .await?;
+        if let Some(transaction) = tracked.iter().find(|transaction| {
+            !matches!(transaction.status, TransactionStatus::Draft | TransactionStatus::Stale)
+        }) {
+            return Err(ClientError::TransactionAlreadyTracked(transaction.id));
+        }
+
+        // The node did not receive the transactions yet, so the sync height stands in for the
+        // submission height.
+        let sync_height = self.store.get_sync_height().await?;
+        let batch_update = self.get_batch_store_update(tx_results, sync_height).await?;
+        self.store.insert_draft_transactions(batch_update).await?;
+        Ok(())
+    }
+
+    /// Returns an error if one of the accounts has a draft transaction that is not in `allowed`.
+    ///
+    /// The account does not hold the changes of a draft. So a second transaction would start from
+    /// the same account state, and only one of the two could commit.
+    async fn ensure_no_draft_transaction(
+        &self,
+        account_ids: impl IntoIterator<Item = AccountId>,
+        allowed: &[TransactionId],
+    ) -> Result<(), ClientError> {
+        let account_ids: BTreeSet<AccountId> = account_ids.into_iter().collect();
+        let draft = self
+            .store
+            .get_transactions(TransactionFilter::Uncommitted)
+            .await?
+            .into_iter()
+            .find(|transaction| {
+                transaction.status == TransactionStatus::Draft
+                    && account_ids.contains(&transaction.details.account_id)
+                    && !allowed.contains(&transaction.id)
+            });
+
+        match draft {
+            Some(draft) => Err(ClientError::AccountHasDraftTransaction {
+                account_id: draft.details.account_id,
+                transaction_id: draft.id,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Marks the given draft and pending transactions as stale, with the pending transactions that
+    /// start from their final account states.
+    ///
+    /// The store removes the changes of these transactions from their accounts and releases their
+    /// input notes. A stale transaction still commits if the network includes it.
+    pub async fn mark_transactions_stale(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<(), ClientError> {
+        let open_transactions = self.store.get_transactions(TransactionFilter::Uncommitted).await?;
+        let mut tracker = TransactionUpdateTracker::new(open_transactions);
+        tracker.mark_stale(transaction_ids);
+
+        let mut released_notes = Vec::new();
+        for mut note in self.store.get_input_notes(NoteFilter::Processing).await? {
+            for transaction in tracker.released_transactions() {
+                if note.transaction_discarded(transaction.id)? {
+                    released_notes.push(note);
+                    break;
+                }
+            }
+        }
+
+        self.store
+            .apply_transaction_updates(
+                tracker.into_transaction_updates(),
+                NoteUpdates::from_records([], released_notes, []),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Marks the drafts of a failed submission as stale, unless the node may hold the submission. A
+    /// failure to do so is logged, and sync marks the drafts as stale later.
+    pub(crate) async fn release_rejected_drafts(
+        &self,
+        submission_error: &ClientError,
+        transaction_ids: &[TransactionId],
+    ) {
+        if matches!(
+            submission_error,
+            ClientError::SubmissionOutcomeUnknown { .. }
+                | ClientError::BatchBuilder(
+                    BatchBuilderError::BatchSubmissionOutcomeUnknown { .. }
+                        | BatchBuilderError::BatchSubmittedButUpdateBuildFailed { .. }
+                        | BatchBuilderError::BatchSubmittedButApplyFailed { .. }
+                )
+        ) {
+            return;
+        }
+        if let Err(err) = self.mark_transactions_stale(transaction_ids).await {
+            tracing::warn!(error = ?err, "failed to release the drafts of a rejected submission");
+        }
     }
 
     /// Creates and executes a transaction specified by the request against the specified account,
@@ -1496,6 +1672,10 @@ where
         let mut updated_input_notes = vec![];
 
         for mut input_note_record in consumed_notes {
+            // A draft of this transaction already reserved the note.
+            if input_note_record.consumer_transaction_id() == Some(&executed_tx.id()) {
+                continue;
+            }
             if input_note_record.consumed_locally(
                 executed_tx.account_id(),
                 executed_tx.id(),

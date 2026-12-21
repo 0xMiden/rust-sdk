@@ -114,6 +114,8 @@ pub struct MockRpcApi {
     /// [`MockRpcApi::fail_next_call`]. An entry is removed when served, so the call after it
     /// answers normally and a test can exercise a retry.
     next_call_failures: Arc<RwLock<BTreeMap<&'static str, RpcError>>>,
+    /// Errors that the next submission to an endpoint returns after the node accepted it.
+    next_lost_responses: Arc<RwLock<BTreeMap<&'static str, RpcError>>>,
     /// Invitation code each account was registered with, recorded by `register_account`.
     registered_accounts: Arc<RwLock<BTreeMap<AccountId, String>>>,
     /// Invitation codes that tests have made available for registration.
@@ -155,6 +157,7 @@ impl MockRpcApi {
             get_account_calls: Arc::new(AtomicUsize::new(0)),
             sync_account_vault_calls: Arc::new(AtomicUsize::new(0)),
             next_call_failures: Arc::new(RwLock::new(BTreeMap::new())),
+            next_lost_responses: Arc::new(RwLock::new(BTreeMap::new())),
             registered_accounts: Arc::new(RwLock::new(BTreeMap::new())),
             invitation_codes: Arc::new(RwLock::new(BTreeSet::new())),
             allowlist_enforced: Arc::new(AtomicBool::new(false)),
@@ -203,6 +206,17 @@ impl MockRpcApi {
     /// silent no-op.
     pub fn fail_next_call(&self, endpoint: RpcEndpoint, error: RpcError) {
         self.next_call_failures.write().insert(endpoint.proto_name(), error);
+    }
+
+    /// Makes the next submission to `endpoint` return `error` after the node accepted it, as if the
+    /// response was lost. Only the transaction and the batch submission endpoints look for it.
+    pub fn lose_next_response(&self, endpoint: RpcEndpoint, error: RpcError) {
+        self.next_lost_responses.write().insert(endpoint.proto_name(), error);
+    }
+
+    /// Returns the lost response staged for `endpoint`, removing it so it is served once.
+    fn take_lost_response(&self, endpoint: RpcEndpoint) -> Option<RpcError> {
+        self.next_lost_responses.write().remove(endpoint.proto_name())
     }
 
     /// Returns the failure staged for `endpoint`, removing it so it is served once.
@@ -824,6 +838,10 @@ impl NodeRpcClient for MockRpcApi {
             mock_chain.add_pending_proven_transaction(proven_transaction.clone());
         };
 
+        if let Some(error) = self.take_lost_response(RpcEndpoint::SubmitProvenTx) {
+            return Err(error);
+        }
+
         let block_num = self.get_chain_tip_block_num();
 
         Ok(block_num)
@@ -850,6 +868,10 @@ impl NodeRpcClient for MockRpcApi {
         let mut mock_chain = self.mock_chain.write();
         mock_chain.add_pending_batch(proven_batch.clone());
         drop(mock_chain);
+
+        if let Some(error) = self.take_lost_response(RpcEndpoint::SubmitProvenBatch) {
+            return Err(error);
+        }
 
         let block_num = self.get_chain_tip_block_num();
 

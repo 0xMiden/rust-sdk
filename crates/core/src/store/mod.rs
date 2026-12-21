@@ -47,7 +47,7 @@ use crate::note_transport::NoteTransportSyncState;
 use crate::pswap::{PswapLineageFilter, PswapLineageRecord};
 use crate::rpc::RpcLimits;
 use crate::rpc::encryption::TransactionEncryptionKey;
-use crate::sync::{NoteTagRecord, StateSyncUpdate};
+use crate::sync::{NoteTagRecord, StateSyncUpdate, TransactionUpdates};
 use crate::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
 
 mod account;
@@ -163,6 +163,25 @@ pub trait Store: Send + Sync {
     async fn apply_transaction_batch(
         &self,
         batch_update: BatchStoreUpdate,
+    ) -> Result<(), StoreError>;
+
+    /// Saves the transactions of a [`BatchStoreUpdate`] as drafts, atomically.
+    ///
+    /// The store writes the same data as [`Store::apply_transaction_batch`], but it does not apply
+    /// the account patches. [`Store::apply_transaction`] and [`Store::apply_transaction_batch`]
+    /// apply a saved draft to its account and make it pending.
+    async fn insert_draft_transactions(
+        &self,
+        batch_update: BatchStoreUpdate,
+    ) -> Result<(), StoreError>;
+
+    /// Writes transaction status changes and the note updates that follow from them, atomically.
+    ///
+    /// The store handles the [`TransactionUpdates`] as [`Store::apply_state_sync`] does.
+    async fn apply_transaction_updates(
+        &self,
+        transaction_updates: TransactionUpdates,
+        note_updates: NoteUpdates,
     ) -> Result<(), StoreError>;
 
     // NOTES
@@ -617,7 +636,7 @@ pub trait Store: Send + Sync {
     /// - Removing note tags that are no longer relevant.
     /// - Updating transactions in the store, marking as `committed`, `discarded` or `stale`.
     ///   - Removing the undone account states, then applying again the account changes of the
-    ///     re-applied transactions. See [`TransactionUpdates`](crate::sync::TransactionUpdates).
+    ///     re-applied transactions. See [`TransactionUpdates`].
     ///   - In turn, validating private account's state transitions. If a private account's
     ///     commitment locally does not match the `StateSyncUpdate` information, the account may be
     ///     locked.

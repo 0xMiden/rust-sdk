@@ -160,8 +160,8 @@ CREATE TABLE transactions (
     FOREIGN KEY (script_root) REFERENCES transaction_scripts(script_root),
     PRIMARY KEY (id)
 ) WITHOUT ROWID, STRICT;
--- Pending (0) and stale (3) transactions.
-CREATE INDEX idx_transactions_open ON transactions(status_variant) WHERE status_variant IN (0, 3);
+-- Pending (0), stale (3) and draft (4) transactions.
+CREATE INDEX idx_transactions_open ON transactions(status_variant) WHERE status_variant IN (0, 3, 4);
 
 -- Account change of each pending or stale transaction, to apply again if a stale one commits.
 CREATE TABLE transaction_account_updates (

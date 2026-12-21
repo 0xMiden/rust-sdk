@@ -47,10 +47,10 @@ pub enum BatchBuilderError {
     Empty,
 
     /// The batch submission came back without a definite outcome, so the node may or may not have
-    /// accepted it. Nothing was recorded locally for any of its transactions.
+    /// accepted it. Its transactions are saved as drafts.
     #[error(
         "submission of a batch of {} transactions came back without a definite outcome, so the \
-         node may or may not have accepted it; nothing was recorded locally",
+         node may or may not have accepted it",
         submission.transaction_count()
     )]
     BatchSubmissionOutcomeUnknown {

@@ -219,8 +219,18 @@ pub enum ClientError {
         source: Box<ClientError>,
     },
     #[error(
+        "account {account_id} has the draft transaction {transaction_id}, so it cannot submit \
+         another transaction until the draft commits or becomes stale"
+    )]
+    AccountHasDraftTransaction {
+        account_id: AccountId,
+        transaction_id: TransactionId,
+    },
+    #[error("transaction {0} is already tracked as pending, committed or discarded")]
+    TransactionAlreadyTracked(TransactionId),
+    #[error(
         "submission of transaction {} came back without a definite outcome, so the node may or \
-         may not have accepted it; nothing was recorded locally",
+         may not have accepted it",
         transaction.id()
     )]
     SubmissionOutcomeUnknown {
@@ -476,8 +486,8 @@ fn batch_submission_outcome_unknown_hint(submission: &ProvenBatchSubmission) -> 
              commit. Neither option can apply the batch twice, since both consume the same \
              nullifiers. Either retry with the `submission` attached to this error, which \
              carries the proven batch and each transaction's inputs and records the batch if the \
-             node accepts it, or sync and see whether the accounts moved: until a retry is \
-             accepted the {} ids in `submission.transaction_ids()` have no record to look up.",
+             node accepts it, or keep syncing: the {} ids in `submission.transaction_ids()` are \
+             saved as drafts, and sync commits them if the batch landed.",
             submission.transaction_count()
         ),
         docs_url: Some(TROUBLESHOOTING_DOC),

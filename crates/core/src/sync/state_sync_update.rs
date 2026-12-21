@@ -275,10 +275,12 @@ impl TransactionUpdates {
                     updates.discarded.push(record);
                 },
                 TransactionStatus::Stale => {
-                    updates.undone_account_states.push(account_state);
+                    if was_applied {
+                        updates.undone_account_states.push(account_state);
+                    }
                     updates.stale.push(record);
                 },
-                TransactionStatus::Pending => {},
+                TransactionStatus::Draft | TransactionStatus::Pending => {},
             }
         }
         updates

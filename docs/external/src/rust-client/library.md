@@ -232,7 +232,7 @@ let tx_id = client.submit_new_transaction(sender_account_id, transaction_request
 
 A successful submission means the node accepted the transaction. Run `client.sync_state().await?` to update its status after the node commits it.
 
-For separate execution, proving, and submission steps, use `execute_transaction`, `prove_transaction`, and `submit_proven_transaction`. Then call `apply_transaction` with the execution result and the submission height to store the effects locally.
+For separate execution and proving steps, use `execute_transaction` and `prove_transaction`. Then call `submit_and_apply_transaction`, which saves the transaction as a draft, submits it, and stores its effects locally when the node accepts it. If the submission has no definite outcome, the draft keeps the transaction data and a later sync commits it if the network included the transaction.
 
 `execute_transaction` records the execution witness that the prover needs. The protobuf encoding of `TransactionResult` includes this witness. Keep the encoded result private. Results from `execute_transaction_with_dap` and `TransactionResult::new` have no witness and cannot be proved.
 

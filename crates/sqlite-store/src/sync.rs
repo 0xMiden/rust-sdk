@@ -215,7 +215,7 @@ impl SqliteStore {
     }
 
     /// Writes the transaction updates of a sync and the account changes that follow from them.
-    fn apply_transaction_updates(
+    pub(crate) fn apply_transaction_updates(
         db_tx: &Transaction<'_>,
         smt_forest: &mut ScopedAccountForest<'_, '_>,
         transaction_updates: &TransactionUpdates,

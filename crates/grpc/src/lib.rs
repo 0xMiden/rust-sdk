@@ -13,7 +13,10 @@ pub use endpoint::Endpoint;
 mod grpc_support;
 mod node_errors;
 
+#[cfg(not(feature = "testing"))]
 mod generated;
+#[cfg(feature = "testing")]
+pub mod generated;
 
 pub mod note_transport;
 pub mod remote_prover;

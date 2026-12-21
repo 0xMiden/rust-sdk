@@ -62,6 +62,8 @@ pub use miden_client_core::rpc::{
     RpcStream,
     domain,
 };
+#[cfg(all(feature = "testing", feature = "tonic"))]
+pub use miden_client_grpc::generated;
 #[cfg(feature = "tonic")]
 pub use miden_client_grpc::{Endpoint, GrpcClient};
 pub use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};

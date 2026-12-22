@@ -7,7 +7,7 @@ use miden_objects::DecodeMessageExt;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::note::{NoteHeader, NoteId, NoteInclusionProof};
-use miden_protocol::transaction::{TransactionHeader, TransactionId, TransactionLogDetails};
+use miden_protocol::transaction::{TransactionHeader, TransactionId, TransactionLogs};
 
 use super::nullifier::nullifier_from_proto;
 use crate::generated as proto;
@@ -116,11 +116,11 @@ impl TryFrom<proto::node::v1::GetTransactionLogsResponse> for TransactionLogsInf
             .decode_and_verify()?;
         let logs_commitment: Word =
             value.logs_commitment.ok_or_else(|| missing("logs_commitment"))?.try_into()?;
-        let log_details: TransactionLogDetails =
-            value.log_details.ok_or_else(|| missing("log_details"))?.decode_and_verify()?;
+        let logs: TransactionLogs =
+            value.logs.ok_or_else(|| missing("logs"))?.decode_and_verify()?;
 
         // The response carries the commitment next to the logs. Both must describe the same logs.
-        if log_details.commitment() != logs_commitment {
+        if logs.commitment() != logs_commitment {
             return Err(RpcError::InvalidResponse(format!(
                 "logs of transaction {transaction_id} do not match the commitment {logs_commitment}"
             )));
@@ -131,7 +131,7 @@ impl TryFrom<proto::node::v1::GetTransactionLogsResponse> for TransactionLogsInf
             account_id,
             block_num: value.block_num.into(),
             transaction_index: value.transaction_index,
-            log_details,
+            logs,
         })
     }
 }
@@ -147,13 +147,7 @@ mod tests {
     use miden_protocol::account::AccountId;
     use miden_protocol::block::BlockNumber;
     use miden_protocol::testing::account_id::ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE;
-    use miden_protocol::transaction::{
-        LogTopic,
-        TransactionId,
-        TransactionLog,
-        TransactionLogDetails,
-        TransactionLogs,
-    };
+    use miden_protocol::transaction::{LogTopic, TransactionId, TransactionLog, TransactionLogs};
 
     use crate::generated as proto;
 
@@ -175,24 +169,20 @@ mod tests {
         .unwrap()
     }
 
-    fn response(
-        log_details: &TransactionLogDetails,
-    ) -> proto::node::v1::GetTransactionLogsResponse {
+    fn response(logs: &TransactionLogs) -> proto::node::v1::GetTransactionLogsResponse {
         proto::node::v1::GetTransactionLogsResponse {
             transaction_id: Some(transaction_id().into()),
             native_account_id: Some(account_id().into()),
             block_num: 7,
             transaction_index: 2,
-            logs_commitment: Some(log_details.commitment().into()),
-            log_details: Some(log_details.into()),
+            logs_commitment: Some(logs.commitment().into()),
+            logs: Some(logs.into()),
         }
     }
 
     #[test]
-    fn public_logs_response_converts() {
-        let log_details = TransactionLogDetails::Public(logs());
-
-        let info = TransactionLogsInfo::try_from(response(&log_details)).unwrap();
+    fn logs_response_converts() {
+        let info = TransactionLogsInfo::try_from(response(&logs())).unwrap();
 
         assert_eq!(
             info,
@@ -201,41 +191,23 @@ mod tests {
                 account_id: account_id(),
                 block_num: BlockNumber::from(7u32),
                 transaction_index: 2,
-                log_details,
+                logs: logs(),
             }
         );
-        assert_eq!(info.logs(), Some(&logs()));
-        assert_eq!(info.logs_commitment(), logs().commitment());
-    }
-
-    #[test]
-    fn private_logs_response_converts() {
-        let log_details = TransactionLogDetails::Private(logs().commitment());
-
-        let info = TransactionLogsInfo::try_from(response(&log_details)).unwrap();
-
-        assert_eq!(info.log_details, log_details);
-        assert_eq!(info.logs(), None);
-        assert_eq!(info.logs_commitment(), logs().commitment());
     }
 
     #[test]
     fn response_with_a_commitment_that_does_not_match_the_logs_is_rejected() {
-        for log_details in [
-            TransactionLogDetails::Public(logs()),
-            TransactionLogDetails::Private(logs().commitment()),
-        ] {
-            let mut response = response(&log_details);
-            response.logs_commitment = Some(Word::from([9u32; 4]).into());
+        let mut response = response(&logs());
+        response.logs_commitment = Some(Word::from([9u32; 4]).into());
 
-            let err = TransactionLogsInfo::try_from(response).unwrap_err();
-            assert!(matches!(err, RpcError::InvalidResponse(_)), "{err:?}");
-        }
+        let err = TransactionLogsInfo::try_from(response).unwrap_err();
+        assert!(matches!(err, RpcError::InvalidResponse(_)), "{err:?}");
     }
 
     #[test]
     fn response_with_a_missing_field_is_rejected() {
-        let complete = response(&TransactionLogDetails::Public(logs()));
+        let complete = response(&logs());
 
         let without_fields = [
             proto::node::v1::GetTransactionLogsResponse {
@@ -250,7 +222,7 @@ mod tests {
                 logs_commitment: None,
                 ..complete.clone()
             },
-            proto::node::v1::GetTransactionLogsResponse { log_details: None, ..complete },
+            proto::node::v1::GetTransactionLogsResponse { logs: None, ..complete },
         ];
 
         for response in without_fields {

@@ -797,7 +797,7 @@ pub trait NodeRpcClient: Send + Sync {
     /// - `transaction_id`: The transaction that emitted the logs.
     ///
     /// Returns `None` if the node has no committed transaction with this ID for this account. The
-    /// node holds only the commitment to the logs of a private account.
+    /// node holds the logs of public and private accounts.
     ///
     /// Implementations must reject a response for a different transaction or account. They must
     /// also reject logs that do not match the returned commitment.

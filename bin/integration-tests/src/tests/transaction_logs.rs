@@ -16,7 +16,6 @@ use miden_client::transaction::{
     LogTopic,
     TransactionId,
     TransactionLog,
-    TransactionLogDetails,
     TransactionLogs,
     TransactionRequestBuilder,
     TransactionStatus,
@@ -184,8 +183,7 @@ pub async fn test_public_account_transaction_logs(client_config: ClientConfig) -
     assert_eq!(info.transaction_id, transaction_id);
     assert_eq!(info.account_id, account_id);
     assert_eq!(info.block_num.as_u32(), block_num);
-    assert_eq!(info.log_details, TransactionLogDetails::Public(logs.clone()));
-    assert_eq!(info.logs_commitment(), logs.commitment());
+    assert_eq!(info.logs, logs);
 
     let unknown_id = TransactionId::from_raw(Word::from([7u32; 4]));
     assert_eq!(rpc.get_transaction_logs(account_id, unknown_id).await?, None);
@@ -194,7 +192,7 @@ pub async fn test_public_account_transaction_logs(client_config: ClientConfig) -
     Ok(())
 }
 
-/// A private account emits logs. The store records them. The node returns only their commitment.
+/// A private account emits logs. The store records them. The node returns the same logs.
 pub async fn test_private_account_transaction_logs(client_config: ClientConfig) -> Result<()> {
     let rpc = GrpcClient::new(&client_config.rpc_endpoint, client_config.rpc_timeout_ms);
     let mut client = client_config.into_client().await?;
@@ -206,10 +204,9 @@ pub async fn test_private_account_transaction_logs(client_config: ClientConfig) 
     let info = rpc
         .get_transaction_logs(account_id, transaction_id)
         .await?
-        .context("the node should return the logs commitment of the committed transaction")?;
+        .context("the node should return the logs of the committed transaction")?;
     assert_eq!(info.block_num.as_u32(), block_num);
-    assert_eq!(info.log_details, TransactionLogDetails::Private(logs.commitment()));
-    assert_eq!(info.logs(), None);
+    assert_eq!(info.logs, logs);
 
     Ok(())
 }

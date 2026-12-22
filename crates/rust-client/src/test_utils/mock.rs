@@ -37,7 +37,6 @@ use miden_protocol::transaction::{
     OutputNote,
     ProvenTransaction,
     TransactionId,
-    TransactionLogDetails,
 };
 use miden_protocol::vm::ExecutionProof;
 use miden_testing::{MockChain, MockChainNote};
@@ -445,23 +444,8 @@ impl MockRpcApi {
                 .find(|(_, header)| {
                     header.id() == transaction_id && header.account_id() == account_id
                 });
-            let Some((transaction_index, header)) = position else {
+            let Some((transaction_index, _)) = position else {
                 continue;
-            };
-
-            // A block holds the logs of public accounts only. A private account commits to its logs
-            // in the transaction header.
-            let log_details = if account_id.is_public() {
-                let (_, logs) = block
-                    .body()
-                    .public_logs()
-                    .entries()
-                    .iter()
-                    .find(|(id, _)| *id == transaction_id)
-                    .expect("a block holds the logs of each public account transaction");
-                TransactionLogDetails::Public(logs.clone())
-            } else {
-                TransactionLogDetails::Private(header.logs_commitment())
             };
 
             return Some(TransactionLogsInfo {
@@ -470,7 +454,8 @@ impl MockRpcApi {
                 block_num: block.header().block_num(),
                 transaction_index: u32::try_from(transaction_index)
                     .expect("a block holds fewer than 2^32 transactions"),
-                log_details,
+                // A block holds one log collection for each transaction, in the same order.
+                logs: block.body().transaction_logs().as_slice()[transaction_index].clone(),
             });
         }
 

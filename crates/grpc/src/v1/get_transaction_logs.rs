@@ -56,14 +56,6 @@ impl RpcMethod for GetTransactionLogs {
                 info.account_id, self.account_id
             )));
         }
-        // A public account submits its logs to the node. A private account submits only their
-        // commitment.
-        if info.logs().is_some() != self.account_id.is_public() {
-            return Err(RpcError::InvalidResponse(format!(
-                "node returned logs with the wrong visibility for account {}",
-                self.account_id
-            )));
-        }
 
         Ok(())
     }

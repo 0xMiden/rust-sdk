@@ -52,17 +52,17 @@ miden-client-proto             = { default-features = false, path = "crates/prot
 miden-client-sqlite-store      = { default-features = false, path = "crates/sqlite-store", version = "=1.0.0-rc.1" }
 
 # Miden protocol dependencies
-miden-agglayer  = { default-features = false, version = "=1.0.0-rc.1" }
-miden-objects   = { default-features = false, version = "=1.0.0-rc.1" }
-miden-protocol  = { default-features = false, version = "=1.0.0-rc.1" }
-miden-standards = { default-features = false, version = "=1.0.0-rc.1" }
-miden-testing   = { default-features = false, version = "=1.0.0-rc.1" }
-miden-tx        = { default-features = false, version = "=1.0.0-rc.1" }
-miden-tx-batch  = { default-features = false, version = "=1.0.0-rc.1" }
-miden-usdcx     = { default-features = false, version = "=1.0.0-rc.1" }
+miden-agglayer  = { default-features = false, version = "=1.0.0-rc.2" }
+miden-objects   = { default-features = false, version = "=1.0.0-rc.2" }
+miden-protocol  = { default-features = false, version = "=1.0.0-rc.2" }
+miden-standards = { default-features = false, version = "=1.0.0-rc.2" }
+miden-testing   = { default-features = false, version = "=1.0.0-rc.2" }
+miden-tx        = { default-features = false, version = "=1.0.0-rc.2" }
+miden-tx-batch  = { default-features = false, version = "=1.0.0-rc.2" }
+miden-usdcx     = { default-features = false, version = "=1.0.0-rc.2" }
 
 # Miden node dependencies
-miden-node-proto-build = { default-features = false, version = "=1.0.0-alpha.3" }
+miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "184582c15cd8250810152867cdded6ba0c53f4bb" }
 
 # Miden VM dependencies
 miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.2" }

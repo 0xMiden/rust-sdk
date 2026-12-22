@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Breaking Changes
+
+* [BREAKING][arch][all] Updated the protocol crates to `1.0.0-rc.2`. The logs of private accounts are public, so `TransactionLogsInfo` has a `logs` field instead of `log_details`, `logs()` and `logs_commitment()`. `miden_client::transaction` exports `TransactionLogsCollection` instead of `TransactionLogDetails` and `PublicTransactionLogs`.
+
 ## 1.0.0-rc.1 (2026-12-18)
 
 ### Breaking Changes

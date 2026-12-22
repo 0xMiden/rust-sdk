@@ -39,12 +39,11 @@ use miden_protocol::testing::account_id::{
 use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
     TransactionId,
-    TransactionLogDetails,
     TransactionLogs,
+    TransactionLogsCollection,
 };
 use miden_protocol::{Felt, Word};
 use miden_standards::note::StandardNote;
@@ -102,7 +101,7 @@ fn signed_block(block_num: u32) -> SignedBlock {
         Vec::new(),
         Vec::new(),
         vec![OrderedTransactionHeaders::new_unchecked(Vec::new())],
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).expect("no signatures is a valid set");
@@ -196,23 +195,14 @@ fn transaction_id(value: u32) -> TransactionId {
 fn transaction_logs_info(
     account_id: AccountId,
     transaction_id: TransactionId,
-    log_details: TransactionLogDetails,
 ) -> TransactionLogsInfo {
     TransactionLogsInfo {
         transaction_id,
         account_id,
         block_num: BlockNumber::from(3u32),
         transaction_index: 0,
-        log_details,
+        logs: TransactionLogs::default(),
     }
-}
-
-fn public_logs() -> TransactionLogDetails {
-    TransactionLogDetails::Public(TransactionLogs::default())
-}
-
-fn private_logs() -> TransactionLogDetails {
-    TransactionLogDetails::Private(Word::empty())
 }
 
 fn is_invalid_response(result: Result<(), RpcError>) -> bool {
@@ -421,49 +411,16 @@ fn get_transaction_logs_verifies_transaction_and_account() {
 
     method.validate(&None).expect("an unknown transaction must pass through");
     method
-        .validate(&Some(transaction_logs_info(public_account, transaction_id(1), public_logs())))
+        .validate(&Some(transaction_logs_info(public_account, transaction_id(1))))
         .expect("the logs of the requested transaction must be accepted");
 
     // A different transaction.
-    assert!(is_invalid_response(method.validate(&Some(transaction_logs_info(
-        public_account,
-        transaction_id(2),
-        public_logs()
-    )))));
-    // A different account.
-    assert!(is_invalid_response(method.validate(&Some(transaction_logs_info(
-        private_account_id(),
-        transaction_id(1),
-        private_logs()
-    )))));
-}
-
-#[test]
-fn get_transaction_logs_verifies_log_visibility() {
-    let public_account = other_account_id();
-    let private_account = private_account_id();
-    assert!(public_account.is_public());
-    assert!(!private_account.is_public());
-
-    let method = |account_id| GetTransactionLogs {
-        account_id,
-        transaction_id: transaction_id(1),
-    };
-    let info = |account_id, log_details| {
-        Some(transaction_logs_info(account_id, transaction_id(1), log_details))
-    };
-
-    method(private_account)
-        .validate(&info(private_account, private_logs()))
-        .expect("a commitment must be accepted for a private account");
-
-    // A public account must come with its logs.
     assert!(is_invalid_response(
-        method(public_account).validate(&info(public_account, private_logs()))
+        method.validate(&Some(transaction_logs_info(public_account, transaction_id(2))))
     ));
-    // The node does not hold the logs of a private account.
+    // A different account.
     assert!(is_invalid_response(
-        method(private_account).validate(&info(private_account, public_logs()))
+        method.validate(&Some(transaction_logs_info(private_account_id(), transaction_id(1))))
     ));
 }
 

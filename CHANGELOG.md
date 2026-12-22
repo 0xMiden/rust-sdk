@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Breaking Changes
+
+* [BREAKING][type][rust] Replaced the individual discard methods on `TransactionUpdateTracker` with `pending_by_account` and `PendingAccountTransactions::discard_where`. Custom callers supply a discard cause for each affected transaction and the account states confirmed on chain ([#2660](https://github.com/0xMiden/rust-sdk/pull/2660)).
+* [BREAKING][type][rust,store] `AccountUpdates::accounts_to_lock` supplies the exact private accounts a store must lock. Stores apply `AccountUpdates::states_to_undo` before public account updates. Custom sync callers supply account statuses and a lookup for unfamiliar private account commitments ([#2660](https://github.com/0xMiden/rust-sdk/pull/2660)).
+
+### Fixes
+
+* [FIX][rust,store] Sync discarded losing transactions and kept account states confirmed by a different transaction, and preserved pending transactions that depend on those states. Public accounts recover the winning state during the same sync, including when recovery needs a patch ([#2772](https://github.com/0xMiden/rust-sdk/issues/2772), [#2660](https://github.com/0xMiden/rust-sdk/pull/2660)).
+* [FIX][rust] Sync ordered passthrough transactions at their execution state. Discarding a passthrough preserves that state and independent transactions that use it ([#2660](https://github.com/0xMiden/rust-sdk/pull/2660)).
+* [FIX][rust] `SyncSummary::locked_accounts` reports the private accounts newly locked after sync checked their proven commitment against local history ([#2118](https://github.com/0xMiden/rust-sdk/issues/2118), [#2660](https://github.com/0xMiden/rust-sdk/pull/2660)).
+
 ## 1.0.0-rc.1 (2026-12-18)
 
 ### Breaking Changes

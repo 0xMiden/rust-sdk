@@ -82,6 +82,7 @@ use crate::rpc::AccountStateAt;
 use crate::rpc::domain::account::GetAccountRequest;
 use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
 use crate::{Client, ClientError};
+mod account_update_tracker;
 mod block_header;
 pub use miden_client_core::sync::{NoteTagRecord, NoteTagSource};
 mod tag;
@@ -108,10 +109,9 @@ pub(crate) use state_sync::{
     block_num_from_forest,
     validate_account_witness,
 };
-mod account_update_tracker;
 mod state_sync_update;
 mod transaction_update_tracker;
-pub use transaction_update_tracker::TransactionUpdateTracker;
+pub use transaction_update_tracker::{PendingAccountTransactions, TransactionUpdateTracker};
 
 /// Untracks the given block leaves from `partial_mmr`, returning the authentication-node indices
 /// that are no longer needed by any remaining tracked leaf.
@@ -189,7 +189,15 @@ where
         let input = self.build_sync_input().await?;
         let block_header = self.get_latest_block_header().await?;
 
-        let mut chain_sync_data = state_sync.fetch_state(&block_header, input).await?;
+        let mut chain_sync_data = state_sync
+            .fetch_state(&block_header, input, async |id, commitment| {
+                Ok(self
+                    .store
+                    .get_account_header_by_commitment(commitment)
+                    .await?
+                    .is_some_and(|header| header.id() == id))
+            })
+            .await?;
         self.collect_account_witnesses(&mut chain_sync_data).await?;
         chain_sync_data.code_registry_update = Box::pin(
             self.fetch_code_registry_update(&block_header, chain_sync_data.chain_tip_header()),
@@ -407,13 +415,7 @@ where
     /// This includes all tracked account headers, all unique note tags, all unspent input and
     /// output notes, and all uncommitted transactions.
     pub async fn build_sync_input(&self) -> Result<StateSyncInput, ClientError> {
-        let accounts = self
-            .store
-            .get_account_headers()
-            .await?
-            .into_iter()
-            .map(|(header, _status)| header)
-            .collect();
+        let accounts = self.store.get_account_headers().await?;
 
         let note_tags = self.store.get_unique_note_tags().await?;
 
@@ -572,6 +574,7 @@ where
 
         let mut to_fetch = Vec::new();
         for account_id in account_ids {
+            // The sync already validated a witness of this account at the target block.
             if chain_sync_data.account_updates.has_account_witness(account_id) {
                 continue;
             }
@@ -596,8 +599,8 @@ where
             .try_collect()
             .await?;
 
-        for (id, witness) in witnesses {
-            chain_sync_data.account_updates.insert_account_witness(id, witness);
+        for (account_id, witness) in witnesses {
+            chain_sync_data.account_updates.insert_account_witness(account_id, witness);
         }
 
         Ok(())
@@ -652,7 +655,10 @@ pub struct SyncSummary {
     pub consumed_notes: Vec<NoteId>,
     /// IDs of on-chain accounts that have been updated.
     pub updated_accounts: Vec<AccountId>,
-    /// IDs of private accounts that have been locked.
+    /// IDs of the private accounts that this sync locked.
+    ///
+    /// The list excludes accounts that were already locked and mismatches that a stale network
+    /// commitment caused.
     pub locked_accounts: Vec<AccountId>,
     /// IDs of committed transactions.
     pub committed_transactions: Vec<TransactionId>,

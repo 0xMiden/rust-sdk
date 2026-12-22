@@ -5,8 +5,8 @@
 ### Breaking Changes
 
 * [BREAKING][arch][all] Updated the protocol crates to `1.0.0-rc.2`. The logs of private accounts are public, so `TransactionLogsInfo` has a `logs` field instead of `log_details`, `logs()` and `logs_commitment()`. `miden_client::transaction` exports `TransactionLogsCollection` instead of `TransactionLogDetails` and `PublicTransactionLogs`.
-* [BREAKING][type][rust,cli] Added `Client::save_guarded_transaction` to track a multisig transaction that a guardian executes from its signed summary. The transaction has the new `TransactionStatus::Expected` status until sync commits it or discards it, and the account cannot submit another transaction in that time ([#2860](https://github.com/0xMiden/rust-sdk/issues/2860)).
-* [BREAKING][type][rust,store] `TransactionDetails` has an `origin` field and `StateSyncInput` has a `guarded_transactions` field. Implementations of `Store` must provide `insert_guarded_transaction` and `get_transaction_account_update`, and `Store::apply_state_sync` must handle `TransactionUpdates::replaced_transactions` and `AccountUpdates::updated_private_accounts`. `SqliteStore` has a new `transaction_account_updates` table, so the client requires a new store.
+* [BREAKING][type][rust,cli] Added `Client::save_guarded_transaction` to track a multisig transaction that a guardian executes from its signed summary. The transaction has the new `TransactionStatus::Expected` status until sync commits it or discards it, and the account cannot submit another transaction in that time ([#2884](https://github.com/0xMiden/rust-sdk/pull/2884)).
+* [BREAKING][type][rust,store] `TransactionDetails` has an `origin` field and `StateSyncInput` has a `guarded_transactions` field. Implementations of `Store` must provide `insert_guarded_transaction` and `get_transaction_account_update`, and `Store::apply_state_sync` must handle `TransactionUpdates::replaced_transactions` and `AccountUpdates::updated_private_accounts` ([#2884](https://github.com/0xMiden/rust-sdk/pull/2884)).
 
 ## 1.0.0-rc.1 (2026-12-18)
 

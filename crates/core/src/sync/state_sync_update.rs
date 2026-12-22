@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -263,7 +263,9 @@ impl TransactionUpdates {
                 continue;
             }
 
-            let was_applied = initial_status == TransactionStatus::Pending;
+            // A transaction that does not change the account leaves nothing to undo.
+            let was_applied = initial_status == TransactionStatus::Pending
+                && record.details.init_account_state != record.details.final_account_state;
             let account_state = (record.details.account_id, record.details.final_account_state);
 
             match record.status {
@@ -275,13 +277,23 @@ impl TransactionUpdates {
                     updates.discarded.push(record);
                 },
                 TransactionStatus::Stale => {
-                    updates.undone_account_states.push(account_state);
+                    if was_applied {
+                        updates.undone_account_states.push(account_state);
+                    }
                     updates.stale.push(record);
                 },
                 TransactionStatus::Pending => {},
             }
         }
         updates
+    }
+
+    /// Removes the account states that the chain included from the states to undo. Two transactions
+    /// can have the same final state, so the state of a discarded transaction can be valid.
+    #[must_use]
+    pub fn without_undo_of(mut self, included_states: &BTreeSet<(AccountId, Word)>) -> Self {
+        self.undone_account_states.retain(|state| !included_states.contains(state));
+        self
     }
 
     /// Sets the committed transactions whose account change the store must apply again, in order.

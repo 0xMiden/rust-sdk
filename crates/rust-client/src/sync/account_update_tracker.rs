@@ -1,23 +1,74 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use miden_protocol::Word;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{AccountHeader, AccountId};
 use miden_protocol::block::account_tree::AccountWitness;
 
-use super::{AccountUpdates, PublicAccountUpdate};
+use super::{AccountUpdates, PublicAccountUpdate, TransactionUpdateTracker};
+
+/// State of a public account on the node, and the local state when the sync started.
+struct PublicAccountCandidate {
+    node_state: PublicAccountUpdate,
+    local_header: AccountHeader,
+}
+
+impl PublicAccountCandidate {
+    /// Returns `true` if the node state replaces the local state that is left after the store
+    /// undoes the transactions that this sync discarded or made stale.
+    fn replaces_local_state(&self, transaction_updates: &TransactionUpdateTracker) -> bool {
+        let (local_commitment, num_undone) = transaction_updates
+            .account_state_after_undo(self.local_header.id(), self.local_header.to_commitment());
+        // Each transaction that changes an account increments the account nonce by one.
+        let local_nonce = self.local_header.nonce().as_canonical_u64().saturating_sub(num_undone);
+        let node_nonce = self.node_state.nonce().as_canonical_u64();
+
+        match node_nonce.cmp(&local_nonce) {
+            // The remaining local transactions are not on chain yet.
+            Ordering::Less => false,
+            Ordering::Greater => true,
+            // The store accepts only a full state at the same nonce.
+            Ordering::Equal => match &self.node_state {
+                PublicAccountUpdate::Full(account) => account.to_commitment() != local_commitment,
+                PublicAccountUpdate::Patch { .. } => false,
+            },
+        }
+    }
+}
 
 /// Collects account changes and validated witnesses during one sync.
 #[derive(Default)]
 pub(super) struct AccountUpdateTracker {
+    public_candidates: Vec<PublicAccountCandidate>,
     public_updates: Vec<PublicAccountUpdate>,
     private_mismatches: Vec<(AccountId, Word)>,
     witnesses: BTreeMap<AccountId, AccountWitness>,
 }
 
 impl AccountUpdateTracker {
-    pub(super) fn apply_public_account_update(&mut self, update: PublicAccountUpdate) {
-        self.public_updates.push(update);
+    /// Adds the node state of a public account that differs from the local state. Call
+    /// [`Self::resolve_public_updates`] to decide if it replaces the local state.
+    pub(super) fn add_public_node_state(
+        &mut self,
+        node_state: PublicAccountUpdate,
+        local_header: AccountHeader,
+    ) {
+        self.public_candidates.push(PublicAccountCandidate { node_state, local_header });
+    }
+
+    /// Keeps the node states that replace the local states. Call this after all the transactions of
+    /// the sync have their status.
+    pub(super) fn resolve_public_updates(
+        &mut self,
+        transaction_updates: &TransactionUpdateTracker,
+    ) {
+        self.public_updates.extend(
+            core::mem::take(&mut self.public_candidates)
+                .into_iter()
+                .filter(|candidate| candidate.replaces_local_state(transaction_updates))
+                .map(|candidate| candidate.node_state),
+        );
     }
 
     pub(super) fn apply_private_account_commitment(&mut self, id: AccountId, commitment: Word) {

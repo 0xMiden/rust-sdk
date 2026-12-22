@@ -25,6 +25,7 @@ pub enum TransactionStatusFilter {
     Pending,
     Committed,
     Discarded,
+    Expected,
 }
 
 impl From<&TransactionStatusFilter> for TransactionStatusVariant {
@@ -33,6 +34,7 @@ impl From<&TransactionStatusFilter> for TransactionStatusVariant {
             TransactionStatusFilter::Pending => TransactionStatusVariant::Pending,
             TransactionStatusFilter::Committed => TransactionStatusVariant::Committed,
             TransactionStatusFilter::Discarded => TransactionStatusVariant::Discarded,
+            TransactionStatusFilter::Expected => TransactionStatusVariant::Expected,
         }
     }
 }
@@ -133,7 +135,7 @@ fn print_transaction_details(transaction: &TransactionRecord) {
     table.add_row(vec![Cell::new("Status"), Cell::new(transaction.status.to_string())]);
 
     // The expiration block only bounds a transaction that isn't in a block yet.
-    if transaction.status == TransactionStatus::Pending {
+    if matches!(transaction.status, TransactionStatus::Pending | TransactionStatus::Expected) {
         table.add_row(vec![
             Cell::new("Expiration Block"),
             Cell::new(format_expiration_block(details.expiration_block_num)),
@@ -256,6 +258,7 @@ mod tests {
     fn transaction_status_filter_selects_the_variant_of_its_status() {
         let cases = [
             (TransactionStatusFilter::Pending, TransactionStatus::Pending),
+            (TransactionStatusFilter::Expected, TransactionStatus::Expected),
             (
                 TransactionStatusFilter::Committed,
                 TransactionStatus::Committed {

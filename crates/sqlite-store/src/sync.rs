@@ -18,7 +18,11 @@ use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::note::apply_note_updates_tx;
 use crate::settings::protocol_config_key;
 use crate::sql_error::SqlResultExt;
-use crate::transaction::upsert_transaction_record;
+use crate::transaction::{
+    remove_transaction_account_updates,
+    remove_transaction_records,
+    upsert_transaction_record,
+};
 use crate::{insert_sql, proto, subst, with_write_tx};
 
 impl SqliteStore {
@@ -171,12 +175,15 @@ impl SqliteStore {
             {
                 upsert_transaction_record(db_tx, transaction_record)?;
             }
+            remove_transaction_account_updates(
+                db_tx,
+                transaction_updates.updated_transaction_ids(),
+            )?;
+            remove_transaction_records(db_tx, transaction_updates.replaced_transactions())?;
 
             // Remove the accounts that are originated from the discarded transactions
-            let discarded_states: Vec<(AccountId, Word)> = transaction_updates
-                .discarded_transactions()
-                .map(|tx| (tx.details.account_id, tx.details.final_account_state))
-                .collect();
+            let discarded_states: Vec<(AccountId, Word)> =
+                transaction_updates.discarded_account_states().collect();
 
             Self::undo_account_state(db_tx, &mut smt_forest, &discarded_states)?;
 
@@ -190,6 +197,10 @@ impl SqliteStore {
                         Self::apply_sync_account_patch(db_tx, &mut smt_forest, new_header, patch)?;
                     },
                 }
+            }
+
+            for (new_header, patch) in account_updates.updated_private_accounts() {
+                Self::apply_sync_account_patch(db_tx, &mut smt_forest, new_header, patch)?;
             }
 
             for (account_id, digest) in account_updates.mismatched_private_accounts() {

@@ -37,13 +37,19 @@ use miden_client_core::store::{
     TransactionFilter,
 };
 use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
-use miden_client_core::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
+use miden_client_core::transaction::{
+    BatchStoreUpdate,
+    GuardedTransactionStoreUpdate,
+    TransactionRecord,
+    TransactionStoreUpdate,
+};
 use miden_client_proto as proto;
 use miden_protocol::account::{
     Account,
     AccountCode,
     AccountHeader,
     AccountId,
+    AccountPatch,
     AccountStorage,
     StorageMapKey,
     StorageMapWitness,
@@ -274,6 +280,26 @@ impl Store for SqliteStore {
     ) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| {
             SqliteStore::apply_transaction_batch(conn, &batch_update)
+        })
+        .await
+    }
+
+    async fn insert_guarded_transaction(
+        &self,
+        update: GuardedTransactionStoreUpdate,
+    ) -> Result<(), StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::insert_guarded_transaction(conn, &update)
+        })
+        .await
+    }
+
+    async fn get_transaction_account_update(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<(AccountHeader, AccountPatch)>, StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::get_transaction_account_update(conn, transaction_id)
         })
         .await
     }

@@ -13,7 +13,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_protocol::{Felt, Word};
 
 use crate::store::NoteUpdates;
-use crate::transaction::{TransactionRecord, TransactionStatus};
+use crate::transaction::{TransactionOrigin, TransactionRecord, TransactionStatus};
 
 // STATE SYNC UPDATE
 // ================================================================================================
@@ -247,20 +247,44 @@ impl PartialBlockchainUpdates {
 pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
+    replaced: Vec<TransactionId>,
 }
 
 impl TransactionUpdates {
-    /// Collects the terminal records. Pending records need no store write.
+    /// Collects the terminal records. Pending and expected records need no store write.
     pub fn new(records: impl IntoIterator<Item = TransactionRecord>) -> Self {
         let mut updates = Self::default();
         for record in records {
             match record.status {
                 TransactionStatus::Committed { .. } => updates.committed.push(record),
                 TransactionStatus::Discarded(_) => updates.discarded.push(record),
-                TransactionStatus::Pending => {},
+                TransactionStatus::Pending | TransactionStatus::Expected => {},
             }
         }
         updates
+    }
+
+    /// Sets the provisional IDs of the guarded transactions that the sync found under their real
+    /// IDs.
+    #[must_use]
+    pub fn with_replaced_transactions(mut self, replaced: Vec<TransactionId>) -> Self {
+        self.replaced = replaced;
+        self
+    }
+
+    /// Returns the provisional IDs of the guarded transactions that this sync committed under their
+    /// real IDs. The store must remove the records under these IDs.
+    pub fn replaced_transactions(&self) -> &[TransactionId] {
+        &self.replaced
+    }
+
+    /// Returns the account states of the discarded transactions that the store must undo. The
+    /// account never holds the changes of a guarded transaction before it commits.
+    pub fn discarded_account_states(&self) -> impl Iterator<Item = (AccountId, Word)> + '_ {
+        self.discarded
+            .iter()
+            .filter(|tx| tx.details.origin == TransactionOrigin::Local)
+            .map(|tx| (tx.details.account_id, tx.details.final_account_state))
     }
 
     /// Returns the transactions committed in this sync.
@@ -342,6 +366,9 @@ pub struct AccountUpdates {
     /// hasn't been committed). If this is not the case, the account may be locked until the state
     /// is restored manually.
     mismatched_private_accounts: Vec<(AccountId, Word)>,
+    /// New states of the private accounts whose guarded transactions committed. Each item is the
+    /// new account header and the patch that leads to it from the current account state.
+    updated_private_accounts: Vec<(AccountHeader, AccountPatch)>,
     /// Witnesses validated at the target block, for the accounts the sync queried anyway. Kept so
     /// that the witness refresh does not request them a second time.
     account_witnesses: Vec<(AccountId, AccountWitness)>,
@@ -356,8 +383,19 @@ impl AccountUpdates {
         Self {
             updated_public_accounts,
             mismatched_private_accounts,
+            updated_private_accounts: Vec::new(),
             account_witnesses: Vec::new(),
         }
+    }
+
+    /// Sets the new states of the private accounts whose guarded transactions committed.
+    #[must_use]
+    pub fn with_updated_private_accounts(
+        mut self,
+        updated_private_accounts: Vec<(AccountHeader, AccountPatch)>,
+    ) -> Self {
+        self.updated_private_accounts = updated_private_accounts;
+        self
     }
 
     /// Attaches the account witnesses the sync validated at its target block.
@@ -378,6 +416,12 @@ impl AccountUpdates {
     /// Returns the mismatched private accounts.
     pub fn mismatched_private_accounts(&self) -> &[(AccountId, Word)] {
         &self.mismatched_private_accounts
+    }
+
+    /// Returns the new states of the private accounts whose guarded transactions committed. The
+    /// store must apply them before it locks the mismatched accounts.
+    pub fn updated_private_accounts(&self) -> &[(AccountHeader, AccountPatch)] {
+        &self.updated_private_accounts
     }
 
     /// Returns the account witnesses validated at the sync's target block.

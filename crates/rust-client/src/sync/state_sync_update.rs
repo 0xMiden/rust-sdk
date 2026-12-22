@@ -82,6 +82,13 @@ impl From<&StateSyncUpdate> for SyncSummary {
                 .updated_public_accounts()
                 .iter()
                 .map(PublicAccountUpdate::id)
+                .chain(
+                    value
+                        .account_updates()
+                        .updated_private_accounts()
+                        .iter()
+                        .map(|(header, _)| header.id()),
+                )
                 .collect(),
             value
                 .account_updates()

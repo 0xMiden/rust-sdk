@@ -219,6 +219,19 @@ pub enum ClientError {
         source: Box<ClientError>,
     },
     #[error(
+        "account {account_id} waits for the transaction {transaction_id}, so it cannot start \
+         another transaction until that transaction commits or is discarded"
+    )]
+    AccountAwaitsTransaction {
+        account_id: AccountId,
+        transaction_id: TransactionId,
+    },
+    #[error("transaction {transaction_id} expired at block {expiration_block_num}")]
+    TransactionExpired {
+        transaction_id: TransactionId,
+        expiration_block_num: BlockNumber,
+    },
+    #[error(
         "submission of transaction {} came back without a definite outcome, so the node may or \
          may not have accepted it; nothing was recorded locally",
         transaction.id()

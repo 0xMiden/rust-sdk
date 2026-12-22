@@ -263,6 +263,23 @@ impl NoteUpdateTracker {
         Ok(())
     }
 
+    /// Moves the notes that `provisional_id` was processing to `transaction_id`, the real ID of the
+    /// same transaction of `account_id`.
+    pub(crate) fn replace_consumer_transaction(
+        &mut self,
+        account_id: AccountId,
+        provisional_id: TransactionId,
+        transaction_id: TransactionId,
+    ) -> Result<(), NoteRecordError> {
+        for note in self.input_notes.values_mut() {
+            if note.record.transaction_discarded(provisional_id)? {
+                note.inner_mut().consumed_locally(account_id, transaction_id, None)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Returns a mutable reference to the input note record with the provided ID if it exists.
     fn get_input_note_by_id(&mut self, note_id: NoteId) -> Option<&mut InputNoteRecord> {
         let commitment = self.input_notes_by_id.get(&note_id).copied()?;

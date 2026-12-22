@@ -43,7 +43,7 @@ impl TransactionRecord {
         commit_timestamp: u64,
     ) -> bool {
         match self.status {
-            TransactionStatus::Pending => {
+            TransactionStatus::Pending | TransactionStatus::Expected => {
                 self.status = TransactionStatus::Committed {
                     block_number: commit_height,
                     commit_timestamp,
@@ -61,7 +61,7 @@ impl TransactionRecord {
     /// Will return true if the record was modified, false otherwise.
     pub fn discard_transaction(&mut self, cause: DiscardCause) -> bool {
         match self.status {
-            TransactionStatus::Pending => {
+            TransactionStatus::Pending | TransactionStatus::Expected => {
                 self.status = TransactionStatus::Discarded(cause);
                 true
             },
@@ -85,12 +85,27 @@ pub struct TransactionDetails {
     pub output_notes: RawOutputNotes,
     /// Block number for the block against which the transaction was executed.
     pub block_num: BlockNumber,
-    /// Block number at which the transaction was submitted.
+    /// Block number at which the transaction was submitted. For an expected transaction, the sync
+    /// height at which the client saved it.
     pub submission_height: BlockNumber,
     /// Block number at which the transaction is set to expire.
     pub expiration_block_num: BlockNumber,
     /// Timestamp indicating when the transaction was created by the client.
     pub creation_timestamp: u64,
+    /// The party that executes the transaction.
+    pub origin: TransactionOrigin,
+}
+
+/// Describes which party executes a transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransactionOrigin {
+    /// The client executes the transaction, so the client knows its ID.
+    #[default]
+    Local,
+    /// A guardian executes the transaction from its summary. Until the sync finds the transaction
+    /// in a block, its ID is the commitment of the summary and its final account state does not
+    /// include the fee.
+    Guarded,
 }
 
 /// Represents the cause of the discarded transaction.
@@ -143,6 +158,9 @@ pub enum TransactionStatus {
     },
     /// Transaction has been discarded and isn't included in the node.
     Discarded(DiscardCause),
+    /// A guardian executes and submits the transaction, and the client expects it in a block. The
+    /// account does not hold its changes. Its input notes are reserved.
+    Expected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +168,7 @@ pub enum TransactionStatusVariant {
     Pending = 0,
     Committed = 1,
     Discarded = 2,
+    Expected = 3,
 }
 
 impl TransactionStatus {
@@ -158,6 +177,7 @@ impl TransactionStatus {
             TransactionStatus::Pending => TransactionStatusVariant::Pending,
             TransactionStatus::Committed { .. } => TransactionStatusVariant::Committed,
             TransactionStatus::Discarded(_) => TransactionStatusVariant::Discarded,
+            TransactionStatus::Expected => TransactionStatusVariant::Expected,
         }
     }
 }
@@ -170,6 +190,7 @@ impl fmt::Display for TransactionStatus {
                 write!(f, "Committed (Block: {block_number})")
             },
             TransactionStatus::Discarded(cause) => write!(f, "Discarded ({cause})"),
+            TransactionStatus::Expected => write!(f, "Expected"),
         }
     }
 }

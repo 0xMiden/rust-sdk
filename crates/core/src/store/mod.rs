@@ -21,6 +21,7 @@ use miden_protocol::account::{
     AccountCode,
     AccountHeader,
     AccountId,
+    AccountPatch,
     AccountStorage,
     StorageMapKey,
     StorageMapWitness,
@@ -48,7 +49,12 @@ use crate::pswap::{PswapLineageFilter, PswapLineageRecord};
 use crate::rpc::RpcLimits;
 use crate::rpc::encryption::TransactionEncryptionKey;
 use crate::sync::{NoteTagRecord, StateSyncUpdate};
-use crate::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
+use crate::transaction::{
+    BatchStoreUpdate,
+    GuardedTransactionStoreUpdate,
+    TransactionRecord,
+    TransactionStoreUpdate,
+};
 
 mod account;
 pub use account::{AccountRecord, AccountRecordData, AccountStatus, ClientAccountType};
@@ -164,6 +170,28 @@ pub trait Store: Send + Sync {
         &self,
         batch_update: BatchStoreUpdate,
     ) -> Result<(), StoreError>;
+
+    /// Saves a transaction that a guardian executes as expected, atomically.
+    ///
+    /// The store writes the record, the account change of the transaction and the note updates. It
+    /// does not change the account.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AccountNoteTagNotStorable`] if a new tag has a
+    /// [`NoteTagSource::Account`](crate::sync::NoteTagSource::Account) source. The store applies no
+    /// part of the update.
+    async fn insert_guarded_transaction(
+        &self,
+        update: GuardedTransactionStoreUpdate,
+    ) -> Result<(), StoreError>;
+
+    /// Returns the saved final account header and account patch of an expected transaction, or
+    /// `None` if the store holds no saved change for the transaction.
+    async fn get_transaction_account_update(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<(AccountHeader, AccountPatch)>, StoreError>;
 
     // NOTES
     // --------------------------------------------------------------------------------------------
@@ -619,6 +647,9 @@ pub trait Store: Send + Sync {
     ///   - In turn, validating private account's state transitions. If a private account's
     ///     commitment locally does not match the `StateSyncUpdate` information, the account may be
     ///     locked.
+    ///   - Removing the records of the replaced transactions, and the saved account changes of the
+    ///     replaced, committed and discarded transactions.
+    /// - Applying the new states of the private accounts whose guarded transactions committed.
     /// - Storing new MMR authentication nodes.
     /// - Updating the tracked public accounts.
     /// - Adding the code that the update carries to the code registry. The implementation must

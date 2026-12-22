@@ -234,6 +234,8 @@ A successful submission means the node accepted the transaction. Run `client.syn
 
 For separate execution, proving, and submission steps, use `execute_transaction`, `prove_transaction`, and `submit_proven_transaction`. Then call `apply_transaction` with the execution result and the submission height to store the effects locally.
 
+If a guardian executes a multisig transaction from the signed summary, call `save_guarded_transaction` with `GuardedTransaction::from_multisig_summary(summary)` before you send the summary. The client cannot know the transaction ID in advance, so it saves the transaction as expected under the commitment of the summary. A later sync finds the transaction by its account, its initial account state and its notes, and commits it under its real ID. The account cannot submit another transaction until then, or until the sync discards the expected transaction.
+
 `execute_transaction` records the execution witness that the prover needs. The protobuf encoding of `TransactionResult` includes this witness. Keep the encoded result private. Results from `execute_transaction_with_dap` and `TransactionResult::new` have no witness and cannot be proved.
 
 You can decide whether you want the note details to be public or private through the `note_type` parameter.

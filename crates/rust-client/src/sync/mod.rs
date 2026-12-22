@@ -66,7 +66,7 @@ use core::cmp::max;
 use futures::{StreamExt, TryStreamExt};
 use miden_client_proto::{self as proto, ProtoDecodeError, ProtobufValue, decode_all, required};
 use miden_objects::DecodeMessageExt;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{Account, AccountId};
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -81,6 +81,7 @@ use crate::pswap::PswapChainObserver;
 use crate::rpc::AccountStateAt;
 use crate::rpc::domain::account::GetAccountRequest;
 use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
+use crate::transaction::{TransactionRecord, TransactionStatus};
 use crate::{Client, ClientError};
 mod block_header;
 pub use miden_client_core::sync::{NoteTagRecord, NoteTagSource};
@@ -102,7 +103,14 @@ pub use miden_client_core::sync::{
     StateSyncUpdate,
     TransactionUpdates,
 };
-pub use state_sync::{ChainSyncData, NoteUpdateAction, OnNoteReceived, StateSync, StateSyncInput};
+pub use state_sync::{
+    ChainSyncData,
+    GuardedTransactionState,
+    NoteUpdateAction,
+    OnNoteReceived,
+    StateSync,
+    StateSyncInput,
+};
 pub(crate) use state_sync::{
     MAX_CONCURRENT_ACCOUNT_FETCHES,
     block_num_from_forest,
@@ -422,6 +430,8 @@ where
 
         let uncommitted_transactions =
             self.store.get_transactions(TransactionFilter::Uncommitted).await?;
+        let guarded_transactions =
+            self.guarded_transaction_states(&uncommitted_transactions).await?;
 
         Ok(StateSyncInput {
             accounts,
@@ -429,7 +439,62 @@ where
             input_notes,
             output_notes,
             uncommitted_transactions,
+            guarded_transactions,
         })
+    }
+
+    /// Returns the data to derive the account state of the expected transactions of private
+    /// accounts.
+    ///
+    /// A transaction is left out if the account is no longer at the initial state of the
+    /// transaction. The sync cannot derive the state of such a transaction, so the store locks the
+    /// account if it commits.
+    async fn guarded_transaction_states(
+        &self,
+        transactions: &[TransactionRecord],
+    ) -> Result<Vec<GuardedTransactionState>, ClientError> {
+        let expected: Vec<&TransactionRecord> = transactions
+            .iter()
+            .filter(|transaction| {
+                transaction.status == TransactionStatus::Expected
+                    && transaction.details.account_id.is_private()
+            })
+            .collect();
+        if expected.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let latest_header = self.get_latest_block_header().await?;
+        let fee_asset_id = self
+            .get_protocol_config(latest_header.protocol_config_commitment())
+            .await?
+            .fee_asset_id();
+
+        let mut states = Vec::new();
+        for transaction in expected {
+            let account_id = transaction.details.account_id;
+            let Some(account_record) = self.store.get_account(account_id).await? else {
+                continue;
+            };
+            let account = Account::try_from(account_record)?;
+            if account.initial_commitment() != transaction.details.init_account_state {
+                continue;
+            }
+            let Some((final_account_state, account_patch)) =
+                self.store.get_transaction_account_update(transaction.id).await?
+            else {
+                continue;
+            };
+
+            states.push(GuardedTransactionState {
+                transaction_id: transaction.id,
+                final_account_state,
+                account_patch,
+                initial_vault: account.vault().clone(),
+                fee_asset_id,
+            });
+        }
+        Ok(states)
     }
 
     /// Applies the state sync update to the store and prunes irrelevant blocks according to the

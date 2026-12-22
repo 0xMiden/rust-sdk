@@ -1,10 +1,10 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::note::Nullifier;
+use miden_protocol::note::{NoteHeader, NoteId, Nullifier};
 use miden_protocol::transaction::{TransactionHeader, TransactionId};
 
 use super::TransactionUpdates;
@@ -17,6 +17,9 @@ pub struct TransactionUpdateTracker {
     transactions: BTreeMap<TransactionId, TransactionRecord>,
     /// Nullifier-to-account mappings from external transactions by tracked accounts.
     external_nullifier_accounts: BTreeMap<Nullifier, AccountId>,
+    /// Guarded transactions that the sync found in a block. Each item is the provisional ID and the
+    /// real ID of the transaction.
+    replaced: Vec<(TransactionId, TransactionId)>,
 }
 
 impl TransactionUpdateTracker {
@@ -28,12 +31,26 @@ impl TransactionUpdateTracker {
         Self {
             transactions,
             external_nullifier_accounts: BTreeMap::new(),
+            replaced: Vec::new(),
         }
     }
 
     /// Consumes the tracker and returns the transactions that need a store write.
     pub fn into_transaction_updates(self) -> TransactionUpdates {
+        let replaced =
+            self.replaced.into_iter().map(|(provisional_id, _)| provisional_id).collect();
         TransactionUpdates::new(self.transactions.into_values())
+            .with_replaced_transactions(replaced)
+    }
+
+    /// Returns the guarded transactions that the sync found in a block. Each item is the
+    /// provisional ID and the committed record of the transaction.
+    pub fn replaced_transactions(
+        &self,
+    ) -> impl Iterator<Item = (TransactionId, &TransactionRecord)> + '_ {
+        self.replaced.iter().filter_map(|(provisional_id, real_id)| {
+            self.transactions.get(real_id).map(|record| (*provisional_id, record))
+        })
     }
 
     /// Returns a reference to committed transactions.
@@ -50,11 +67,11 @@ impl TransactionUpdateTracker {
             .filter(|tx| matches!(tx.status, TransactionStatus::Discarded(_)))
     }
 
-    /// Returns a mutable reference to pending transactions in the tracker.
-    fn mutable_pending_transactions(&mut self) -> impl Iterator<Item = &mut TransactionRecord> {
-        self.transactions
-            .values_mut()
-            .filter(|tx| matches!(tx.status, TransactionStatus::Pending))
+    /// Returns a mutable reference to the pending and the expected transactions in the tracker.
+    fn mutable_uncommitted_transactions(&mut self) -> impl Iterator<Item = &mut TransactionRecord> {
+        self.transactions.values_mut().filter(|tx| {
+            matches!(tx.status, TransactionStatus::Pending | TransactionStatus::Expected)
+        })
     }
 
     /// Returns transaction IDs of all transactions that have been updated.
@@ -73,9 +90,15 @@ impl TransactionUpdateTracker {
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a
     /// transaction is included in a block.
     ///
-    /// The included transaction is matched to a local pending transaction by its ID only. The node
-    /// reports the original transaction ID, so a record with an unknown ID is an external
-    /// transaction of a tracked account.
+    /// The included transaction is matched to a local transaction by its ID. The node reports the
+    /// original transaction ID. A transaction with an unknown ID matches an expected transaction if
+    /// it has the account, the initial account state and the notes of that transaction. The
+    /// expected transaction then takes the real ID and the final account state of the included
+    /// transaction. Any other transaction with an unknown ID is an external transaction of a
+    /// tracked account.
+    ///
+    /// An expected transaction can no longer commit if another transaction changes the account from
+    /// its initial state, so it is discarded.
     pub fn apply_transaction_inclusion(
         &mut self,
         block_num: BlockNumber,
@@ -84,21 +107,70 @@ impl TransactionUpdateTracker {
     ) {
         let account_id = header.account_id();
 
-        if let Some(transaction) = self.transactions.get_mut(&header.id()) {
-            transaction.commit_transaction(block_num, timestamp);
-            return;
+        let changes_account = header.initial_state_commitment() != header.final_state_commitment();
+
+        // A guarded transaction always changes the account state.
+        if changes_account && !self.transactions.contains_key(&header.id()) {
+            self.replace_guarded_transaction(header);
         }
 
-        // No local transaction has this ID. This is an external transaction by a tracked account.
-        // Record the nullifier→account mappings so we can attribute note consumption to tracked
-        // accounts during nullifier processing.
-        for commitment in header.input_notes().iter() {
-            self.external_nullifier_accounts.insert(commitment.nullifier(), account_id);
+        if let Some(transaction) = self.transactions.get_mut(&header.id()) {
+            transaction.commit_transaction(block_num, timestamp);
+        } else {
+            // No local transaction has this ID. This is an external transaction by a tracked
+            // account. Record the nullifier→account mappings so we can attribute note consumption
+            // to tracked accounts during nullifier processing.
+            for commitment in header.input_notes().iter() {
+                self.external_nullifier_accounts.insert(commitment.nullifier(), account_id);
+            }
         }
+
+        if changes_account {
+            self.discard_transaction_with_predicate(
+                |transaction| {
+                    transaction.status == TransactionStatus::Expected
+                        && transaction.details.account_id == account_id
+                        && transaction.details.init_account_state
+                            == header.initial_state_commitment()
+                },
+                DiscardCause::Superseded,
+            );
+        }
+    }
+
+    /// Moves the expected transaction that `header` matches to the real ID of the transaction, and
+    /// sets its final account state from `header`.
+    ///
+    /// An expected transaction has a final account state without the fee, so only the header gives
+    /// the real one.
+    fn replace_guarded_transaction(&mut self, header: &TransactionHeader) {
+        let Some(provisional_id) = self
+            .transactions
+            .values()
+            .find(|transaction| {
+                transaction.status == TransactionStatus::Expected
+                    && transaction.details.account_id == header.account_id()
+                    && transaction.details.init_account_state == header.initial_state_commitment()
+                    && has_notes_of(transaction, header)
+            })
+            .map(|transaction| transaction.id)
+        else {
+            return;
+        };
+
+        let mut transaction =
+            self.transactions.remove(&provisional_id).expect("the transaction is tracked");
+        transaction.id = header.id();
+        transaction.details.final_account_state = header.final_state_commitment();
+        self.transactions.insert(header.id(), transaction);
+        self.replaced.push((provisional_id, header.id()));
     }
 
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a the sync
     /// height of the client is updated. This may result in stale or expired transactions.
+    ///
+    /// An expected transaction does not become stale: the guardian can execute it at any block
+    /// before it expires.
     pub fn apply_sync_height_update(
         &mut self,
         new_sync_height: BlockNumber,
@@ -107,8 +179,9 @@ impl TransactionUpdateTracker {
         if let Some(tx_discard_delta) = tx_discard_delta {
             self.discard_transaction_with_predicate(
                 |transaction| {
-                    transaction.details.submission_height
-                        < new_sync_height.checked_sub(tx_discard_delta).unwrap_or_default()
+                    transaction.status != TransactionStatus::Expected
+                        && transaction.details.submission_height
+                            < new_sync_height.checked_sub(tx_discard_delta).unwrap_or_default()
                 },
                 DiscardCause::Stale,
             );
@@ -163,7 +236,7 @@ impl TransactionUpdateTracker {
     {
         let mut new_invalid_account_states = vec![];
 
-        for transaction in self.mutable_pending_transactions() {
+        for transaction in self.mutable_uncommitted_transactions() {
             // Discard transactions, and also push the invalid account state if the transaction got
             // correctly discarded
             // NOTE: previous updates in a chain of state syncs could have committed a transaction,
@@ -178,6 +251,29 @@ impl TransactionUpdateTracker {
             self.apply_invalid_initial_account_state(state);
         }
     }
+}
+
+/// Returns `true` if the included transaction of `header` consumes the input notes of `transaction`
+/// and creates all of its output notes.
+///
+/// The included transaction can create more output notes than the record, such as the fee note and
+/// the fee sponsorship notes that the auth procedure creates after it computes the summary.
+fn has_notes_of(transaction: &TransactionRecord, header: &TransactionHeader) -> bool {
+    let included_nullifiers: BTreeSet<Word> =
+        header.input_notes().iter().map(|note| note.nullifier().as_word()).collect();
+    let nullifiers: BTreeSet<Word> =
+        transaction.details.input_note_nullifiers.iter().copied().collect();
+    if included_nullifiers != nullifiers {
+        return false;
+    }
+
+    let included_notes: BTreeSet<NoteId> =
+        header.output_notes().iter().map(NoteHeader::id).collect();
+    transaction
+        .details
+        .output_notes
+        .iter()
+        .all(|note| included_notes.contains(&note.id()))
 }
 
 // TESTS
@@ -195,7 +291,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::transaction::TransactionDetails;
+    use crate::transaction::{TransactionDetails, TransactionOrigin};
 
     fn account_id() -> AccountId {
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap()
@@ -242,6 +338,7 @@ mod tests {
             submission_height: BlockNumber::from(1u32),
             expiration_block_num: BlockNumber::from(100u32),
             creation_timestamp: 0,
+            origin: TransactionOrigin::Local,
         };
 
         TransactionRecord::new(id, details, None, TransactionStatus::Pending)

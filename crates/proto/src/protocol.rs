@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::vec::Vec;
 
 use miden_objects::{DecodeMessageExt, proto as objects};
-use miden_protocol::account::{AccountCode, AccountProcedureRoot};
+use miden_protocol::account::{AccountCode, AccountHeader, AccountProcedureRoot};
 use miden_protocol::assembly::mast::UntrustedMastForest;
 use miden_protocol::block::BlockHeader;
 use miden_protocol::block::account_tree::AccountWitness;
@@ -170,6 +170,18 @@ impl ProtobufValue for NoteMetadata {
 
     fn to_proto(&self) -> Self::Message {
         (*self).into()
+    }
+
+    fn from_proto(message: Self::Message) -> Result<Self, ProtoDecodeError> {
+        Ok(message.decode_and_verify()?)
+    }
+}
+
+impl ProtobufValue for AccountHeader {
+    type Message = objects::account::AccountHeader;
+
+    fn to_proto(&self) -> Self::Message {
+        self.into()
     }
 
     fn from_proto(message: Self::Message) -> Result<Self, ProtoDecodeError> {

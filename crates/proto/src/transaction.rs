@@ -25,6 +25,7 @@ use miden_client_core::transaction::{
     RequestInputNote,
     RequestTransactionScript,
     TransactionDetails,
+    TransactionOrigin,
     TransactionRequest,
     TransactionRequestBuilder,
     TransactionStatus,
@@ -74,6 +75,7 @@ impl ProtobufValue for TransactionDetails {
             submission_height: Some(self.submission_height.into()),
             expiration_block_num: Some(self.expiration_block_num.into()),
             creation_timestamp: self.creation_timestamp,
+            origin: proto::TransactionOrigin::from(self.origin).into(),
         }
     }
 
@@ -113,7 +115,26 @@ impl ProtobufValue for TransactionDetails {
             )?
             .decode_and_verify()?,
             creation_timestamp: details.creation_timestamp,
+            origin: proto::TransactionOrigin::try_from(details.origin)?.into(),
         })
+    }
+}
+
+impl From<TransactionOrigin> for proto::TransactionOrigin {
+    fn from(origin: TransactionOrigin) -> Self {
+        match origin {
+            TransactionOrigin::Local => Self::Local,
+            TransactionOrigin::Guarded => Self::Guarded,
+        }
+    }
+}
+
+impl From<proto::TransactionOrigin> for TransactionOrigin {
+    fn from(origin: proto::TransactionOrigin) -> Self {
+        match origin {
+            proto::TransactionOrigin::Local => Self::Local,
+            proto::TransactionOrigin::Guarded => Self::Guarded,
+        }
     }
 }
 
@@ -121,10 +142,11 @@ impl ProtobufValue for TransactionStatus {
     type Message = proto::TransactionStatus;
 
     fn to_proto(&self) -> Self::Message {
-        use proto::transaction_status::{Committed, Discarded, Pending, Status};
+        use proto::transaction_status::{Committed, Discarded, Expected, Pending, Status};
 
         let status = match self {
             TransactionStatus::Pending => Status::Pending(Pending {}),
+            TransactionStatus::Expected => Status::Expected(Expected {}),
             TransactionStatus::Committed { block_number, commit_timestamp } => {
                 Status::Committed(Committed {
                     block_number: Some((*block_number).into()),
@@ -146,6 +168,7 @@ impl ProtobufValue for TransactionStatus {
 
         match required(status.status, MESSAGE, "variant")? {
             Status::Pending(_) => Ok(TransactionStatus::Pending),
+            Status::Expected(_) => Ok(TransactionStatus::Expected),
             Status::Committed(committed) => Ok(TransactionStatus::Committed {
                 block_number: required(committed.block_number, MESSAGE, "block number")?
                     .decode_and_verify()?,

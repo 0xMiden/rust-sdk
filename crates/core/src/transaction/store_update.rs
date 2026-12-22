@@ -1,11 +1,75 @@
 use alloc::vec::Vec;
 
+use miden_protocol::account::{AccountHeader, AccountPatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{NoteDetails, NoteTag};
 use miden_protocol::transaction::ExecutedTransaction;
 
+use super::TransactionRecord;
 use crate::store::NoteUpdates;
 use crate::sync::NoteTagRecord;
+
+// GUARDED TRANSACTION STORE UPDATE
+// ================================================================================================
+
+/// The data that the store writes to save a transaction that a guardian executes.
+#[derive(Debug, Clone)]
+pub struct GuardedTransactionStoreUpdate {
+    /// Record of the transaction, under its provisional ID.
+    record: TransactionRecord,
+    /// Final account header of the transaction, without the fee.
+    final_account_state: AccountHeader,
+    /// Account change of the transaction, without the fee.
+    account_patch: AccountPatch,
+    /// Note changes of the transaction.
+    note_updates: NoteUpdates,
+    /// New note tags to track.
+    new_tags: Vec<NoteTagRecord>,
+}
+
+impl GuardedTransactionStoreUpdate {
+    /// Creates a new [`GuardedTransactionStoreUpdate`].
+    pub fn new(
+        record: TransactionRecord,
+        final_account_state: AccountHeader,
+        account_patch: AccountPatch,
+        note_updates: NoteUpdates,
+        new_tags: Vec<NoteTagRecord>,
+    ) -> Self {
+        Self {
+            record,
+            final_account_state,
+            account_patch,
+            note_updates,
+            new_tags,
+        }
+    }
+
+    /// Returns the record of the transaction.
+    pub fn record(&self) -> &TransactionRecord {
+        &self.record
+    }
+
+    /// Returns the final account header of the transaction, without the fee.
+    pub fn final_account_state(&self) -> &AccountHeader {
+        &self.final_account_state
+    }
+
+    /// Returns the account change of the transaction, without the fee.
+    pub fn account_patch(&self) -> &AccountPatch {
+        &self.account_patch
+    }
+
+    /// Returns the note changes of the transaction.
+    pub fn note_updates(&self) -> &NoteUpdates {
+        &self.note_updates
+    }
+
+    /// Returns the new note tags to track.
+    pub fn new_tags(&self) -> &[NoteTagRecord] {
+        &self.new_tags
+    }
+}
 
 // TRANSACTION STORE UPDATE
 // ================================================================================================

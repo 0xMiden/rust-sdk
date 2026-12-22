@@ -33,10 +33,14 @@ message TransactionStatus {
     DiscardCause cause = 1;
   }
 
+  // A guardian executes and submits the transaction.
+  message Expected {}
+
   oneof status {
     Pending pending = 1;
     Committed committed = 2;
     Discarded discarded = 3;
+    Expected expected = 4;
   }
 }
 
@@ -63,6 +67,16 @@ message TransactionDetails {
   blockchain.BlockNumber expiration_block_num = 8;
   // Time at which the client created the transaction, in seconds since the Unix epoch.
   uint64 creation_timestamp = 9;
+  // The party that executes the transaction.
+  TransactionOrigin origin = 10;
+}
+
+// Party that executes a transaction. A record without this field is local.
+enum TransactionOrigin {
+  // The client executes the transaction.
+  TRANSACTION_ORIGIN_LOCAL = 0;
+  // A guardian executes the transaction from its summary.
+  TRANSACTION_ORIGIN_GUARDED = 1;
 }
 
 // A transaction that an account can execute.

@@ -11,7 +11,6 @@ use miden_client::transaction::{
     TransactionRecord,
     TransactionScript,
     TransactionScriptRoot,
-    TransactionStatus,
     TransactionStatusVariant,
 };
 
@@ -25,6 +24,7 @@ pub enum TransactionStatusFilter {
     Pending,
     Committed,
     Discarded,
+    Stale,
 }
 
 impl From<&TransactionStatusFilter> for TransactionStatusVariant {
@@ -33,6 +33,7 @@ impl From<&TransactionStatusFilter> for TransactionStatusVariant {
             TransactionStatusFilter::Pending => TransactionStatusVariant::Pending,
             TransactionStatusFilter::Committed => TransactionStatusVariant::Committed,
             TransactionStatusFilter::Discarded => TransactionStatusVariant::Discarded,
+            TransactionStatusFilter::Stale => TransactionStatusVariant::Stale,
         }
     }
 }
@@ -132,8 +133,8 @@ fn print_transaction_details(transaction: &TransactionRecord) {
     table.add_row(vec![Cell::new("ID"), Cell::new(transaction.id.to_hex())]);
     table.add_row(vec![Cell::new("Status"), Cell::new(transaction.status.to_string())]);
 
-    // The expiration block only bounds a transaction that isn't in a block yet.
-    if transaction.status == TransactionStatus::Pending {
+    // The expiration block only bounds a transaction that can still enter a block.
+    if !transaction.status.is_final() {
         table.add_row(vec![
             Cell::new("Expiration Block"),
             Cell::new(format_expiration_block(details.expiration_block_num)),
@@ -267,6 +268,7 @@ mod tests {
                 TransactionStatusFilter::Discarded,
                 TransactionStatus::Discarded(DiscardCause::Expired),
             ),
+            (TransactionStatusFilter::Stale, TransactionStatus::Stale),
         ];
 
         for (filter, status) in cases {

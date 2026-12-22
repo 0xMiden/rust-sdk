@@ -37,31 +37,48 @@ impl TransactionRecord {
 
     /// Updates (if necessary) the transaction status to signify that the transaction was committed.
     /// Will return true if the record was modified, false otherwise.
+    ///
+    /// A pending transaction and a stale transaction can be committed.
     pub fn commit_transaction(
         &mut self,
         commit_height: BlockNumber,
         commit_timestamp: u64,
     ) -> bool {
         match self.status {
-            TransactionStatus::Pending => {
+            TransactionStatus::Pending | TransactionStatus::Stale => {
                 self.status = TransactionStatus::Committed {
                     block_number: commit_height,
                     commit_timestamp,
                 };
                 true
             },
-            // TODO: We need a better strategy here. If a transaction was discarded within this same
-            // chain of updates, it would be better to pass the state to committed and then remove
-            // the account invalid states and make them valid again
             TransactionStatus::Discarded(_) | TransactionStatus::Committed { .. } => false,
+        }
+    }
+
+    /// Updates (if necessary) the transaction status to signify that the transaction is stale. Will
+    /// return true if the record was modified, false otherwise.
+    ///
+    /// Only a pending transaction can become stale.
+    pub fn mark_stale(&mut self) -> bool {
+        match self.status {
+            TransactionStatus::Pending => {
+                self.status = TransactionStatus::Stale;
+                true
+            },
+            TransactionStatus::Stale
+            | TransactionStatus::Discarded(_)
+            | TransactionStatus::Committed { .. } => false,
         }
     }
 
     /// Updates (if necessary) the transaction status to signify that the transaction was discarded.
     /// Will return true if the record was modified, false otherwise.
+    ///
+    /// A pending transaction and a stale transaction can be discarded.
     pub fn discard_transaction(&mut self, cause: DiscardCause) -> bool {
         match self.status {
-            TransactionStatus::Pending => {
+            TransactionStatus::Pending | TransactionStatus::Stale => {
                 self.status = TransactionStatus::Discarded(cause);
                 true
             },
@@ -93,14 +110,23 @@ pub struct TransactionDetails {
     pub creation_timestamp: u64,
 }
 
+impl TransactionDetails {
+    /// Returns `true` if the transaction changes the state of its account.
+    pub fn changes_account(&self) -> bool {
+        self.init_account_state != self.final_account_state
+    }
+}
+
 /// Represents the cause of the discarded transaction.
+///
+/// Each cause is a fact that makes the commit of the transaction impossible.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DiscardCause {
     Expired,
     InputConsumed,
     DiscardedInitialState,
-    Stale,
-    /// Another transaction reached the same account nonce first, so this one can never commit.
+    /// Another transaction changed the account from the same initial state, so this one can never
+    /// commit.
     Superseded,
 }
 
@@ -110,7 +136,6 @@ impl DiscardCause {
             "Expired" => Ok(DiscardCause::Expired),
             "InputConsumed" => Ok(DiscardCause::InputConsumed),
             "DiscardedInitialState" => Ok(DiscardCause::DiscardedInitialState),
-            "Stale" => Ok(DiscardCause::Stale),
             "Superseded" => Ok(DiscardCause::Superseded),
             _ => Err(DeserializationError::InvalidValue(format!("Invalid discard cause: {cause}"))),
         }
@@ -123,7 +148,6 @@ impl fmt::Display for DiscardCause {
             DiscardCause::Expired => write!(f, "Expired"),
             DiscardCause::InputConsumed => write!(f, "InputConsumed"),
             DiscardCause::DiscardedInitialState => write!(f, "DiscardedInitialState"),
-            DiscardCause::Stale => write!(f, "Stale"),
             DiscardCause::Superseded => write!(f, "Superseded"),
         }
     }
@@ -134,6 +158,9 @@ impl fmt::Display for DiscardCause {
 pub enum TransactionStatus {
     /// Transaction has been submitted but not yet committed.
     Pending,
+    /// Transaction stayed pending for too many blocks. The account does not hold its changes. The
+    /// transaction can still commit or be discarded.
+    Stale,
     /// Transaction has been committed and included at the specified block number.
     Committed {
         /// Block number at which the transaction was committed.
@@ -141,7 +168,7 @@ pub enum TransactionStatus {
         /// Timestamp indicating when the transaction was committed.
         commit_timestamp: u64,
     },
-    /// Transaction has been discarded and isn't included in the node.
+    /// Transaction has been discarded and can never commit.
     Discarded(DiscardCause),
 }
 
@@ -150,6 +177,7 @@ pub enum TransactionStatusVariant {
     Pending = 0,
     Committed = 1,
     Discarded = 2,
+    Stale = 3,
 }
 
 impl TransactionStatus {
@@ -158,7 +186,13 @@ impl TransactionStatus {
             TransactionStatus::Pending => TransactionStatusVariant::Pending,
             TransactionStatus::Committed { .. } => TransactionStatusVariant::Committed,
             TransactionStatus::Discarded(_) => TransactionStatusVariant::Discarded,
+            TransactionStatus::Stale => TransactionStatusVariant::Stale,
         }
+    }
+
+    /// Returns `true` if the status cannot change.
+    pub const fn is_final(&self) -> bool {
+        matches!(self, TransactionStatus::Committed { .. } | TransactionStatus::Discarded(_))
     }
 }
 
@@ -166,6 +200,7 @@ impl fmt::Display for TransactionStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TransactionStatus::Pending => write!(f, "Pending"),
+            TransactionStatus::Stale => write!(f, "Stale"),
             TransactionStatus::Committed { block_number, .. } => {
                 write!(f, "Committed (Block: {block_number})")
             },

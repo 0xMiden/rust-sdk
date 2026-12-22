@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Breaking Changes
+
+* [BREAKING][type][rust,cli] Stale is a transaction status and not a discard cause: added `TransactionStatus::Stale` and removed `DiscardCause::Stale`. Sync removes the changes of a stale transaction from the account and releases its input notes. If the chain includes the transaction later, it commits and sync applies its changes again. `TransactionFilter::Uncommitted` returns pending and stale transactions.
+* [BREAKING][type][rust,store] `TransactionUpdates` carries the stale transactions, the account states to undo and the transactions to apply again, and implementations of `Store::apply_state_sync` must handle them. `SqliteStore` has a new `transaction_account_updates` table, so the client requires a new store.
+* [BREAKING][behavior][rust] Sync discards a local transaction when the chain includes another transaction from the same initial account state. A public account then takes the network state.
+
 ## 1.0.0-rc.1 (2026-12-18)
 
 ### Breaking Changes

@@ -33,10 +33,15 @@ message TransactionStatus {
     DiscardCause cause = 1;
   }
 
+  // The client assumes that the transaction does not commit. The transaction can still commit or
+  // be discarded.
+  message Stale {}
+
   oneof status {
     Pending pending = 1;
     Committed committed = 2;
     Discarded discarded = 3;
+    Stale stale = 4;
   }
 }
 
@@ -47,8 +52,10 @@ enum DiscardCause {
   DISCARD_CAUSE_EXPIRED = 1;
   DISCARD_CAUSE_INPUT_CONSUMED = 2;
   DISCARD_CAUSE_DISCARDED_INITIAL_STATE = 3;
-  DISCARD_CAUSE_STALE = 4;
   DISCARD_CAUSE_SUPERSEDED = 5;
+
+  reserved 4;
+  reserved "DISCARD_CAUSE_STALE";
 }
 
 // Facts about a transaction the client executed.

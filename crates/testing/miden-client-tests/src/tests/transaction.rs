@@ -19,7 +19,6 @@ use miden_client::store::{NoteFilter, TransactionFilter};
 use miden_client::testing::common::TestClient;
 use miden_client::testing::mock::MockRpcApi;
 use miden_client::transaction::{
-    DiscardCause,
     ForeignAccount,
     LocalTransactionProver,
     ProvenTransaction,
@@ -1231,7 +1230,7 @@ async fn discarded_transaction_releases_its_input_notes(#[case] authenticated: b
         .pop()
         .unwrap();
     assert!(
-        matches!(tx_record.status, TransactionStatus::Discarded(DiscardCause::Stale)),
+        matches!(tx_record.status, TransactionStatus::Stale),
         "the transaction should have been discarded, got: {:?}",
         tx_record.status
     );

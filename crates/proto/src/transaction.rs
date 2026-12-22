@@ -121,7 +121,7 @@ impl ProtobufValue for TransactionStatus {
     type Message = proto::TransactionStatus;
 
     fn to_proto(&self) -> Self::Message {
-        use proto::transaction_status::{Committed, Discarded, Pending, Status};
+        use proto::transaction_status::{Committed, Discarded, Pending, Stale, Status};
 
         let status = match self {
             TransactionStatus::Pending => Status::Pending(Pending {}),
@@ -134,6 +134,7 @@ impl ProtobufValue for TransactionStatus {
             TransactionStatus::Discarded(cause) => Status::Discarded(Discarded {
                 cause: proto::DiscardCause::from(*cause).into(),
             }),
+            TransactionStatus::Stale => Status::Stale(Stale {}),
         };
 
         Self::Message { status: Some(status) }
@@ -154,6 +155,7 @@ impl ProtobufValue for TransactionStatus {
             Status::Discarded(discarded) => Ok(TransactionStatus::Discarded(
                 proto::DiscardCause::try_from(discarded.cause)?.try_into()?,
             )),
+            Status::Stale(_) => Ok(TransactionStatus::Stale),
         }
     }
 }
@@ -164,7 +166,6 @@ impl From<DiscardCause> for proto::DiscardCause {
             DiscardCause::Expired => Self::Expired,
             DiscardCause::InputConsumed => Self::InputConsumed,
             DiscardCause::DiscardedInitialState => Self::DiscardedInitialState,
-            DiscardCause::Stale => Self::Stale,
             DiscardCause::Superseded => Self::Superseded,
         }
     }
@@ -180,7 +181,6 @@ impl TryFrom<proto::DiscardCause> for DiscardCause {
             proto::DiscardCause::Expired => Ok(Self::Expired),
             proto::DiscardCause::InputConsumed => Ok(Self::InputConsumed),
             proto::DiscardCause::DiscardedInitialState => Ok(Self::DiscardedInitialState),
-            proto::DiscardCause::Stale => Ok(Self::Stale),
             proto::DiscardCause::Superseded => Ok(Self::Superseded),
             proto::DiscardCause::Unspecified => {
                 Err(ProtoDecodeError::InvalidValue("discard cause is unspecified".to_string()))

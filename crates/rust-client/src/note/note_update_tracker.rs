@@ -488,7 +488,8 @@ impl NoteUpdateTracker {
     /// nullified in a block.
     ///
     /// For input note records two possible scenarios are considered:
-    /// 1. The note was being processed by a local transaction that just got committed.
+    /// 1. A local transaction that just got committed consumed the note. The note was being
+    ///    processed by that transaction, or the transaction released the note when it became stale.
     /// 2. The note was consumed by a transaction not submitted by this client. This includes
     ///    consumption by untracked accounts as well as consumption by tracked accounts whose
     ///    transactions were submitted by other client instances. If a local transaction was
@@ -509,17 +510,31 @@ impl NoteUpdateTracker {
         let input_present = self.has_input_note_with_nullifier(nullifier);
 
         if let Some(input_note_update) = self.get_input_note_update_by_nullifier(nullifier) {
-            if let Some(consumer_transaction) = committed_transactions
-                .find(|t| input_note_update.inner().consumer_transaction_id() == Some(&t.id))
-            {
-                // The note was being processed by a local transaction that just got committed
-                if let TransactionStatus::Committed { block_number, .. } =
+            // A transaction that was stale when it committed is not the recorded consumer of its
+            // input notes, so also match by nullifier.
+            let processing_transaction =
+                input_note_update.inner().consumer_transaction_id().copied();
+            let consumer_transaction = committed_transactions.find(|transaction| {
+                processing_transaction == Some(transaction.id)
+                    || transaction.details.input_note_nullifiers.contains(&nullifier.as_word())
+            });
+
+            if let Some(consumer_transaction) = consumer_transaction
+                && let TransactionStatus::Committed { block_number, .. } =
                     consumer_transaction.status
-                {
-                    input_note_update
-                        .inner_mut()
-                        .transaction_committed(consumer_transaction.id, block_number)?;
+            {
+                let note = input_note_update.inner_mut();
+                if processing_transaction != Some(consumer_transaction.id) {
+                    if let Some(other_transaction) = processing_transaction {
+                        note.transaction_discarded(other_transaction)?;
+                    }
+                    note.consumed_locally(
+                        consumer_transaction.details.account_id,
+                        consumer_transaction.id,
+                        None,
+                    )?;
                 }
+                note.transaction_committed(consumer_transaction.id, block_number)?;
             } else {
                 // The note was consumed by a transaction not submitted by this client. If the
                 // consuming account is tracked, external_consumer will be Some.

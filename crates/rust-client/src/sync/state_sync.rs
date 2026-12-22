@@ -2,7 +2,6 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
@@ -52,16 +51,6 @@ pub(crate) const MAX_CONCURRENT_ACCOUNT_FETCHES: usize = 4;
 
 // STATE UPDATE DATA
 // ================================================================================================
-
-/// How a node snapshot of a public account should be reconciled against the local state.
-enum PublicAccountSync {
-    /// Node is newer — apply its state to the store.
-    Apply(Box<PublicAccountUpdate>),
-    /// Same nonce but different state — the local transaction lost the race and must be discarded.
-    Superseded,
-    /// Node is behind the local (potentially optimistic) state — leave the local state untouched.
-    Ignore,
-}
 
 /// Data fetched from the node needed to sync the client to the chain tip.
 ///
@@ -458,7 +447,7 @@ impl StateSync {
             block_from,
             advance,
             mut note_updates,
-            transaction_updates,
+            mut transaction_updates,
             account_updates,
             code_registry_update,
             ..
@@ -466,9 +455,12 @@ impl StateSync {
 
         // Release notes after the nullifier check. Keep notes consumed on chain in their consumed
         // state.
-        for transaction in transaction_updates.discarded_transactions() {
+        for transaction in transaction_updates.released_transactions() {
             note_updates.apply_transaction_discarded(transaction.id)?;
         }
+
+        // The nullifier check can still discard transactions, so this runs after it.
+        let account_updates = account_updates.into_account_updates(&mut transaction_updates);
 
         let mut partial_blockchain_updates = PartialBlockchainUpdates::default();
 
@@ -488,7 +480,7 @@ impl StateSync {
                 partial_blockchain_updates,
                 note_updates.into_note_updates(),
                 transaction_updates.into_transaction_updates(),
-                account_updates.into_account_updates(),
+                account_updates,
                 None,
             );
             return Ok(with_code_registry_update(update, code_registry_update));
@@ -523,7 +515,7 @@ impl StateSync {
             partial_blockchain_updates,
             note_updates.into_note_updates(),
             transaction_updates.into_transaction_updates(),
-            account_updates.into_account_updates(),
+            account_updates,
             protocol_config,
         );
         Ok(with_code_registry_update(update, code_registry_update))
@@ -1022,6 +1014,11 @@ impl StateSync {
                 u64::from(chain_tip_header.timestamp()),
             ); //TODO: Change timestamps from u64 to u32
         }
+        // Run this after every inclusion is applied, so that a transaction included in this sync is
+        // committed and not discarded.
+        for record in transactions {
+            transaction_updates.apply_consumed_account_state(&record.transaction_header);
+        }
         transaction_updates
             .apply_sync_height_update(chain_tip_header.block_num(), self.tx_discard_delta);
 
@@ -1114,7 +1111,7 @@ impl StateSync {
 
         for (header, commitment) in diverging_private_accounts.into_iter().zip(proven_commitments) {
             if let Some(commitment) = commitment {
-                account_updates.apply_private_account_commitment(header.id(), commitment);
+                account_updates.add_private_commitment(header.clone(), commitment);
             }
         }
 
@@ -1172,7 +1169,9 @@ impl StateSync {
         Ok(Some(proven_commitment))
     }
 
-    /// Queries the node for updated public accounts and populates `account_updates`.
+    /// Queries the node for updated public accounts and adds their node states to
+    /// `account_updates`. Returns the local states that have the nonce of the node state and a
+    /// different commitment.
     ///
     /// For each public account whose commitment changed, an updated snapshot is fetched with a
     /// single `get_account` call that requests every storage map and the vault.
@@ -1203,7 +1202,7 @@ impl StateSync {
 
         // Ordered fan-out: responses are folded in `commitment_updates` order regardless of
         // completion order, so the resulting updates do not depend on response timing.
-        let synced_accounts: Vec<(AccountWitness, PublicAccountSync)> =
+        let synced_accounts: Vec<(AccountWitness, PublicAccountUpdate)> =
             futures::stream::iter(diverging_accounts.iter().map(|(id, local_header)| {
                 self.sync_public_account(*id, local_header, block_from, chain_tip_header)
             }))
@@ -1213,20 +1212,15 @@ impl StateSync {
 
         // Local states that lost a same-nonce race; their transactions must be discarded.
         let mut superseded_states = Vec::new();
-        for ((account_id, local_header), (witness, synced_account)) in
+        for ((account_id, local_header), (witness, node_state)) in
             diverging_accounts.iter().zip(synced_accounts)
         {
             account_updates.insert_account_witness(*account_id, witness);
 
-            match synced_account {
-                PublicAccountSync::Apply(public_update) => {
-                    account_updates.apply_public_account_update(*public_update);
-                },
-                PublicAccountSync::Superseded => {
-                    superseded_states.push(local_header.to_commitment());
-                },
-                PublicAccountSync::Ignore => {},
+            if node_state.nonce() == local_header.nonce() {
+                superseded_states.push(local_header.to_commitment());
             }
+            account_updates.add_public_state((*local_header).clone(), node_state);
         }
 
         Ok(superseded_states)
@@ -1235,20 +1229,17 @@ impl StateSync {
     // SYNC PUBLIC ACCOUNTS HELPERS
     // --------------------------------------------------------------------------------------------
 
-    /// Fetches a single public account at the sync target, returning the witness that proves it and
-    /// how its state should be reconciled against the local one.
+    /// Fetches a single public account at the sync target. Returns the witness that proves it and
+    /// its node state.
     ///
-    /// The witness holds in every outcome, including the ones that leave the local state alone.
-    ///
-    /// Must only be called when the local commitment for the account is known to differ from the
-    /// network's, so an equal nonce always means a genuine fork.
+    /// The node state can be older than the local state.
     async fn sync_public_account(
         &self,
         account_id: AccountId,
         local_header: &AccountHeader,
         block_from: BlockNumber,
         chain_tip_header: &BlockHeader,
-    ) -> Result<(AccountWitness, PublicAccountSync), ClientError> {
+    ) -> Result<(AccountWitness, PublicAccountUpdate), ClientError> {
         let target_block_num = chain_tip_header.block_num();
 
         // A single request fetches the full snapshot: every storage map's entries plus the vault,
@@ -1270,21 +1261,6 @@ impl StateSync {
         let (witness, details) =
             Self::validate_account_proof(proof, proof_block_num, account_id, chain_tip_header)?;
 
-        match details
-            .header
-            .nonce()
-            .as_canonical_u64()
-            .cmp(&local_header.nonce().as_canonical_u64())
-        {
-            // Node is behind us: our own transaction was committed yet (will expire naturally
-            // eventually).
-            Ordering::Less => return Ok((witness, PublicAccountSync::Ignore)),
-            // Same height but different state: our transaction definitively lost, drop it.
-            Ordering::Equal => return Ok((witness, PublicAccountSync::Superseded)),
-            // Node moved past us: adopt its state, built below.
-            Ordering::Greater => {},
-        }
-
         let vault_oversized = details.vault_details.is_too_many_assets();
         let any_map_oversized = details
             .storage_details
@@ -1295,7 +1271,9 @@ impl StateSync {
         // TODO: we can handle vault and storage-map oversize independently. Today any oversize
         // routes the whole account through the incremental patch path, which always fetches both
         // `sync_storage_maps` and `sync_account_vault`, even if not needed.
-        let public_update = if vault_oversized || any_map_oversized {
+        let is_oversized = vault_oversized || any_map_oversized;
+
+        let public_update = if is_oversized {
             // Some part of the account is oversized — use incremental endpoints.
             self.build_patch_update(account_id, local_header, &details, block_from, proof_block_num)
                 .await?
@@ -1305,7 +1283,7 @@ impl StateSync {
             PublicAccountUpdate::Full(account)
         };
 
-        Ok((witness, PublicAccountSync::Apply(Box::new(public_update))))
+        Ok((witness, public_update))
     }
 
     /// Validates that a `get_account` proof is bound to the sync target `chain_tip_header`: it must
@@ -1888,7 +1866,10 @@ mod tests {
             .unwrap();
 
         assert!(
-            account_updates.into_account_updates().updated_public_accounts().is_empty(),
+            account_updates
+                .into_account_updates(&mut TransactionUpdateTracker::default())
+                .updated_public_accounts()
+                .is_empty(),
             "public account sync should ignore node snapshots that are older than local"
         );
         assert!(
@@ -1898,7 +1879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_public_accounts_marks_same_nonce_mismatch_as_superseded() {
+    async fn sync_public_accounts_replaces_a_superseded_same_nonce_state() {
         let mut builder = MockChainBuilder::new();
         let account = builder.add_existing_mock_account(miden_testing::Auth::IncrNonce).unwrap();
         let rpc_api = MockRpcApi::new(builder.build().unwrap());
@@ -1924,15 +1905,21 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            account_updates.into_account_updates().updated_public_accounts().is_empty(),
-            "a same-nonce fork must not overwrite the account while its tx is still pending"
-        );
         assert_eq!(
             superseded,
             vec![local_header.to_commitment()],
             "the superseded local state should be reported so its transaction is discarded"
         );
+
+        // The node state replaces the local state.
+        let account_updates =
+            account_updates.into_account_updates(&mut TransactionUpdateTracker::default());
+        let [PublicAccountUpdate::Full(updated_account)] =
+            account_updates.updated_public_accounts()
+        else {
+            panic!("a same-nonce fork must carry the full node state of the account");
+        };
+        assert_eq!(updated_account.to_commitment(), account.to_commitment());
     }
 
     // PRIVATE ACCOUNT LOCK VERIFICATION TESTS
@@ -2189,7 +2176,10 @@ mod tests {
 
         assert!(superseded.is_empty(), "the transaction must not be superseded");
         assert!(
-            account_updates.into_account_updates().updated_public_accounts().is_empty(),
+            account_updates
+                .into_account_updates(&mut TransactionUpdateTracker::default())
+                .updated_public_accounts()
+                .is_empty(),
             "the target state must not overwrite the local account"
         );
     }

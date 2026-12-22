@@ -463,6 +463,14 @@ impl StateSync {
             )
             .await?;
 
+        self.reject_unconfirmed_matches(
+            &advance.transactions,
+            guarded_transactions,
+            account_updates,
+            transaction_updates,
+        )
+        .await?;
+
         self.apply_transactions_and_nullifiers(
             &advance.chain_tip_header,
             &advance.transactions,
@@ -1088,9 +1096,6 @@ impl StateSync {
     ///
     /// The derived state must have the final state commitment of the included transaction. If it
     /// does not, the account keeps its state and stays mismatched, so the store locks it.
-    ///
-    /// The fee is zero for most derivations, so the sync reads the logs of the transaction only if
-    /// the state without a fee does not match.
     async fn derive_guarded_account_updates(
         &self,
         transaction_updates: &TransactionUpdateTracker,
@@ -1104,31 +1109,94 @@ impl StateSync {
                 continue;
             };
 
-            let account_id = transaction.details.account_id;
-            let derive = |fee| {
-                derive_account_update(
-                    &state.final_account_state,
-                    &state.account_patch,
-                    &state.initial_vault,
-                    state.fee_asset_id,
-                    fee,
+            let account_update = self
+                .derive_guarded_account_update(
+                    state,
+                    transaction.id,
+                    transaction.details.final_account_state,
                 )
-                .filter(|(header, _)| {
-                    header.to_commitment() == transaction.details.final_account_state
-                })
-            };
-
-            let mut account_update = derive(0);
-            if account_update.is_none() {
-                let logs = self.rpc_api.get_transaction_logs(account_id, transaction.id).await?;
-                let fee = paid_fee(account_id, logs.as_ref().map(|info| &info.logs));
-                if fee != 0 {
-                    account_update = derive(fee);
-                }
-            }
-
+                .await?;
             if let Some((new_header, patch)) = account_update {
                 account_updates.apply_private_account_update(new_header, patch);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Derives the account update of an expected transaction that a block includes under the ID
+    /// `transaction_id`. Returns `None` if the derived state is not `final_account_state`.
+    ///
+    /// The fee is zero for most derivations, so the sync reads the logs of the transaction only if
+    /// the state without a fee does not match.
+    async fn derive_guarded_account_update(
+        &self,
+        state: &GuardedTransactionState,
+        transaction_id: TransactionId,
+        final_account_state: Word,
+    ) -> Result<Option<(AccountHeader, AccountPatch)>, ClientError> {
+        let account_id = state.final_account_state.id();
+        let derive = |fee| {
+            derive_account_update(
+                &state.final_account_state,
+                &state.account_patch,
+                &state.initial_vault,
+                state.fee_asset_id,
+                fee,
+            )
+            .filter(|(header, _)| header.to_commitment() == final_account_state)
+        };
+
+        let account_update = derive(0);
+        if account_update.is_some() {
+            return Ok(account_update);
+        }
+
+        let logs = self.rpc_api.get_transaction_logs(account_id, transaction_id).await?;
+        match paid_fee(account_id, logs.as_ref().map(|info| &info.logs)) {
+            0 => Ok(None),
+            fee => Ok(derive(fee)),
+        }
+    }
+
+    /// Rejects the matches of expected transactions without notes whose summary the included
+    /// transaction did not execute.
+    ///
+    /// The new state of a public account records the executed summaries. For a private account, the
+    /// state that the sync derives from the summary must be the state of the included transaction.
+    async fn reject_unconfirmed_matches(
+        &self,
+        transactions: &[RpcTransactionRecord],
+        guarded_transactions: &[GuardedTransactionState],
+        account_updates: &AccountUpdateTracker,
+        transaction_updates: &mut TransactionUpdateTracker,
+    ) -> Result<(), ClientError> {
+        for record in transactions {
+            let header = &record.transaction_header;
+            let Some(provisional_id) = transaction_updates.match_without_notes(header) else {
+                continue;
+            };
+
+            let is_executed = if header.account_id().is_private() {
+                match guarded_transactions
+                    .iter()
+                    .find(|state| state.transaction_id == provisional_id)
+                {
+                    Some(state) => self
+                        .derive_guarded_account_update(
+                            state,
+                            header.id(),
+                            header.final_state_commitment(),
+                        )
+                        .await?
+                        .is_some(),
+                    None => false,
+                }
+            } else {
+                account_updates.has_executed_summary(header.account_id(), provisional_id.as_word())
+            };
+            if !is_executed {
+                transaction_updates.reject_match(provisional_id);
             }
         }
 

@@ -453,6 +453,40 @@ async fn expected_transaction_is_superseded_by_another_transaction(
     }
 }
 
+/// Two summaries without notes start from the same account state. The sync commits the expected
+/// transaction only if the included transaction executed its summary.
+#[rstest]
+#[tokio::test]
+async fn expected_transaction_without_notes_matches_only_its_summary(
+    #[values(AccountType::Private, AccountType::Public)] account_type: AccountType,
+    #[values(true, false)] executes_the_summary: bool,
+) {
+    let (mut client, rpc, account_id, ..) = multisig_client(account_type).await;
+    let other_request = empty_request(&auth_args(&client, 2).await);
+    let other_summary =
+        Box::pin(client.execute_for_summary(account_id, other_request)).await.unwrap();
+    let request = empty_request(&auth_args(&client, 1).await);
+    let (summary, result) = submit_as_guardian(&mut client, account_id, request).await;
+
+    let saved_summary = if executes_the_summary { summary } else { other_summary };
+    let guarded = GuardedTransaction::from_multisig_summary(saved_summary).unwrap();
+    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    prove_block_and_sync(&mut client, &rpc).await;
+
+    if executes_the_summary {
+        assert!(matches!(
+            status(&client, result.id()).await,
+            Some(TransactionStatus::Committed { .. })
+        ));
+    } else {
+        assert!(transaction(&client, result.id()).await.is_none());
+        assert_eq!(
+            status(&client, provisional_id).await,
+            Some(TransactionStatus::Discarded(DiscardCause::Superseded))
+        );
+    }
+}
+
 /// The first transaction of a new private account is executed by a guardian. It starts from the
 /// empty state, and the sync derives the state of the deployed account.
 #[tokio::test]

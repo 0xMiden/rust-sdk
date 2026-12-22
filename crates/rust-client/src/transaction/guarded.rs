@@ -28,7 +28,7 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::errors::AccountError;
 use miden_protocol::transaction::{TransactionId, TransactionLogs, TransactionSummary};
 use miden_protocol::{Felt, Word, ZERO};
-use miden_standards::account::auth::AuthMultisig;
+use miden_standards::account::auth::{AuthMultisig, AuthMultisigSmart};
 
 /// The value that the multisig auth procedure stores for an executed transaction.
 const MULTISIG_EXECUTED_FLAG: Word = Word::new([Felt::ONE, ZERO, ZERO, ZERO]);
@@ -44,7 +44,8 @@ const MULTISIG_APPROVAL_EXPIRATION_USER_PARAM: usize = 0;
 /// The account changes of the transaction are the changes of the summary and the storage change
 /// that the multisig auth procedure makes after it computes the summary. The auth procedure must be
 /// one of the standard multisig components, because the sync reads the fee from the log that they
-/// emit.
+/// emit. A private account cannot use [`AuthMultisigSmart`], because this component makes more
+/// storage changes after it computes the summary.
 #[derive(Debug, Clone)]
 pub struct GuardedTransaction {
     summary: TransactionSummary,
@@ -93,6 +94,7 @@ impl GuardedTransaction {
     /// Returns an error if:
     /// - the summary is for another account.
     /// - the account does not have a multisig auth component.
+    /// - the account is private and has the smart multisig auth component.
     /// - the account already executed the transaction.
     /// - the transaction does not change the account state. The sync finds the transaction by its
     ///   initial account state, so it cannot track such a transaction.
@@ -113,6 +115,13 @@ impl GuardedTransaction {
             })?;
         if executed_flag != Word::empty() {
             return Err(AccountError::other("the account already executed the transaction"));
+        }
+        if account.id().is_private()
+            && account.storage().get(AuthMultisigSmart::tx_proposals_slot()).is_some()
+        {
+            return Err(AccountError::other(
+                "a private account with the smart multisig auth component is not supported",
+            ));
         }
         if delta.nonce_delta() == ZERO {
             return Err(AccountError::other("the transaction does not change the account state"));
@@ -285,10 +294,12 @@ mod tests {
         TransactionSummaryUserParams,
     };
     use miden_standards::account::AccountBuilderSchemaCommitmentExt;
+    use miden_standards::account::auth::multisig_smart::DelayedExecutionPolicy;
     use miden_standards::account::auth::{
         Approver,
         ApproverSet,
         AuthMultisigConfig,
+        AuthMultisigSmartConfig,
         AuthSingleSig,
     };
     use miden_standards::account::wallets::BasicWallet;
@@ -374,6 +385,39 @@ mod tests {
             .unwrap();
         let err = guarded_transaction(wallet.id(), Felt::ONE).account_patch(&wallet).unwrap_err();
         assert!(err.to_string().contains("does not have a multisig auth component"));
+    }
+
+    /// The smart multisig makes storage changes that are not in the summary. The network gives the
+    /// state of a public account, so only a private account is rejected.
+    #[test]
+    fn account_patch_rejects_a_private_smart_multisig() {
+        let smart_multisig = |account_type| {
+            let approver = Approver::new(
+                AuthSecretKey::new_falcon512_eidos().public_key().to_commitment(),
+                AuthSchemeId::Falcon512Eidos,
+            );
+            let config = AuthMultisigSmartConfig::new(
+                ApproverSet::new(vec![approver], 1).unwrap(),
+                DelayedExecutionPolicy::new(1, 1, 1).unwrap(),
+            );
+            let mut account = AccountBuilder::new([9u8; 32])
+                .account_type(account_type)
+                .with_component(AuthMultisigSmart::new(config).unwrap())
+                .with_component(BasicWallet)
+                .build_with_schema_commitment()
+                .unwrap();
+            account.set_nonce(Felt::ONE).unwrap();
+            account
+        };
+
+        let private = smart_multisig(AccountType::Private);
+        let err = guarded_transaction(private.id(), Felt::ONE)
+            .account_patch(&private)
+            .unwrap_err();
+        assert!(err.to_string().contains("smart multisig"));
+
+        let public = smart_multisig(AccountType::Public);
+        guarded_transaction(public.id(), Felt::ONE).account_patch(&public).unwrap();
     }
 
     /// Returns a patch that only increments the nonce of `account`.

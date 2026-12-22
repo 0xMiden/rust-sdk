@@ -368,6 +368,9 @@ where
     /// sync discards it when it expires, or when another transaction changes the account or
     /// consumes one of its input notes.
     ///
+    /// If another transaction changes the account first, the guardian can still execute the summary
+    /// from the new account state. Save the summary again to track it.
+    ///
     /// # Errors
     ///
     /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account.

@@ -20,6 +20,8 @@ pub struct TransactionUpdateTracker {
     /// Guarded transactions that the sync found in a block. Each item is the provisional ID and the
     /// real ID of the transaction.
     replaced: Vec<(TransactionId, TransactionId)>,
+    /// Expected transactions that an included transaction must not match.
+    unmatchable: BTreeSet<TransactionId>,
 }
 
 impl TransactionUpdateTracker {
@@ -32,6 +34,7 @@ impl TransactionUpdateTracker {
             transactions,
             external_nullifier_accounts: BTreeMap::new(),
             replaced: Vec::new(),
+            unmatchable: BTreeSet::new(),
         }
     }
 
@@ -109,10 +112,7 @@ impl TransactionUpdateTracker {
 
         let changes_account = header.initial_state_commitment() != header.final_state_commitment();
 
-        // A guarded transaction always changes the account state.
-        if changes_account && !self.transactions.contains_key(&header.id()) {
-            self.replace_guarded_transaction(header);
-        }
+        self.replace_guarded_transaction(header);
 
         if let Some(transaction) = self.transactions.get_mut(&header.id()) {
             transaction.commit_transaction(block_num, timestamp);
@@ -138,22 +138,50 @@ impl TransactionUpdateTracker {
         }
     }
 
+    /// Returns the ID of the expected transaction that `header` matches, if the transaction has no
+    /// notes.
+    ///
+    /// Notes are unique, so they identify a transaction. Without them, the caller must check that
+    /// the included transaction executed the same summary.
+    pub(super) fn match_without_notes(&self, header: &TransactionHeader) -> Option<TransactionId> {
+        self.find_expected_transaction(header)
+            .filter(|transaction| {
+                transaction.details.input_note_nullifiers.is_empty()
+                    && transaction.details.output_notes.is_empty()
+            })
+            .map(|transaction| transaction.id)
+    }
+
+    /// Prevents that an included transaction matches the expected transaction with this ID.
+    pub(super) fn reject_match(&mut self, transaction_id: TransactionId) {
+        self.unmatchable.insert(transaction_id);
+    }
+
+    /// Returns the expected transaction that has the account, the initial account state and the
+    /// notes of `header`. A guarded transaction always changes the account state.
+    fn find_expected_transaction(&self, header: &TransactionHeader) -> Option<&TransactionRecord> {
+        if header.initial_state_commitment() == header.final_state_commitment()
+            || self.transactions.contains_key(&header.id())
+        {
+            return None;
+        }
+        self.transactions.values().find(|transaction| {
+            transaction.status == TransactionStatus::Expected
+                && !self.unmatchable.contains(&transaction.id)
+                && transaction.details.account_id == header.account_id()
+                && transaction.details.init_account_state == header.initial_state_commitment()
+                && has_notes_of(transaction, header)
+        })
+    }
+
     /// Moves the expected transaction that `header` matches to the real ID of the transaction, and
     /// sets its final account state from `header`.
     ///
     /// An expected transaction has a final account state without the fee, so only the header gives
     /// the real one.
     fn replace_guarded_transaction(&mut self, header: &TransactionHeader) {
-        let Some(provisional_id) = self
-            .transactions
-            .values()
-            .find(|transaction| {
-                transaction.status == TransactionStatus::Expected
-                    && transaction.details.account_id == header.account_id()
-                    && transaction.details.init_account_state == header.initial_state_commitment()
-                    && has_notes_of(transaction, header)
-            })
-            .map(|transaction| transaction.id)
+        let Some(provisional_id) =
+            self.find_expected_transaction(header).map(|transaction| transaction.id)
         else {
             return;
         };

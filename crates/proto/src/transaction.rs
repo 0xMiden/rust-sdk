@@ -121,7 +121,7 @@ impl ProtobufValue for TransactionStatus {
     type Message = proto::TransactionStatus;
 
     fn to_proto(&self) -> Self::Message {
-        use proto::transaction_status::{Committed, Discarded, Pending, Stale, Status};
+        use proto::transaction_status::{Committed, Discarded, Draft, Pending, Stale, Status};
 
         let status = match self {
             TransactionStatus::Pending => Status::Pending(Pending {}),
@@ -135,6 +135,7 @@ impl ProtobufValue for TransactionStatus {
                 cause: proto::DiscardCause::from(*cause).into(),
             }),
             TransactionStatus::Stale => Status::Stale(Stale {}),
+            TransactionStatus::Draft => Status::Draft(Draft {}),
         };
 
         Self::Message { status: Some(status) }
@@ -156,6 +157,7 @@ impl ProtobufValue for TransactionStatus {
                 proto::DiscardCause::try_from(discarded.cause)?.try_into()?,
             )),
             Status::Stale(_) => Ok(TransactionStatus::Stale),
+            Status::Draft(_) => Ok(TransactionStatus::Draft),
         }
     }
 }

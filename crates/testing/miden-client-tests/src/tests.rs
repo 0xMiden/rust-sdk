@@ -3203,6 +3203,273 @@ async fn stale_transaction_is_discarded_when_it_expires() {
     assert!(!account.status().await.unwrap().is_locked());
 }
 
+// DRAFT TRANSACTIONS
+// ================================================================================================
+
+fn submission_error(endpoint: RpcEndpoint, error_kind: GrpcError) -> RpcError {
+    RpcError::RequestError {
+        endpoint,
+        error_kind,
+        endpoint_error: None,
+        source: None,
+    }
+}
+
+fn transport_error(endpoint: RpcEndpoint) -> RpcError {
+    submission_error(endpoint, GrpcError::Unknown("transport error".into()))
+}
+
+/// Runs the submit pipeline of [`Client`]. [`TestClient`] shadows it with a pipeline of its own.
+async fn submit_without_funding(
+    client: &mut TestClient,
+    account_id: AccountId,
+    request: TransactionRequest,
+) -> Result<TransactionId, ClientError> {
+    let client: &mut MockClient<FilesystemKeyStore> = client;
+    client.submit_new_transaction(account_id, request).await
+}
+
+/// Submits the request while the node accepts the transaction and its response is lost. Returns the
+/// ID of the draft that the client keeps.
+async fn submit_with_lost_response(
+    client: &mut TestClient,
+    rpc: &MockRpcApi,
+    account_id: AccountId,
+    request: TransactionRequest,
+) -> TransactionId {
+    rpc.lose_next_response(
+        RpcEndpoint::SubmitProvenTx,
+        transport_error(RpcEndpoint::SubmitProvenTx),
+    );
+    let err = Box::pin(submit_without_funding(client, account_id, request)).await.unwrap_err();
+    let ClientError::SubmissionOutcomeUnknown { transaction, .. } = err else {
+        panic!("expected SubmissionOutcomeUnknown, got: {err:?}");
+    };
+    assert_eq!(transaction_status(client, transaction.id()).await, TransactionStatus::Draft);
+    transaction.id()
+}
+
+/// A submission without a definite outcome leaves a draft: the account does not change and takes no
+/// other transaction. The network included the transaction, so sync commits the draft with its
+/// private output note, and the account is not locked.
+#[rstest]
+#[case::private_account(AccountType::Private)]
+#[case::public_account(AccountType::Public)]
+#[tokio::test]
+async fn draft_commits_when_a_submission_with_unknown_outcome_landed(
+    #[case] account_type: AccountType,
+) {
+    let (mut client, rpc, account_id, faucet_id) = client_with_funded_wallet(account_type).await;
+    let account = client.account_reader(account_id);
+    let commitment_before_tx = account.commitment().await.unwrap();
+
+    let asset = FungibleAsset::new(faucet_id, TRANSFER_AMOUNT).unwrap();
+    let request = TransactionRequestBuilder::new()
+        .build_pay_to_id(
+            PaymentNoteDescription::new(vec![Asset::from(asset)], account_id, account_id),
+            NoteType::Private,
+            client.rng(),
+        )
+        .unwrap();
+    let output_note_id = request.expected_output_own_notes().pop().unwrap().id();
+    let tx_id = submit_with_lost_response(&mut client, &rpc, account_id, request).await;
+    assert_eq!(account.commitment().await.unwrap(), commitment_before_tx);
+
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT);
+    let err = Box::pin(submit_without_funding(&mut client, account_id, request))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::AccountHasDraftTransaction { .. }), "got: {err:?}");
+
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+
+    assert!(is_committed(&client, tx_id).await);
+    assert_ne!(account.commitment().await.unwrap(), commitment_before_tx);
+    assert!(!account.status().await.unwrap().is_locked());
+    assert!(client.get_output_note(output_note_id).await.unwrap().is_some());
+    assert!(client.get_input_note(output_note_id).await.unwrap().is_some());
+
+    // The account takes a new transaction.
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT);
+    let next_tx_id = Box::pin(submit_without_funding(&mut client, account_id, request))
+        .await
+        .unwrap();
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+    assert!(is_committed(&client, next_tx_id).await);
+}
+
+/// A draft reserves its input note. When sync commits the draft, the note is consumed by it.
+#[tokio::test]
+async fn draft_that_commits_consumes_its_input_note() {
+    let (mut client, rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+    let note = client.mint_note(account_id, faucet_id, NoteType::Private).await.unwrap().1;
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+
+    let request = TransactionRequestBuilder::new()
+        .build_consume_notes(vec![note.clone()])
+        .unwrap();
+    let tx_id = submit_with_lost_response(&mut client, &rpc, account_id, request).await;
+    let record = client.get_input_note(note.id()).await.unwrap().unwrap();
+    assert!(record.is_processing());
+
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+
+    assert!(is_committed(&client, tx_id).await);
+    let record = client.get_input_note(note.id()).await.unwrap().unwrap();
+    assert!(record.is_consumed(), "the note should be consumed, got: {}", record.state());
+    assert_eq!(record.consumer_transaction_id(), Some(&tx_id));
+    assert!(!client.account_reader(account_id).status().await.unwrap().is_locked());
+}
+
+/// A batch with two transactions of one private account is saved as drafts. The network included
+/// the batch, so sync commits both and applies them to the account in order.
+#[tokio::test]
+async fn batch_drafts_commit_when_a_submission_with_unknown_outcome_landed() {
+    let (mut client, rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+    let account = client.account_reader(account_id);
+
+    rpc.lose_next_response(
+        RpcEndpoint::SubmitProvenBatch,
+        transport_error(RpcEndpoint::SubmitProvenBatch),
+    );
+    let mut batch = client.new_transaction_batch();
+    for amount in [TRANSFER_AMOUNT, TRANSFER_AMOUNT + 1] {
+        let request = pay_to_self(&mut client, account_id, faucet_id, amount);
+        Box::pin(client.push_to_batch(&mut batch, account_id, request)).await.unwrap();
+    }
+    Box::pin(client.submit_transaction_batch(batch)).await.unwrap_err();
+
+    let drafts = client.get_transactions(TransactionFilter::Uncommitted).await.unwrap();
+    assert_eq!(drafts.len(), 2);
+    assert!(drafts.iter().all(|transaction| transaction.status == TransactionStatus::Draft));
+    let commitment_before_batch = account.commitment().await.unwrap();
+    assert!(
+        drafts
+            .iter()
+            .all(|transaction| transaction.details.final_account_state != commitment_before_batch)
+    );
+
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+
+    for draft in &drafts {
+        assert!(is_committed(&client, draft.id).await);
+    }
+    let commitment = account.commitment().await.unwrap();
+    assert_ne!(commitment, commitment_before_batch);
+    assert!(
+        drafts
+            .iter()
+            .any(|transaction| transaction.details.final_account_state == commitment)
+    );
+    assert!(!account.status().await.unwrap().is_locked());
+}
+
+/// A transaction that the node rejects becomes stale. Its input note is free, and the account takes
+/// a new transaction.
+#[tokio::test]
+async fn rejected_draft_becomes_stale_and_releases_its_input_note() {
+    let (mut client, rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+
+    let note = client.mint_note(account_id, faucet_id, NoteType::Private).await.unwrap().1;
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+
+    rpc.fail_next_call(
+        RpcEndpoint::SubmitProvenTx,
+        submission_error(RpcEndpoint::SubmitProvenTx, GrpcError::InvalidArgument),
+    );
+    let request = TransactionRequestBuilder::new()
+        .build_consume_notes(vec![note.clone()])
+        .unwrap();
+    Box::pin(submit_without_funding(&mut client, account_id, request))
+        .await
+        .unwrap_err();
+
+    let transactions = client.get_transactions(TransactionFilter::Uncommitted).await.unwrap();
+    let [rejected] = transactions.as_slice() else {
+        panic!("expected one open transaction, got: {transactions:?}");
+    };
+    assert_eq!(rejected.status, TransactionStatus::Stale);
+    assert!(client.get_input_note(note.id()).await.unwrap().unwrap().is_committed());
+
+    let tx_id = client.consume_notes(account_id, std::slice::from_ref(&note)).await.unwrap();
+    rpc.prove_block();
+    client.sync_state().await.unwrap();
+    assert!(is_committed(&client, tx_id).await);
+}
+
+/// A draft that the network never includes becomes stale and then expires. The account never held
+/// its changes, so the account state does not change.
+#[tokio::test]
+async fn draft_that_never_lands_becomes_stale_and_expires() {
+    let (mut client, rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+    let account = client.account_reader(account_id);
+    let commitment_before_tx = account.commitment().await.unwrap();
+
+    let asset = FungibleAsset::new(faucet_id, TRANSFER_AMOUNT).unwrap();
+    let request = TransactionRequestBuilder::new()
+        .expiration_delta(u16::try_from(TX_DISCARD_DELTA).unwrap() + 10)
+        .build_pay_to_id(
+            PaymentNoteDescription::new(vec![Asset::from(asset)], account_id, account_id),
+            NoteType::Public,
+            client.rng(),
+        )
+        .unwrap();
+    rpc.fail_next_call(RpcEndpoint::SubmitProvenTx, transport_error(RpcEndpoint::SubmitProvenTx));
+    let err = Box::pin(submit_without_funding(&mut client, account_id, request))
+        .await
+        .unwrap_err();
+    let ClientError::SubmissionOutcomeUnknown { transaction, .. } = err else {
+        panic!("expected SubmissionOutcomeUnknown, got: {err:?}");
+    };
+    let tx_id = transaction.id();
+
+    rpc.advance_blocks(TX_DISCARD_DELTA + 1);
+    client.sync_state().await.unwrap();
+    assert_eq!(transaction_status(&client, tx_id).await, TransactionStatus::Stale);
+
+    rpc.advance_blocks(10);
+    client.sync_state().await.unwrap();
+    assert_eq!(
+        transaction_status(&client, tx_id).await,
+        TransactionStatus::Discarded(DiscardCause::Expired)
+    );
+    assert_eq!(account.commitment().await.unwrap(), commitment_before_tx);
+    assert!(!account.status().await.unwrap().is_locked());
+}
+
+/// A transaction that is already pending is not saved as a draft again. Its record and the account
+/// do not change.
+#[tokio::test]
+async fn pending_transaction_is_not_saved_as_a_draft_again() {
+    let (mut client, _rpc, account_id, faucet_id) =
+        client_with_funded_wallet(AccountType::Private).await;
+
+    let request = pay_to_self(&mut client, account_id, faucet_id, TRANSFER_AMOUNT);
+    let result = Box::pin(client.execute_transaction(account_id, request)).await.unwrap();
+    let proven = client.prove_transaction(&result).await.unwrap();
+    Box::pin(client.submit_and_apply_transaction(proven.clone(), &result))
+        .await
+        .unwrap();
+    let commitment = client.account_reader(account_id).commitment().await.unwrap();
+
+    let err = Box::pin(client.submit_and_apply_transaction(proven, &result))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::TransactionAlreadyTracked(_)), "got: {err:?}");
+    assert_eq!(transaction_status(&client, result.id()).await, TransactionStatus::Pending);
+    assert_eq!(client.account_reader(account_id).commitment().await.unwrap(), commitment);
+}
+
 #[tokio::test]
 async fn subsequent_discarded_transactions() {
     let (mut client, mock_rpc_api) = create_test_client().await;

@@ -31,13 +31,19 @@ use miden_client_core::store::{
     InputNoteCursor,
     InputNoteRecord,
     NoteFilter,
+    NoteUpdates,
     OutputNoteRecord,
     PartialBlockchainFilter,
     Store,
     TransactionFilter,
 };
-use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
-use miden_client_core::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
+use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate, TransactionUpdates};
+use miden_client_core::transaction::{
+    BatchStoreUpdate,
+    TransactionRecord,
+    TransactionStatus,
+    TransactionStoreUpdate,
+};
 use miden_client_proto as proto;
 use miden_protocol::account::{
     Account,
@@ -273,7 +279,32 @@ impl Store for SqliteStore {
         batch_update: BatchStoreUpdate,
     ) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| {
-            SqliteStore::apply_transaction_batch(conn, &batch_update)
+            SqliteStore::apply_transaction_batch(conn, &batch_update, &TransactionStatus::Pending)
+        })
+        .await
+    }
+
+    async fn insert_draft_transactions(
+        &self,
+        batch_update: BatchStoreUpdate,
+    ) -> Result<(), StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::apply_transaction_batch(conn, &batch_update, &TransactionStatus::Draft)
+        })
+        .await
+    }
+
+    async fn apply_transaction_updates(
+        &self,
+        transaction_updates: TransactionUpdates,
+        note_updates: NoteUpdates,
+    ) -> Result<(), StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::apply_transaction_updates_and_notes(
+                conn,
+                &transaction_updates,
+                &note_updates,
+            )
         })
         .await
     }

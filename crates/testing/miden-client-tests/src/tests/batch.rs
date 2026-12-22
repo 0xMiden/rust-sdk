@@ -20,6 +20,7 @@ use miden_client::transaction::{
     LocalTransactionProver,
     PaymentNoteDescription,
     TransactionRequestBuilder,
+    TransactionStatus,
     TransactionStoreUpdate,
 };
 use miden_protocol::account::{
@@ -847,23 +848,19 @@ async fn indeterminate_batch_submission_is_retryable_with_the_attached_payload()
     let ids: BTreeSet<_> = submission.transaction_ids().collect();
     assert_eq!(ids.len(), 2, "the payload must expose one distinct id per transaction");
 
-    // Nothing was recorded, so the payload is all the caller has left to work with.
-    assert!(client.get_transactions(TransactionFilter::All).await.unwrap().is_empty());
+    // The batch is saved as drafts, which the account does not hold.
+    let drafts = client.get_transactions(TransactionFilter::All).await.unwrap();
+    assert_eq!(drafts.len(), 2);
+    assert!(drafts.iter().all(|transaction| transaction.status == TransactionStatus::Draft));
 
     Box::pin(client.retry_proven_batch(&submission))
         .await
         .expect("the attached payload must be enough to submit again");
 
-    // A retry the node accepted records the batch, so the ids the payload handed over are the ones
-    // now in the store. Nothing else can write them: they have no record until this point.
-    let recorded: BTreeSet<_> = client
-        .get_transactions(TransactionFilter::All)
-        .await
-        .unwrap()
-        .iter()
-        .map(|tx| tx.id)
-        .collect();
-    assert_eq!(recorded, ids, "the retry must record exactly the payload's transactions");
+    // A retry that the node accepts makes the drafts pending.
+    let recorded = client.get_transactions(TransactionFilter::All).await.unwrap();
+    assert_eq!(recorded.iter().map(|tx| tx.id).collect::<BTreeSet<_>>(), ids);
+    assert!(recorded.iter().all(|tx| tx.status == TransactionStatus::Pending));
 
     // The retry seals again rather than resending the ciphertext the first attempt sent, which is
     // what lets it survive a rotation of the validator set's encryption key.

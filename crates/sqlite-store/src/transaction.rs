@@ -5,7 +5,8 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_client_core::store::{TransactionFilter, TransactionFilterQuery};
+use miden_client_core::store::{NoteUpdates, TransactionFilter, TransactionFilterQuery};
+use miden_client_core::sync::TransactionUpdates;
 use miden_client_core::transaction::{
     BatchStoreUpdate,
     TransactionDetails,
@@ -67,6 +68,10 @@ const INSERT_TRANSACTION_LOG_QUERY: &str = insert_sql!(
 pub(crate) const INSERT_TRANSACTION_SCRIPT_QUERY: &str =
     insert_sql!(transaction_scripts { script_root, script } | IGNORE);
 
+/// Condition of the partial index on the transactions that are not final: pending (0), stale (3)
+/// and draft (4).
+const OPEN_STATUS_CONDITION: &str = "tx.status_variant IN (0, 3, 4)";
+
 /// The column aliases match the names that [`SqliteStore::get_transactions`] reads.
 const TRANSACTIONS_BASE_QUERY: &str = "SELECT \
      tx.id AS id, \
@@ -86,14 +91,9 @@ fn transaction_filter_to_query(
     let query = match filter {
         TransactionFilter::All => (TRANSACTIONS_BASE_QUERY.to_string(), vec![]),
         // The condition matches the partial index, so that the query can use it.
-        TransactionFilter::Uncommitted => (
-            format!(
-                "{TRANSACTIONS_BASE_QUERY} WHERE tx.status_variant IN ({}, {})",
-                TransactionStatusVariant::Pending as u8,
-                TransactionStatusVariant::Stale as u8
-            ),
-            vec![],
-        ),
+        TransactionFilter::Uncommitted => {
+            (format!("{TRANSACTIONS_BASE_QUERY} WHERE {OPEN_STATUS_CONDITION}"), vec![])
+        },
         TransactionFilter::Ids(ids) => (
             format!("{TRANSACTIONS_BASE_QUERY} WHERE tx.id IN rarray(?)"),
             vec![Box::new(blob_array(ids.iter().map(TransactionId::as_bytes))) as Box<dyn ToSql>],
@@ -117,16 +117,15 @@ fn transaction_filter_to_query(
 /// filters by account, orders by creation time, and applies the limit in Rust after it decodes each
 /// row.
 fn transaction_query_to_sql(query: &TransactionFilterQuery) -> (String, Vec<Box<dyn ToSql>>) {
-    // The status is written into the SQL text and not bound, and a pending or stale filter repeats
-    // the condition of the partial index, so that the query can use that index.
+    // The status is written into the SQL text and not bound, and a filter on a status that is not
+    // final repeats the condition of the partial index, so that the query can use that index.
     let where_clause = match query.status {
-        Some(status @ (TransactionStatusVariant::Pending | TransactionStatusVariant::Stale)) => {
-            format!(
-                " WHERE tx.status_variant IN ({}, {}) AND tx.status_variant = {}",
-                TransactionStatusVariant::Pending as u8,
-                TransactionStatusVariant::Stale as u8,
-                status as u8
-            )
+        Some(
+            status @ (TransactionStatusVariant::Pending
+            | TransactionStatusVariant::Stale
+            | TransactionStatusVariant::Draft),
+        ) => {
+            format!(" WHERE {OPEN_STATUS_CONDITION} AND tx.status_variant = {}", status as u8)
         },
         Some(status) => format!(" WHERE tx.status_variant = {}", status as u8),
         None => String::new(),
@@ -256,11 +255,12 @@ impl SqliteStore {
     /// Applies a [`BatchStoreUpdate`] atomically inside a single [`rusqlite::Transaction`]. Either
     /// the whole update is persisted or nothing is.
     ///
-    /// Each transaction is inserted and its account patch applied in batch order. The merged note
-    /// updates and tags are applied once, after all the transactions.
+    /// Each transaction is inserted with `status` in batch order. The merged note updates and tags
+    /// are applied once, after all the transactions.
     pub(crate) fn apply_transaction_batch(
         conn: &mut Connection,
         batch_update: &BatchStoreUpdate,
+        status: &TransactionStatus,
     ) -> Result<(), StoreError> {
         with_write_tx(conn, |tx| {
             let mut forest = ScopedAccountForest::new(SqliteForestBackend::new(tx))?;
@@ -270,6 +270,7 @@ impl SqliteStore {
                     &mut forest,
                     executed_transaction,
                     batch_update.submission_height(),
+                    status.clone(),
                 )?;
             }
 
@@ -279,6 +280,19 @@ impl SqliteStore {
             }
 
             Ok(())
+        })
+    }
+
+    /// Writes transaction status changes and the note updates that follow from them.
+    pub(crate) fn apply_transaction_updates_and_notes(
+        conn: &mut Connection,
+        transaction_updates: &TransactionUpdates,
+        note_updates: &NoteUpdates,
+    ) -> Result<(), StoreError> {
+        with_write_tx(conn, |tx| {
+            let mut forest = ScopedAccountForest::new(SqliteForestBackend::new(tx))?;
+            Self::apply_transaction_updates(tx, &mut forest, transaction_updates)?;
+            apply_note_updates_tx(tx, note_updates)
         })
     }
 
@@ -294,6 +308,7 @@ impl SqliteStore {
             smt_forest,
             tx_update.executed_transaction(),
             tx_update.submission_height(),
+            TransactionStatus::Pending,
         )?;
 
         // Note Updates
@@ -307,8 +322,8 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Inserts the record of an executed transaction and applies its account patch within the
-    /// provided rusqlite transaction.
+    /// Inserts the record of an executed transaction with `status` within the provided rusqlite
+    /// transaction. Applies the account patch of the transaction, unless `status` is a draft.
     ///
     /// The storage-map-root pre-read is performed via the transaction so that each call sees writes
     /// made by prior calls within the same outer transaction.
@@ -317,7 +332,9 @@ impl SqliteStore {
         smt_forest: &mut ScopedAccountForest<'_, '_>,
         executed_transaction: &ExecutedTransaction,
         submission_height: BlockNumber,
+        status: TransactionStatus,
     ) -> Result<(), StoreError> {
+        let is_draft = status == TransactionStatus::Draft;
         let account_patch = executed_transaction.account_patch();
 
         // Build transaction record
@@ -345,7 +362,7 @@ impl SqliteStore {
             executed_transaction.id(),
             details,
             executed_transaction.tx_args().tx_script().cloned(),
-            TransactionStatus::Pending,
+            status,
         );
 
         // Insert transaction data
@@ -357,6 +374,10 @@ impl SqliteStore {
             executed_transaction.final_account(),
             account_patch,
         )?;
+
+        if is_draft {
+            return Ok(());
+        }
 
         // Account Data
         Self::apply_account_patch(

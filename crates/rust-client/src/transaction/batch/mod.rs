@@ -55,8 +55,8 @@
 //!
 //! A submission that comes back without a definite outcome raises
 //! [`BatchBuilderError::BatchSubmissionOutcomeUnknown`]. The node may or may not have accepted the
-//! batch and nothing was recorded locally, so the error carries a [`ProvenBatchSubmission`] to
-//! resend with [`Client::retry_proven_batch`].
+//! batch. Its transactions are saved as drafts, which a later sync commits if the batch landed. The
+//! error carries a [`ProvenBatchSubmission`] to resend with [`Client::retry_proven_batch`].
 //!
 //! Once the node accepts the batch, the local store still needs to be updated. If that step fails,
 //! the caller receives one of two errors that both carry the accepted `block_num`:
@@ -202,10 +202,8 @@ where
     /// That error is the only source of a [`ProvenBatchSubmission`]: the type has no public
     /// constructor, and assembling and proving a batch goes through [`BatchBuilder`].
     ///
-    /// A retry the node accepts records the batch the way the first send would have, so the
-    /// transactions reach the store no matter which attempt landed. A retry the node rejects
-    /// records nothing, and neither will a later sync: syncing updates records the client already
-    /// holds and never inserts missing ones.
+    /// A retry the node accepts makes the drafts of the batch pending. A retry the node rejects
+    /// leaves the drafts as they are, and a later sync commits them if the original landed.
     ///
     /// # Errors
     ///
@@ -388,9 +386,19 @@ where
             tx_inputs,
             tx_results: batch.tx_results,
         };
-        let block_num = self.send_and_apply_proven_batch(&submission).await?;
 
-        Ok(block_num)
+        // Save the batch as drafts before the first send, so that the transaction data is not lost
+        // if the submission has no definite outcome. A retry finds the drafts in the store.
+        self.save_draft_transactions(&submission.tx_results).await?;
+        match self.send_and_apply_proven_batch(&submission).await {
+            Ok(block_num) => Ok(block_num),
+            Err(err) => {
+                let transaction_ids: Vec<_> =
+                    submission.tx_results.iter().map(TransactionResult::id).collect();
+                self.release_rejected_drafts(&err, &transaction_ids).await;
+                Err(err)
+            },
+        }
     }
 
     /// Execute `req` against the in-memory state of `batch` for `account_id`, prove it using the

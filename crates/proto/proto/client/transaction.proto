@@ -36,12 +36,14 @@ message TransactionStatus {
   // The client assumes that the transaction does not commit. The transaction can still commit or
   // be discarded.
   message Stale {}
+  message Draft {}
 
   oneof status {
     Pending pending = 1;
     Committed committed = 2;
     Discarded discarded = 3;
     Stale stale = 4;
+    Draft draft = 5;
   }
 }
 

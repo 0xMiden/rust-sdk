@@ -12,8 +12,8 @@ use crate::transaction::{DiscardCause, TransactionRecord, TransactionStatus};
 
 /// Contains transaction changes to apply to the store.
 ///
-/// The tracker holds the pending and the stale transactions. Only a pending transaction is applied
-/// to its account.
+/// The tracker holds the transactions that are not final. Only a pending transaction is applied to
+/// its account.
 #[derive(Default)]
 pub struct TransactionUpdateTracker {
     /// Tracked transactions with their current status.
@@ -87,11 +87,11 @@ impl TransactionUpdateTracker {
         self.transactions.values_mut().filter(|tx| !tx.status.is_final())
     }
 
-    /// Returns a mutable reference to pending transactions in the tracker.
-    fn mutable_pending_transactions(&mut self) -> impl Iterator<Item = &mut TransactionRecord> {
+    /// Returns a mutable reference to the draft and the pending transactions in the tracker.
+    fn mutable_unconfirmed_transactions(&mut self) -> impl Iterator<Item = &mut TransactionRecord> {
         self.transactions
             .values_mut()
-            .filter(|tx| matches!(tx.status, TransactionStatus::Pending))
+            .filter(|tx| matches!(tx.status, TransactionStatus::Draft | TransactionStatus::Pending))
     }
 
     /// Returns the account ID that consumed the given nullifier in an external transaction, if
@@ -160,7 +160,8 @@ impl TransactionUpdateTracker {
     /// height of the client is updated. This may result in stale or expired transactions.
     ///
     /// An expired transaction is discarded. A transaction that stayed pending for more than
-    /// `tx_discard_delta` blocks becomes stale, because the network can still include it.
+    /// `tx_discard_delta` blocks as a draft or as pending becomes stale, because the network can
+    /// still include it.
     pub fn apply_sync_height_update(
         &mut self,
         new_sync_height: BlockNumber,
@@ -214,9 +215,9 @@ impl TransactionUpdateTracker {
         );
     }
 
-    /// Marks the transactions of `account_id` that were stale and committed in this sync for
-    /// re-application, if their account states form a chain that ends at `network_commitment`.
-    /// Returns `false` and marks nothing if there is no such chain.
+    /// Marks the transactions of `account_id` that were not applied to the account and committed in
+    /// this sync for re-application, if their account states form a chain that ends at
+    /// `network_commitment`. Returns `false` and marks nothing if there is no such chain.
     ///
     /// The store checks that the chain starts at the local account state.
     pub fn reapply_promoted_transactions(
@@ -228,7 +229,7 @@ impl TransactionUpdateTracker {
         let mut state = network_commitment;
         while let Some(promoted) = self.transactions.values().find(|transaction| {
             transaction.details.account_id == account_id
-                && self.initial_statuses.get(&transaction.id) == Some(&TransactionStatus::Stale)
+                && self.initial_statuses.get(&transaction.id) != Some(&TransactionStatus::Pending)
                 && matches!(transaction.status, TransactionStatus::Committed { .. })
                 && transaction.details.final_account_state == state
                 && transaction.details.init_account_state != state
@@ -241,6 +242,12 @@ impl TransactionUpdateTracker {
         let found = !chain.is_empty();
         self.reapplied.extend(chain);
         found
+    }
+
+    /// Marks the given draft and pending transactions as stale, with the ones that start from their
+    /// final account states.
+    pub fn mark_stale(&mut self, transaction_ids: &[TransactionId]) {
+        self.mark_stale_with_predicate(|transaction| transaction_ids.contains(&transaction.id));
     }
 
     /// Discards transactions that match the predicate and also applies the new invalid account
@@ -267,22 +274,22 @@ impl TransactionUpdateTracker {
         }
     }
 
-    /// Marks the pending transactions that match the predicate as stale, and the pending
-    /// transactions that start from their final account states.
+    /// Marks the draft and the pending transactions that match the predicate as stale, and the ones
+    /// that start from their final account states.
     fn mark_stale_with_predicate<F>(&mut self, predicate: F)
     where
         F: Fn(&TransactionRecord) -> bool,
     {
         let mut removed_account_states = vec![];
 
-        for transaction in self.mutable_pending_transactions() {
+        for transaction in self.mutable_unconfirmed_transactions() {
             if predicate(transaction) && transaction.mark_stale() {
                 removed_account_states.push(transaction.details.final_account_state);
             }
         }
 
         while let Some(state) = removed_account_states.pop() {
-            for transaction in self.mutable_pending_transactions() {
+            for transaction in self.mutable_unconfirmed_transactions() {
                 if transaction.details.init_account_state == state && transaction.mark_stale() {
                     removed_account_states.push(transaction.details.final_account_state);
                 }

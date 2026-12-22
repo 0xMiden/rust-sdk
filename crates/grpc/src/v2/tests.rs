@@ -52,10 +52,10 @@ use miden_protocol::testing::account_id::{
 use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
     TransactionId,
+    TransactionLogsCollection,
 };
 use miden_protocol::{Felt, Word};
 use miden_standards::note::StandardNote;
@@ -115,7 +115,7 @@ fn signed_block(block_num: u32) -> SignedBlock {
         Vec::new(),
         Vec::new(),
         vec![OrderedTransactionHeaders::new_unchecked(Vec::new())],
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).expect("no signatures is a valid set");

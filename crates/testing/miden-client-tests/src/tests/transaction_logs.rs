@@ -12,7 +12,6 @@ use miden_client::transaction::{
     LogTopic,
     TransactionId,
     TransactionLog,
-    TransactionLogDetails,
     TransactionLogs,
     TransactionLogsInfo,
     TransactionRequestBuilder,
@@ -22,6 +21,7 @@ use miden_protocol::account::{AccountBuilder, AccountComponent, AccountComponent
 use miden_standards::account::auth::Approver;
 use miden_standards::account::wallets::BasicWallet;
 use rand::Rng;
+use rstest::rstest;
 
 use super::create_test_client;
 
@@ -157,7 +157,7 @@ async fn store_records_empty_logs_for_a_transaction_without_logs() {
     assert!(logs.is_empty());
 
     let info = rpc_api.get_transaction_logs(account_id, transaction_id).await.unwrap().unwrap();
-    assert_eq!(info.log_details, TransactionLogDetails::Public(TransactionLogs::default()));
+    assert_eq!(info.logs, TransactionLogs::default());
 }
 
 #[tokio::test]
@@ -168,10 +168,13 @@ async fn untracked_transaction_has_no_stored_logs() {
     assert_eq!(logs, None);
 }
 
+#[rstest]
+#[case::public(AccountType::Public)]
+#[case::private(AccountType::Private)]
 #[tokio::test]
-async fn node_returns_the_logs_of_a_public_account() {
+async fn node_returns_the_logs_of_an_account(#[case] account_type: AccountType) {
     let (mut client, rpc_api) = Box::pin(create_test_client()).await;
-    let account_id = insert_log_account(&mut client, AccountType::Public).await;
+    let account_id = insert_log_account(&mut client, account_type).await;
 
     let transaction_id = submit_log_transaction(&mut client, &rpc_api, account_id).await;
 
@@ -185,26 +188,9 @@ async fn node_returns_the_logs_of_a_public_account() {
             account_id,
             block_num: committed_at,
             transaction_index: 0,
-            log_details: TransactionLogDetails::Public(expected_logs(account_id)),
+            logs: expected_logs(account_id),
         }
     );
-    assert_eq!(info.logs(), Some(&expected_logs(account_id)));
-    assert_eq!(info.logs_commitment(), expected_logs(account_id).commitment());
-}
-
-#[tokio::test]
-async fn node_returns_only_the_commitment_for_a_private_account() {
-    let (mut client, rpc_api) = Box::pin(create_test_client()).await;
-    let account_id = insert_log_account(&mut client, AccountType::Private).await;
-
-    let transaction_id = submit_log_transaction(&mut client, &rpc_api, account_id).await;
-
-    let info = rpc_api.get_transaction_logs(account_id, transaction_id).await.unwrap().unwrap();
-    let commitment = expected_logs(account_id).commitment();
-
-    assert_eq!(info.log_details, TransactionLogDetails::Private(commitment));
-    assert_eq!(info.logs(), None);
-    assert_eq!(info.logs_commitment(), commitment);
 }
 
 #[tokio::test]

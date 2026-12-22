@@ -123,7 +123,7 @@ pub fn seal_transaction_inputs<R: CryptoRng>(
 mod tests {
     use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
     use miden_protocol::crypto::ies::{SealedMessage, UnsealingKey};
-    use miden_protocol::transaction::TransactionCodePatch;
+    use miden_protocol::transaction::{TransactionCodePatch, TransactionCommitments};
     use miden_protocol::utils::serde::Deserializable;
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
@@ -141,14 +141,14 @@ mod tests {
     }
 
     fn tx_id(seed: u32) -> TransactionId {
-        TransactionId::new(
+        TransactionId::new(TransactionCommitments::new(
             Word::from([seed, 0, 0, 0]),
             Word::from([0, seed, 0, 0]),
             Word::from([0, 0, seed, 0]),
             Word::from([0, 0, 0, seed]),
             Word::empty(),
             TransactionCodePatch::default().commitment(),
-        )
+        ))
     }
 
     /// Generates a keypair standing in for the validator set's shared key: the public half becomes

@@ -110,6 +110,13 @@ pub struct TransactionDetails {
     pub creation_timestamp: u64,
 }
 
+impl TransactionDetails {
+    /// Returns `true` if the transaction changes the state of its account.
+    pub fn changes_account(&self) -> bool {
+        self.init_account_state != self.final_account_state
+    }
+}
+
 /// Represents the cause of the discarded transaction.
 ///
 /// Each cause is a fact that makes the commit of the transaction impossible.

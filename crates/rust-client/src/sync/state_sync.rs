@@ -448,7 +448,7 @@ impl StateSync {
             advance,
             mut note_updates,
             mut transaction_updates,
-            mut account_updates,
+            account_updates,
             code_registry_update,
             ..
         } = chain_sync_data;
@@ -459,16 +459,8 @@ impl StateSync {
             note_updates.apply_transaction_discarded(transaction.id)?;
         }
 
-        // Do not lock a private account if transactions that were stale and committed in this sync
-        // explain its network state. The nullifier check can still discard transactions, so this
-        // runs after it.
-        account_updates.retain_private_mismatches(|account_id, network_commitment| {
-            !transaction_updates.reapply_promoted_transactions(account_id, network_commitment)
-        });
-
-        // The node state of a public account can replace the local state only after the discarded
-        // transactions are known.
-        account_updates.resolve_public_updates(&transaction_updates);
+        // The nullifier check can still discard transactions, so this runs after it.
+        let account_updates = account_updates.into_account_updates(&mut transaction_updates);
 
         let mut partial_blockchain_updates = PartialBlockchainUpdates::default();
 
@@ -488,7 +480,7 @@ impl StateSync {
                 partial_blockchain_updates,
                 note_updates.into_note_updates(),
                 transaction_updates.into_transaction_updates(),
-                account_updates.into_account_updates(),
+                account_updates,
                 None,
             );
             return Ok(with_code_registry_update(update, code_registry_update));
@@ -523,7 +515,7 @@ impl StateSync {
             partial_blockchain_updates,
             note_updates.into_note_updates(),
             transaction_updates.into_transaction_updates(),
-            account_updates.into_account_updates(),
+            account_updates,
             protocol_config,
         );
         Ok(with_code_registry_update(update, code_registry_update))
@@ -1119,7 +1111,7 @@ impl StateSync {
 
         for (header, commitment) in diverging_private_accounts.into_iter().zip(proven_commitments) {
             if let Some(commitment) = commitment {
-                account_updates.apply_private_account_commitment(header.id(), commitment);
+                account_updates.add_private_commitment(header.clone(), commitment);
             }
         }
 
@@ -1228,7 +1220,7 @@ impl StateSync {
             if node_state.nonce() == local_header.nonce() {
                 superseded_states.push(local_header.to_commitment());
             }
-            account_updates.add_public_node_state(node_state, (*local_header).clone());
+            account_updates.add_public_state((*local_header).clone(), node_state);
         }
 
         Ok(superseded_states)
@@ -1873,9 +1865,11 @@ mod tests {
             .await
             .unwrap();
 
-        account_updates.resolve_public_updates(&TransactionUpdateTracker::default());
         assert!(
-            account_updates.into_account_updates().updated_public_accounts().is_empty(),
+            account_updates
+                .into_account_updates(&mut TransactionUpdateTracker::default())
+                .updated_public_accounts()
+                .is_empty(),
             "public account sync should ignore node snapshots that are older than local"
         );
         assert!(
@@ -1918,8 +1912,8 @@ mod tests {
         );
 
         // The node state replaces the local state.
-        account_updates.resolve_public_updates(&TransactionUpdateTracker::default());
-        let account_updates = account_updates.into_account_updates();
+        let account_updates =
+            account_updates.into_account_updates(&mut TransactionUpdateTracker::default());
         let [PublicAccountUpdate::Full(updated_account)] =
             account_updates.updated_public_accounts()
         else {
@@ -2181,9 +2175,11 @@ mod tests {
             .unwrap();
 
         assert!(superseded.is_empty(), "the transaction must not be superseded");
-        account_updates.resolve_public_updates(&TransactionUpdateTracker::default());
         assert!(
-            account_updates.into_account_updates().updated_public_accounts().is_empty(),
+            account_updates
+                .into_account_updates(&mut TransactionUpdateTracker::default())
+                .updated_public_accounts()
+                .is_empty(),
             "the target state must not overwrite the local account"
         );
     }

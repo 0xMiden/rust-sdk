@@ -166,11 +166,7 @@ CREATE INDEX idx_transactions_open ON transactions(status_variant) WHERE status_
 -- Account change of each pending or stale transaction, to apply again if a stale one commits.
 CREATE TABLE transaction_account_updates (
     transaction_id BLOB NOT NULL,                    -- ID of the transaction that makes the change
-    account_id BLOB NOT NULL,                        -- ID of the account that the transaction changes
-    nonce INTEGER NOT NULL,                          -- Account nonce after the transaction
-    vault_root BLOB NOT NULL,                        -- Vault root after the transaction
-    storage_commitment BLOB NOT NULL,                -- Storage commitment after the transaction
-    code_commitment BLOB NOT NULL,                   -- Code commitment after the transaction
+    account_header BLOB NOT NULL,                    -- Serialized account header after the transaction
     account_patch BLOB NOT NULL,                     -- Serialized account patch of the transaction
     FOREIGN KEY (transaction_id) REFERENCES transactions(id),
     PRIMARY KEY (transaction_id)

@@ -33,16 +33,7 @@ use super::note::apply_note_updates_tx;
 use super::sync::add_note_tag_tx;
 use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::sql_error::SqlResultExt;
-use crate::{
-    blob_array,
-    column_value_as_u64,
-    insert_sql,
-    proto,
-    subst,
-    u64_to_value,
-    with_write_tx,
-    word_from_blob,
-};
+use crate::{blob_array, insert_sql, proto, subst, u64_to_value, with_write_tx, word_from_blob};
 
 pub(crate) const UPSERT_TRANSACTION_QUERY: &str = insert_sql!(
     transactions {
@@ -117,17 +108,7 @@ fn transaction_filter_to_query(
 /// filters by account, orders by creation time, and applies the limit in Rust after it decodes each
 /// row.
 fn transaction_query_to_sql(query: &TransactionFilterQuery) -> (String, Vec<Box<dyn ToSql>>) {
-    // The status is written into the SQL text and not bound, and a pending or stale filter repeats
-    // the condition of the partial index, so that the query can use that index.
     let where_clause = match query.status {
-        Some(status @ (TransactionStatusVariant::Pending | TransactionStatusVariant::Stale)) => {
-            format!(
-                " WHERE tx.status_variant IN ({}, {}) AND tx.status_variant = {}",
-                TransactionStatusVariant::Pending as u8,
-                TransactionStatusVariant::Stale as u8,
-                status as u8
-            )
-        },
         Some(status) => format!(" WHERE tx.status_variant = {}", status as u8),
         None => String::new(),
     };
@@ -402,11 +383,7 @@ pub(crate) fn upsert_transaction_record(
 const INSERT_TRANSACTION_ACCOUNT_UPDATE_QUERY: &str = insert_sql!(
     transaction_account_updates {
         transaction_id,
-        account_id,
-        nonce,
-        vault_root,
-        storage_commitment,
-        code_commitment,
+        account_header,
         account_patch
     } | REPLACE
 );
@@ -423,11 +400,7 @@ fn insert_transaction_account_update(
         INSERT_TRANSACTION_ACCOUNT_UPDATE_QUERY,
         params![
             transaction_id.as_bytes(),
-            final_account_state.id().to_bytes(),
-            u64_to_value(final_account_state.nonce().as_canonical_u64()),
-            final_account_state.vault_root().as_bytes(),
-            final_account_state.storage_commitment().as_bytes(),
-            final_account_state.code_commitment().as_bytes(),
+            proto::encode(final_account_state),
             account_patch.to_bytes(),
         ],
     )
@@ -441,46 +414,20 @@ pub(crate) fn get_transaction_account_update(
     tx: &Transaction<'_>,
     transaction_id: TransactionId,
 ) -> Result<Option<(AccountHeader, AccountPatch)>, StoreError> {
-    const QUERY: &str = "SELECT account_id, nonce, vault_root, storage_commitment,                          code_commitment, account_patch                          FROM transaction_account_updates WHERE transaction_id = ?";
+    const QUERY: &str = "SELECT account_header, account_patch FROM transaction_account_updates WHERE transaction_id = ?";
 
-    let row = tx
-        .query_row(QUERY, params![transaction_id.as_bytes()], |row| {
-            let account_id: Vec<u8> = row.get(0)?;
-            let nonce = column_value_as_u64(row, 1)?;
-            let vault_root: Vec<u8> = row.get(2)?;
-            let storage_commitment: Vec<u8> = row.get(3)?;
-            let code_commitment: Vec<u8> = row.get(4)?;
-            let account_patch: Vec<u8> = row.get(5)?;
-            Ok((
-                account_id,
-                nonce,
-                vault_root,
-                storage_commitment,
-                code_commitment,
-                account_patch,
-            ))
-        })
+    let row: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(QUERY, params![transaction_id.as_bytes()], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()
         .into_store_error()?;
 
-    let Some((account_id, nonce, vault_root, storage_commitment, code_commitment, account_patch)) =
-        row
-    else {
-        return Ok(None);
-    };
-
-    let nonce = Felt::try_from(nonce).map_err(|err| {
-        StoreError::ParsingError(format!("stored nonce is not a valid Felt: {err}"))
-    })?;
-    let final_account_state = AccountHeader::new(
-        AccountId::read_from_bytes(&account_id)?,
-        nonce,
-        word_from_blob(&vault_root)?,
-        word_from_blob(&storage_commitment)?,
-        word_from_blob(&code_commitment)?,
-    );
-
-    Ok(Some((final_account_state, AccountPatch::read_from_bytes(&account_patch)?)))
+    row.map(|(account_header, account_patch)| {
+        Ok((
+            proto::decode_unchecked(&account_header)?,
+            AccountPatch::read_from_bytes(&account_patch)?,
+        ))
+    })
+    .transpose()
 }
 
 /// Removes the saved account changes of the given transactions.
@@ -598,7 +545,6 @@ mod tests {
         SqliteStore,
         insert_transaction_logs,
         transaction_filter_to_query,
-        transaction_query_to_sql,
         upsert_transaction_record,
     };
     use crate::db_management::migration::SqliteMigrator;
@@ -784,30 +730,18 @@ mod tests {
     }
 
     #[test]
-    fn transactions_that_are_not_final_are_served_by_the_open_transactions_index() {
+    fn uncommitted_is_served_by_the_open_transactions_index() {
         let conn = create_test_connection(&[]);
 
-        let uncommitted = transaction_filter_to_query(&TransactionFilter::Uncommitted).unwrap().0;
-        let pending = transaction_query_to_sql(&TransactionFilterQuery {
-            status: Some(TransactionStatusVariant::Pending),
-            ..Default::default()
-        })
-        .0;
-        let stale = transaction_query_to_sql(&TransactionFilterQuery {
-            status: Some(TransactionStatusVariant::Stale),
-            ..Default::default()
-        })
-        .0;
+        let (query, _) = transaction_filter_to_query(&TransactionFilter::Uncommitted).unwrap();
+        let plan = query_plan(&conn, &query).join("\n");
 
         // Every entry of the partial index is a pending or a stale transaction, so the search never
         // touches a committed or discarded row.
-        for query in [uncommitted, pending, stale] {
-            let plan = query_plan(&conn, &query).join("\n");
-            assert!(
-                plan.contains("SEARCH tx USING INDEX idx_transactions_open (status_variant=?)"),
-                "transactions that are not final must be read from the partial index: {plan}"
-            );
-        }
+        assert!(
+            plan.contains("SEARCH tx USING INDEX idx_transactions_open (status_variant=?)"),
+            "transactions that are not final must be read from the partial index: {plan}"
+        );
     }
 
     #[test]

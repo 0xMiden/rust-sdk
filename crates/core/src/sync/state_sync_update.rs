@@ -1,4 +1,4 @@
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -254,51 +254,29 @@ pub struct TransactionUpdates {
 }
 
 impl TransactionUpdates {
-    /// Collects the records that changed status in this sync. Each item is a record and the status
-    /// that it had when the sync started.
-    pub fn new(records: impl IntoIterator<Item = (TransactionRecord, TransactionStatus)>) -> Self {
+    /// Collects the records that the store must write. Pending records need no store write.
+    pub fn new(records: impl IntoIterator<Item = TransactionRecord>) -> Self {
         let mut updates = Self::default();
-        for (record, initial_status) in records {
-            if record.status == initial_status {
-                continue;
-            }
-
-            // A transaction that does not change the account leaves nothing to undo.
-            let was_applied = initial_status == TransactionStatus::Pending
-                && record.details.init_account_state != record.details.final_account_state;
-            let account_state = (record.details.account_id, record.details.final_account_state);
-
+        for record in records {
             match record.status {
                 TransactionStatus::Committed { .. } => updates.committed.push(record),
-                TransactionStatus::Discarded(_) => {
-                    if was_applied {
-                        updates.undone_account_states.push(account_state);
-                    }
-                    updates.discarded.push(record);
-                },
-                TransactionStatus::Stale => {
-                    if was_applied {
-                        updates.undone_account_states.push(account_state);
-                    }
-                    updates.stale.push(record);
-                },
+                TransactionStatus::Discarded(_) => updates.discarded.push(record),
+                TransactionStatus::Stale => updates.stale.push(record),
                 TransactionStatus::Pending => {},
             }
         }
         updates
     }
 
-    /// Removes the account states that the chain included from the states to undo. Two transactions
-    /// can have the same final state, so the state of a discarded transaction can be valid.
+    /// Sets the account states that the store must undo, and the committed transactions whose
+    /// account change it must then apply again, in order.
     #[must_use]
-    pub fn without_undo_of(mut self, included_states: &BTreeSet<(AccountId, Word)>) -> Self {
-        self.undone_account_states.retain(|state| !included_states.contains(state));
-        self
-    }
-
-    /// Sets the committed transactions whose account change the store must apply again, in order.
-    #[must_use]
-    pub fn with_reapplied_transactions(mut self, reapplied: Vec<TransactionId>) -> Self {
+    pub fn with_account_changes(
+        mut self,
+        undone_account_states: Vec<(AccountId, Word)>,
+        reapplied: Vec<TransactionId>,
+    ) -> Self {
+        self.undone_account_states = undone_account_states;
         self.reapplied = reapplied;
         self
     }

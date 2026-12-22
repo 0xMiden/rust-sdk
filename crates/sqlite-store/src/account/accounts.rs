@@ -983,9 +983,16 @@ impl SqliteStore {
         let account_id = transaction.details.account_id;
         let stored = Self::require_latest_account_header(tx, account_id)?;
 
+        // The initial state of the first transaction of an account is the empty word.
+        let stored_state = if stored.header.nonce().as_canonical_u64() == 0 {
+            Word::empty()
+        } else {
+            stored.header.to_commitment()
+        };
+
         let saved_update = get_transaction_account_update(tx, transaction.id)?;
-        let Some((final_account_state, account_patch)) = saved_update
-            .filter(|_| stored.header.to_commitment() == transaction.details.init_account_state)
+        let Some((final_account_state, account_patch)) =
+            saved_update.filter(|_| stored_state == transaction.details.init_account_state)
         else {
             return Self::lock_account_on_unexpected_commitment(
                 tx,

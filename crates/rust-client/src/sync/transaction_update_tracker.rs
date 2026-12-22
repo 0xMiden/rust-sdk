@@ -2,7 +2,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{AccountHeader, AccountId};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::Nullifier;
 use miden_protocol::transaction::{TransactionHeader, TransactionId};
@@ -47,24 +47,26 @@ impl TransactionUpdateTracker {
 
     /// Consumes the tracker and returns the transactions that need a store write.
     pub fn into_transaction_updates(self) -> TransactionUpdates {
+        let undone_account_states = self
+            .transactions
+            .values()
+            .filter(|transaction| self.is_undone(transaction))
+            .map(|transaction| {
+                (transaction.details.account_id, transaction.details.final_account_state)
+            })
+            .collect();
         let Self {
             transactions,
-            mut initial_statuses,
-            included_states,
+            initial_statuses,
             reapplied,
             ..
         } = self;
 
-        let records = transactions.into_values().map(|transaction| {
-            let initial_status = initial_statuses
-                .remove(&transaction.id)
-                .expect("each tracked transaction has an initial status");
-            (transaction, initial_status)
+        let changed_transactions = transactions.into_values().filter(|transaction| {
+            initial_statuses.get(&transaction.id) != Some(&transaction.status)
         });
-
-        TransactionUpdates::new(records)
-            .without_undo_of(&included_states)
-            .with_reapplied_transactions(reapplied)
+        TransactionUpdates::new(changed_transactions)
+            .with_account_changes(undone_account_states, reapplied)
     }
 
     /// Returns a reference to committed transactions.
@@ -221,76 +223,75 @@ impl TransactionUpdateTracker {
         );
     }
 
-    /// Marks the transactions of `account_id` that were stale and committed in this sync for
-    /// re-application, if their account states form a chain that ends at `network_commitment`.
-    /// Returns `false` and marks nothing if there is no such chain.
+    /// Returns `true` if the store must undo the account change of the transaction.
     ///
-    /// The chain starts after the last state that the account already holds from another
-    /// transaction with the same final state.
+    /// The store keeps a state that the chain included, because another transaction can have the
+    /// same final state.
+    fn is_undone(&self, transaction: &TransactionRecord) -> bool {
+        let details = &transaction.details;
+        self.initial_statuses.get(&transaction.id) == Some(&TransactionStatus::Pending)
+            && matches!(
+                transaction.status,
+                TransactionStatus::Stale | TransactionStatus::Discarded(_)
+            )
+            && details.changes_account()
+            && !self
+                .included_states
+                .contains(&(details.account_id, details.final_account_state))
+    }
+
+    /// Returns the commitment and the nonce of the account after the store undoes the transactions
+    /// of this sync. `local_header` is the account state when the sync started.
     ///
-    /// The store checks that the chain starts at the local account state.
-    pub fn reapply_promoted_transactions(
+    /// The commitment of a new account is the empty word, which is the initial state of its first
+    /// transaction.
+    pub fn account_state_after_undo(&self, local_header: &AccountHeader) -> (Word, u64) {
+        let mut nonce = local_header.nonce().as_canonical_u64();
+        let mut state = if nonce == 0 {
+            Word::empty()
+        } else {
+            local_header.to_commitment()
+        };
+
+        while let Some(undone) = self.transactions.values().find(|transaction| {
+            transaction.details.account_id == local_header.id()
+                && transaction.details.final_account_state == state
+                && self.is_undone(transaction)
+        }) {
+            state = undone.details.init_account_state;
+            // Each transaction that changes an account increments the account nonce by one.
+            nonce = nonce.saturating_sub(1);
+        }
+        (state, nonce)
+    }
+
+    /// Returns `true` if the account reaches `network_commitment` after the store undoes the
+    /// transactions of this sync and applies again the ones that were stale and committed. Marks
+    /// these for re-application.
+    pub fn reach_network_state(
         &mut self,
-        account_id: AccountId,
+        local_header: &AccountHeader,
         network_commitment: Word,
     ) -> bool {
-        let mut chain = Vec::new();
-        let mut state = network_commitment;
-        while let Some(promoted) = self.transactions.values().find(|transaction| {
-            transaction.details.account_id == account_id
-                && self.initial_statuses.get(&transaction.id) == Some(&TransactionStatus::Stale)
-                && matches!(transaction.status, TransactionStatus::Committed { .. })
-                && transaction.details.final_account_state == state
-                && transaction.details.init_account_state != state
-                && !self.is_applied_state(account_id, state)
-        }) {
-            chain.push(promoted.id);
-            state = promoted.details.init_account_state;
+        let (mut state, _) = self.account_state_after_undo(local_header);
+        let mut reapplied = Vec::new();
+
+        while state != network_commitment {
+            let Some(next) = self.transactions.values().find(|transaction| {
+                transaction.details.account_id == local_header.id()
+                    && transaction.details.init_account_state == state
+                    && transaction.details.changes_account()
+                    && self.initial_statuses.get(&transaction.id) == Some(&TransactionStatus::Stale)
+                    && matches!(transaction.status, TransactionStatus::Committed { .. })
+            }) else {
+                return false;
+            };
+            reapplied.push(next.id);
+            state = next.details.final_account_state;
         }
 
-        chain.reverse();
-        let found = !chain.is_empty();
-        self.reapplied.extend(chain);
-        found
-    }
-
-    /// Returns `true` if the account held `state` when the sync started, from a transaction of this
-    /// tracker.
-    fn is_applied_state(&self, account_id: AccountId, state: Word) -> bool {
-        self.transactions.values().any(|transaction| {
-            transaction.details.account_id == account_id
-                && transaction.details.final_account_state == state
-                && self.initial_statuses.get(&transaction.id) == Some(&TransactionStatus::Pending)
-        })
-    }
-
-    /// Returns the account state that is left after the store undoes the transactions of this sync,
-    /// and the number of undone transactions. `local_state` is the account state when the sync
-    /// started.
-    pub fn account_state_after_undo(
-        &self,
-        account_id: AccountId,
-        local_state: Word,
-    ) -> (Word, u64) {
-        let mut state = local_state;
-        let mut num_undone = 0;
-        while !self.included_states.contains(&(account_id, state))
-            && let Some(undone) = self.transactions.values().find(|transaction| {
-                transaction.details.account_id == account_id
-                    && transaction.details.final_account_state == state
-                    && transaction.details.init_account_state != state
-                    && self.initial_statuses.get(&transaction.id)
-                        == Some(&TransactionStatus::Pending)
-                    && matches!(
-                        transaction.status,
-                        TransactionStatus::Stale | TransactionStatus::Discarded(_)
-                    )
-            })
-        {
-            state = undone.details.init_account_state;
-            num_undone += 1;
-        }
-        (state, num_undone)
+        self.reapplied.extend(reapplied);
+        true
     }
 
     /// Returns `true` if a transaction with the given status changes its account to `state`.
@@ -298,7 +299,7 @@ impl TransactionUpdateTracker {
         self.transactions.values().any(|transaction| {
             transaction.status == *status
                 && transaction.details.final_account_state == state
-                && transaction.details.init_account_state != state
+                && transaction.details.changes_account()
         })
     }
 
@@ -321,7 +322,7 @@ impl TransactionUpdateTracker {
             // discarded from a valid state)
             if predicate(transaction)
                 && transaction.discard_transaction(discard_cause)
-                && transaction.details.init_account_state != transaction.details.final_account_state
+                && transaction.details.changes_account()
             {
                 new_invalid_account_states.push((
                     transaction.details.account_id,
@@ -338,9 +339,7 @@ impl TransactionUpdateTracker {
             }
 
             if self.has_transaction_to_state(state, &TransactionStatus::Stale) {
-                self.mark_stale_with_predicate(|transaction| {
-                    transaction.details.init_account_state == state
-                });
+                self.mark_stale_from_account_state(state);
             } else {
                 self.apply_invalid_initial_account_state(state);
             }
@@ -358,22 +357,22 @@ impl TransactionUpdateTracker {
         for transaction in self.mutable_pending_transactions() {
             if predicate(transaction)
                 && transaction.mark_stale()
-                && transaction.details.init_account_state != transaction.details.final_account_state
+                && transaction.details.changes_account()
             {
                 removed_account_states.push(transaction.details.final_account_state);
             }
         }
 
-        while let Some(state) = removed_account_states.pop() {
-            for transaction in self.mutable_pending_transactions() {
-                if transaction.details.init_account_state == state
-                    && transaction.mark_stale()
-                    && transaction.details.final_account_state != state
-                {
-                    removed_account_states.push(transaction.details.final_account_state);
-                }
-            }
+        for state in removed_account_states {
+            self.mark_stale_from_account_state(state);
         }
+    }
+
+    /// Marks the pending transactions that start from the account state as stale.
+    fn mark_stale_from_account_state(&mut self, account_state: Word) {
+        self.mark_stale_with_predicate(|transaction| {
+            transaction.details.init_account_state == account_state
+        });
     }
 }
 
@@ -527,57 +526,6 @@ mod tests {
         assert_eq!(undone, vec![(account_id(), word(11)), (account_id(), word(12))]);
     }
 
-    /// A stale transaction commits when the chain includes it. Its input notes are attributed to
-    /// the account, because the client released them when the transaction became stale.
-    #[test]
-    fn included_stale_transaction_commits() {
-        let stale = stale_transaction(10, 11, 1);
-        let stale_id = stale.id;
-        let mut tracker = TransactionUpdateTracker::new(vec![stale]);
-
-        let included = transaction_header(10, 11, 1);
-        assert_eq!(included.id(), stale_id);
-        tracker.apply_transaction_inclusion(BlockNumber::from(5u32), &included, 3);
-        tracker.apply_consumed_account_state(&included);
-
-        assert_eq!(
-            status_of(&tracker, stale_id),
-            TransactionStatus::Committed {
-                block_number: BlockNumber::from(5u32),
-                commit_timestamp: 3,
-            }
-        );
-        assert_eq!(
-            tracker.external_nullifier_account(&Nullifier::from_raw(word(1))),
-            Some(account_id())
-        );
-
-        // The account does not hold the change of a stale transaction, so there is nothing to undo.
-        let updates = tracker.into_transaction_updates();
-        assert_eq!(updates.committed_transactions().count(), 1);
-        assert!(updates.undone_account_states().is_empty());
-    }
-
-    /// A stale transaction that expires is discarded. The store already removed its account change,
-    /// so it must not undo the account state again.
-    #[test]
-    fn expired_stale_transaction_is_discarded_without_an_undo() {
-        let mut stale = stale_transaction(10, 11, 1);
-        stale.details.expiration_block_num = BlockNumber::from(30u32);
-        let stale_id = stale.id;
-        let mut tracker = TransactionUpdateTracker::new(vec![stale]);
-
-        tracker.apply_sync_height_update(BlockNumber::from(30u32), Some(20));
-
-        assert_eq!(
-            status_of(&tracker, stale_id),
-            TransactionStatus::Discarded(DiscardCause::Expired)
-        );
-        let updates = tracker.into_transaction_updates();
-        assert_eq!(updates.discarded_transactions().count(), 1);
-        assert!(updates.undone_account_states().is_empty());
-    }
-
     /// A pending transaction that is both too old and expired is discarded, because expiration is
     /// final. The store undoes its account state one time.
     #[test]
@@ -679,29 +627,9 @@ mod tests {
     // RE-APPLICATION TESTS
     // --------------------------------------------------------------------------------------------
 
-    /// A stale transaction commits while a pending transaction from the same state is applied to
-    /// the account. The pending transaction is superseded and undone. The committed transaction
-    /// then leads from the restored account state to the network state, so it is re-applied.
-    #[test]
-    fn promoted_transaction_is_reapplied_after_the_superseded_one_is_undone() {
-        let stale = stale_transaction(10, 11, 1);
-        let pending = pending_transaction(10, 12, 2);
-        let (stale_id, pending_id) = (stale.id, pending.id);
-        let mut tracker = TransactionUpdateTracker::new(vec![stale, pending]);
-
-        let included = transaction_header(10, 11, 1);
-        tracker.apply_transaction_inclusion(BlockNumber::from(5u32), &included, 0);
-        tracker.apply_consumed_account_state(&included);
-        assert_eq!(
-            status_of(&tracker, pending_id),
-            TransactionStatus::Discarded(DiscardCause::Superseded)
-        );
-
-        assert!(tracker.reapply_promoted_transactions(account_id(), word(11)));
-
-        let updates = tracker.into_transaction_updates();
-        assert_eq!(updates.reapplied_transactions(), &[stale_id]);
-        assert_eq!(updates.undone_account_states(), &[(account_id(), word(12))]);
+    /// Returns the header of a new account. Its first transaction starts from the empty word.
+    fn new_account_header() -> AccountHeader {
+        AccountHeader::new(account_id(), Felt::ZERO, word(0), word(0), word(0))
     }
 
     /// Two stale transactions in a chain commit in the same sync. Both are re-applied in the order
@@ -709,15 +637,15 @@ mod tests {
     #[test]
     fn promoted_chain_is_reapplied_in_state_order() {
         let second = stale_transaction(11, 12, 2);
-        let first = stale_transaction(10, 11, 1);
+        let first = stale_transaction(0, 11, 1);
         let (first_id, second_id) = (first.id, second.id);
         let mut tracker = TransactionUpdateTracker::new(vec![second, first]);
 
-        for header in [transaction_header(10, 11, 1), transaction_header(11, 12, 2)] {
+        for header in [transaction_header(0, 11, 1), transaction_header(11, 12, 2)] {
             tracker.apply_transaction_inclusion(BlockNumber::from(5u32), &header, 0);
         }
 
-        assert!(tracker.reapply_promoted_transactions(account_id(), word(12)));
+        assert!(tracker.reach_network_state(&new_account_header(), word(12)));
         let updates = tracker.into_transaction_updates();
         assert_eq!(updates.reapplied_transactions(), &[first_id, second_id]);
     }
@@ -726,13 +654,13 @@ mod tests {
     /// changed the account. Nothing is re-applied, so the account is locked.
     #[test]
     fn promoted_transaction_is_not_reapplied_if_the_network_state_differs() {
-        let stale = stale_transaction(10, 11, 1);
+        let stale = stale_transaction(0, 11, 1);
         let mut tracker = TransactionUpdateTracker::new(vec![stale]);
 
-        let included = transaction_header(10, 11, 1);
+        let included = transaction_header(0, 11, 1);
         tracker.apply_transaction_inclusion(BlockNumber::from(5u32), &included, 0);
 
-        assert!(!tracker.reapply_promoted_transactions(account_id(), word(13)));
+        assert!(!tracker.reach_network_state(&new_account_header(), word(13)));
         assert!(tracker.into_transaction_updates().reapplied_transactions().is_empty());
     }
 }

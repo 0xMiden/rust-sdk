@@ -152,6 +152,7 @@ mod batch;
 mod code_upgrade;
 mod fees;
 mod foreign_vault;
+mod guarded;
 mod rpc;
 pub mod store;
 mod transaction;
@@ -714,6 +715,8 @@ async fn sync_persists_auth_nodes_for_skipped_blocks() {
                 input_notes: vec![],
                 output_notes: vec![],
                 uncommitted_transactions: vec![],
+                guarded_transactions: vec![],
+                fee_asset_id: rpc_api.protocol_config().fee_asset_id(),
             },
         )
         .await
@@ -802,6 +805,8 @@ async fn sync_state_no_redundant_get_account_calls() {
         input_notes: vec![],
         output_notes: vec![],
         uncommitted_transactions: vec![],
+        guarded_transactions: vec![],
+        fee_asset_id: rpc_api.protocol_config().fee_asset_id(),
     };
     let state_sync_update = state_sync.sync_state(&genesis, &mut partial_mmr, input).await.unwrap();
 

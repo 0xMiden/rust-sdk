@@ -250,12 +250,14 @@ async fn fee_charging_client_with_auth_and_rpc(
     auth: impl Into<AccountComponent>,
     key: AuthSecretKey,
 ) -> (TestClient, Arc<MockRpcApi>, Account) {
-    fee_charging_client_with_balance(auth, key, FEE_ASSET_BALANCE).await
+    fee_charging_client_with_balance(auth, key, AccountType::Public, FEE_ASSET_BALANCE, &[]).await
 }
 
 /// Builds a fee-charging chain and a client whose `AuthMultisig` account holds `balance` of the fee
 /// asset.
-async fn multisig_client_with_fee_balance(balance: u64) -> (TestClient, Arc<MockRpcApi>, Account) {
+pub(super) async fn multisig_client_with_fee_balance(
+    balance: u64,
+) -> (TestClient, Arc<MockRpcApi>, Account) {
     let key = AuthSecretKey::new_falcon512_eidos();
     let approvers = ApproverSet::new(
         vec![Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Eidos)],
@@ -264,18 +266,44 @@ async fn multisig_client_with_fee_balance(balance: u64) -> (TestClient, Arc<Mock
     .unwrap();
     let auth = AuthMultisig::new(AuthMultisigConfig::new(approvers)).unwrap();
 
-    Box::pin(fee_charging_client_with_balance(auth, key, balance)).await
+    Box::pin(fee_charging_client_with_balance(auth, key, AccountType::Public, balance, &[])).await
+}
+
+/// Builds a fee-charging chain with `other_accounts`, and a client whose private `AuthMultisig`
+/// account holds `balance` of the fee asset.
+pub(super) async fn private_multisig_client_with_fee_balance(
+    balance: u64,
+    other_accounts: &[Account],
+) -> (TestClient, Arc<MockRpcApi>, Account) {
+    let key = AuthSecretKey::new_falcon512_eidos();
+    let approvers = ApproverSet::new(
+        vec![Approver::new(key.public_key().to_commitment(), AuthSchemeId::Falcon512Eidos)],
+        1,
+    )
+    .unwrap();
+    let auth = AuthMultisig::new(AuthMultisigConfig::new(approvers)).unwrap();
+
+    Box::pin(fee_charging_client_with_balance(
+        auth,
+        key,
+        AccountType::Private,
+        balance,
+        other_accounts,
+    ))
+    .await
 }
 
 async fn fee_charging_client_with_balance(
     auth: impl Into<AccountComponent>,
     key: AuthSecretKey,
+    account_type: AccountType,
     balance: u64,
+    other_accounts: &[Account],
 ) -> (TestClient, Arc<MockRpcApi>, Account) {
     let fee_faucet_id: AccountId = ACCOUNT_ID_FEE_FAUCET.try_into().unwrap();
 
     let mut account = AccountBuilder::new([11u8; 32])
-        .account_type(AccountType::Public)
+        .account_type(account_type)
         .with_component(auth)
         .with_component(BasicWallet)
         .build_with_schema_commitment()
@@ -290,6 +318,9 @@ async fn fee_charging_client_with_balance(
 
     let mut builder = MockChainBuilder::new().verification_base_fee(VERIFICATION_BASE_FEE);
     builder.add_account(account.clone()).unwrap();
+    for other_account in other_accounts {
+        builder.add_account(other_account.clone()).unwrap();
+    }
     let chain = builder.build().unwrap();
 
     let rpc_api = Arc::new(MockRpcApi::new(chain));
@@ -776,7 +807,7 @@ async fn smart_multisig_proposal_executes_after_the_timelock() {
 
 /// Adds a signature over `summary` to the advice map of `request` for each key that the client
 /// keystore holds for `account_id`.
-async fn sign_summary(
+pub(super) async fn sign_summary(
     client: &TestClient,
     account_id: AccountId,
     request: &mut TransactionRequest,

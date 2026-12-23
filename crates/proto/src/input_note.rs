@@ -7,11 +7,13 @@ use miden_client_core::store::input_note_states::{
     ExpectedNoteState,
     InputNoteState,
     InvalidNoteState,
+    NoteProcessingData,
     NoteSubmissionData,
     ProcessingAuthenticatedNoteState,
     ProcessingUnauthenticatedNoteState,
     UnverifiedNoteState,
 };
+use miden_client_core::transaction::ConsumerTransaction;
 use miden_objects::DecodeMessageExt;
 use miden_protocol::note::{NoteAttachments, NoteTag};
 
@@ -397,6 +399,47 @@ impl TryFrom<proto::input_note_state::ConsumedExternal> for ConsumedExternalNote
 // SUBMISSION DATA
 // ================================================================================================
 
+impl From<&NoteProcessingData> for proto::NoteProcessingData {
+    fn from(data: &NoteProcessingData) -> Self {
+        use proto::note_processing_data::{ConsumerTransaction as Consumer, Guarded};
+
+        let consumer_transaction = match data.consumer_transaction {
+            ConsumerTransaction::Known(transaction_id) => Consumer::Known(transaction_id.into()),
+            ConsumerTransaction::Guarded => Consumer::Guarded(Guarded {}),
+        };
+        Self {
+            submitted_at: data.submitted_at,
+            consumer_account: Some(data.consumer_account.into()),
+            consumer_transaction: Some(consumer_transaction),
+        }
+    }
+}
+
+impl TryFrom<proto::NoteProcessingData> for NoteProcessingData {
+    type Error = ProtoDecodeError;
+
+    fn try_from(data: proto::NoteProcessingData) -> Result<Self, Self::Error> {
+        use proto::note_processing_data::ConsumerTransaction as Consumer;
+
+        const MESSAGE: &str = "note processing data";
+
+        let consumer_transaction =
+            match required(data.consumer_transaction, MESSAGE, "consumer transaction")? {
+                Consumer::Known(transaction_id) => {
+                    ConsumerTransaction::Known(transaction_id.decode_and_verify()?)
+                },
+                Consumer::Guarded(_) => ConsumerTransaction::Guarded,
+            };
+
+        Ok(NoteProcessingData {
+            submitted_at: data.submitted_at,
+            consumer_account: required(data.consumer_account, MESSAGE, "consumer account")?
+                .decode_and_verify()?,
+            consumer_transaction,
+        })
+    }
+}
+
 impl From<&NoteSubmissionData> for proto::NoteSubmissionData {
     fn from(data: &NoteSubmissionData) -> Self {
         Self {
@@ -465,6 +508,11 @@ mod tests {
             consumer_account: account,
             consumer_transaction: TransactionId::from_raw(Word::empty()),
         };
+        let processing = NoteProcessingData {
+            submitted_at: Some(10),
+            consumer_account: account,
+            consumer_transaction: ConsumerTransaction::Known(submission.consumer_transaction),
+        };
         // Distinct block numbers, so a swap between two of them fails the comparison.
         let after = BlockNumber::from(2u32);
         let nullified = BlockNumber::from(4u32);
@@ -493,13 +541,16 @@ mod tests {
                 metadata,
                 inclusion_proof: proof.clone(),
                 block_note_root: root,
-                submission_data: submission,
+                submission_data: processing,
             }
             .into(),
             ProcessingUnauthenticatedNoteState {
                 metadata,
                 after_block_num: after,
-                submission_data: submission,
+                submission_data: NoteProcessingData {
+                    consumer_transaction: ConsumerTransaction::Guarded,
+                    ..processing
+                },
             }
             .into(),
             ConsumedAuthenticatedLocalNoteState {

@@ -28,10 +28,14 @@ pub use processing_unauthenticated::ProcessingUnauthenticatedNoteState;
 pub use unverified::UnverifiedNoteState;
 
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 #[derive(Clone, Debug, PartialEq)]
 
 /// The possible states of a tracked note.
+///
+/// A note is consumed locally if the client tracks the transaction that consumes it, even if
+/// another party submits the transaction.
 pub enum InputNoteState {
     /// Tracked by the client but without a network inclusion proof.
     Expected(ExpectedNoteState),
@@ -49,7 +53,7 @@ pub enum InputNoteState {
     ConsumedAuthenticatedLocal(ConsumedAuthenticatedLocalNoteState),
     /// Unauthenticated note consumed locally by the client and confirmed by the network.
     ConsumedUnauthenticatedLocal(ConsumedUnauthenticatedLocalNoteState),
-    /// Note consumed by a transaction not submitted by this client and confirmed by the network.
+    /// Note consumed by a transaction that this client did not track, and confirmed by the network.
     ConsumedExternal(ConsumedExternalNoteState),
 }
 
@@ -197,7 +201,7 @@ impl InputNoteState {
     pub(crate) fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         self.inner()
@@ -219,9 +223,10 @@ impl InputNoteState {
     /// transaction changes state; for any other state `None` is returned.
     pub(crate) fn transaction_discarded(
         &self,
-        transaction_id: TransactionId,
+        consumer_account: AccountId,
+        consumer_transaction: ConsumerTransaction,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        self.inner().transaction_discarded(transaction_id)
+        self.inner().transaction_discarded(consumer_account, consumer_transaction)
     }
 }
 
@@ -338,7 +343,7 @@ pub trait NoteStateHandler {
     fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError>;
 
@@ -352,9 +357,44 @@ pub trait NoteStateHandler {
     /// proofs. Leaves notes in all other states unchanged.
     fn transaction_discarded(
         &self,
-        _transaction_id: TransactionId,
+        _consumer_account: AccountId,
+        _consumer_transaction: ConsumerTransaction,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Ok(None)
+    }
+}
+
+/// Information about a note that a transaction tracked by this client is consuming.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteProcessingData {
+    /// The timestamp at which the client stored the transaction that is consuming the note.
+    pub submitted_at: Option<u64>,
+    /// The ID of the account that is consuming the note.
+    pub consumer_account: AccountId,
+    /// The transaction that is consuming the note.
+    pub consumer_transaction: ConsumerTransaction,
+}
+
+impl NoteProcessingData {
+    /// Returns the submission data of the note after the transaction `transaction_id` committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another transaction with a known ID is consuming the note.
+    fn committed(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<NoteSubmissionData, NoteRecordError> {
+        if self.consumer_transaction.id().is_some_and(|id| *id != transaction_id) {
+            return Err(NoteRecordError::StateTransitionError(
+                "Transaction ID does not match the expected value".to_string(),
+            ));
+        }
+        Ok(NoteSubmissionData {
+            submitted_at: self.submitted_at,
+            consumer_account: self.consumer_account,
+            consumer_transaction: transaction_id,
+        })
     }
 }
 

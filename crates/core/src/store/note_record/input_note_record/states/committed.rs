@@ -9,11 +9,12 @@ use miden_protocol::transaction::TransactionId;
 use super::{
     ConsumedExternalNoteState,
     InputNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
     ProcessingAuthenticatedNoteState,
 };
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 /// Information related to notes in the [`InputNoteState::Committed`] state.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,10 +74,10 @@ impl NoteStateHandler for CommittedNoteState {
     fn consumed_locally(
         &self,
         consumer_account: miden_protocol::account::AccountId,
-        consumer_transaction: miden_protocol::transaction::TransactionId,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        let submission_data = NoteSubmissionData {
+        let submission_data = NoteProcessingData {
             submitted_at: current_timestamp,
             consumer_account,
             consumer_transaction,

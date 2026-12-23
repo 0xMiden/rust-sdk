@@ -36,6 +36,7 @@ use crate::rpc::{EndpointError, RegisterAccountError, RpcError};
 use crate::store::{NoteRecordError, StoreError};
 use crate::transaction::{
     BatchBuilderError,
+    ConsumerTransaction,
     ProvenBatchSubmission,
     TransactionRequestError,
     TransactionStoreUpdateError,
@@ -217,6 +218,21 @@ pub enum ClientError {
         pending_update: Box<crate::transaction::TransactionStoreUpdate>,
         #[source]
         source: Box<ClientError>,
+    },
+    #[error(
+        "account {account_id} waits for {transaction}, so it cannot start another transaction until that \
+         transaction commits or is discarded"
+    )]
+    AccountAwaitsTransaction {
+        account_id: AccountId,
+        transaction: ConsumerTransaction,
+    },
+    #[error("account {0} does not wait for a guarded transaction")]
+    NoGuardedTransaction(AccountId),
+    #[error("the transaction of account {account_id} expired at block {expiration_block_num}")]
+    TransactionExpired {
+        account_id: AccountId,
+        expiration_block_num: BlockNumber,
     },
     #[error(
         "submission of transaction {} came back without a definite outcome, so the node may or \
@@ -417,10 +433,10 @@ fn transaction_request_hint(err: &TransactionRequestError) -> Option<ErrorHint> 
             ),
             docs_url: Some(TROUBLESHOOTING_DOC),
         }),
-        TransactionRequestError::InputNoteBeingProcessed { transaction_id, .. } => {
+        TransactionRequestError::InputNoteBeingProcessed { consumer_transaction, .. } => {
             Some(ErrorHint {
                 message: format!(
-                    "The note is an input of pending transaction {transaction_id}. Run `sync` \
+                    "The note is an input of {consumer_transaction}. Run `sync` \
                      until that transaction is committed or discarded before consuming the \
                      note again."
                 ),

@@ -66,7 +66,7 @@ use core::cmp::max;
 use futures::{StreamExt, TryStreamExt};
 use miden_client_proto::{self as proto, ProtoDecodeError, ProtobufValue, decode_all, required};
 use miden_objects::DecodeMessageExt;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{Account, AccountId};
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -102,7 +102,14 @@ pub use miden_client_core::sync::{
     StateSyncUpdate,
     TransactionUpdates,
 };
-pub use state_sync::{ChainSyncData, NoteUpdateAction, OnNoteReceived, StateSync, StateSyncInput};
+pub use state_sync::{
+    ChainSyncData,
+    GuardedTransactionState,
+    NoteUpdateAction,
+    OnNoteReceived,
+    StateSync,
+    StateSyncInput,
+};
 pub(crate) use state_sync::{
     MAX_CONCURRENT_ACCOUNT_FETCHES,
     block_num_from_forest,
@@ -422,6 +429,12 @@ where
 
         let uncommitted_transactions =
             self.store.get_transactions(TransactionFilter::Uncommitted).await?;
+        let guarded_transactions = self.guarded_transaction_states().await?;
+        let latest_header = self.get_latest_block_header().await?;
+        let fee_asset_id = self
+            .get_protocol_config(latest_header.protocol_config_commitment())
+            .await?
+            .fee_asset_id();
 
         Ok(StateSyncInput {
             accounts,
@@ -429,7 +442,31 @@ where
             input_notes,
             output_notes,
             uncommitted_transactions,
+            guarded_transactions,
+            fee_asset_id,
         })
+    }
+
+    /// Returns the guarded transactions that the client waits for, with the data to derive the new
+    /// state of the private accounts.
+    async fn guarded_transaction_states(
+        &self,
+    ) -> Result<Vec<GuardedTransactionState>, ClientError> {
+        let transactions = self.waiting_transactions().await?;
+        let mut states = Vec::new();
+        for transaction in transactions {
+            let mut initial_vault = None;
+            if transaction.account_id().is_private()
+                && let Some(record) = self.store.get_account(transaction.account_id()).await?
+            {
+                let account = Account::try_from(record)?;
+                if account.initial_commitment() == transaction.details.init_account_state {
+                    initial_vault = Some(account.vault().clone());
+                }
+            }
+            states.push(GuardedTransactionState { transaction, initial_vault });
+        }
+        Ok(states)
     }
 
     /// Applies the state sync update to the store and prunes irrelevant blocks according to the

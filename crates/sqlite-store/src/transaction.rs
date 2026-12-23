@@ -5,16 +5,20 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_client_core::store::{TransactionFilter, TransactionFilterQuery};
+use miden_client_core::store::{NoteUpdates, TransactionFilter, TransactionFilterQuery};
+use miden_client_core::sync::NoteTagRecord;
 use miden_client_core::transaction::{
     BatchStoreUpdate,
+    DiscardCause,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,
     TransactionStoreUpdate,
 };
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{AccountId, AccountPatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::{
     ExecutedTransaction,
@@ -369,6 +373,119 @@ pub(crate) fn upsert_transaction_record(
     .into_store_error()?;
 
     Ok(())
+}
+
+// GUARDED TRANSACTIONS
+// ================================================================================================
+
+const INSERT_GUARDED_TRANSACTION_QUERY: &str = insert_sql!(
+    guarded_transactions {
+        account_id,
+        details,
+        summary_commitment,
+        account_header,
+        account_patch,
+        discard_cause
+    } | REPLACE
+);
+
+impl SqliteStore {
+    /// Saves the guarded transaction of an account. The account does not change.
+    pub(crate) fn insert_guarded_transaction(
+        conn: &mut Connection,
+        transaction: &GuardedTransactionRecord,
+        note_updates: &NoteUpdates,
+        new_tags: &[NoteTagRecord],
+    ) -> Result<(), StoreError> {
+        with_write_tx(conn, |tx| {
+            tx.execute(
+                INSERT_GUARDED_TRANSACTION_QUERY,
+                params![
+                    transaction.account_id().to_bytes(),
+                    proto::encode(&transaction.details),
+                    transaction.summary_commitment.to_bytes(),
+                    proto::encode(&transaction.final_account_header),
+                    transaction.account_patch.to_bytes(),
+                    transaction.discard_cause.map(discard_cause_to_sql),
+                ],
+            )
+            .into_store_error()?;
+
+            apply_note_updates_tx(tx, note_updates)?;
+            for tag_record in new_tags {
+                add_note_tag_tx(tx, tag_record)?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Retrieves the guarded transactions, with the discarded ones.
+    pub(crate) fn get_guarded_transactions(
+        conn: &mut Connection,
+    ) -> Result<Vec<GuardedTransactionRecord>, StoreError> {
+        const QUERY: &str = "SELECT details, summary_commitment, account_header, account_patch, \
+             discard_cause FROM guarded_transactions";
+
+        conn.prepare_cached(QUERY)
+            .into_store_error()?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>("details")?,
+                    row.get::<_, Vec<u8>>("summary_commitment")?,
+                    row.get::<_, Vec<u8>>("account_header")?,
+                    row.get::<_, Vec<u8>>("account_patch")?,
+                    row.get::<_, Option<i32>>("discard_cause")?,
+                ))
+            })
+            .into_store_error()?
+            .map(|result| {
+                let (details, summary_commitment, account_header, account_patch, discard_cause) =
+                    result.into_store_error()?;
+                Ok(GuardedTransactionRecord {
+                    details: proto::decode_unchecked(&details)?,
+                    summary_commitment: word_from_blob(&summary_commitment)?,
+                    final_account_header: proto::decode_unchecked(&account_header)?,
+                    account_patch: AccountPatch::read_from_bytes(&account_patch)?,
+                    discard_cause: discard_cause.map(discard_cause_from_sql).transpose()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Removes the guarded transactions that a sync committed, and sets the cause of the ones that it
+/// discarded.
+pub(crate) fn apply_guarded_outcomes(
+    tx: &Transaction<'_>,
+    outcomes: &[(AccountId, GuardedOutcome)],
+) -> Result<(), StoreError> {
+    for (account_id, outcome) in outcomes {
+        let account_id = account_id.to_bytes();
+        match outcome {
+            GuardedOutcome::Committed => tx.execute(
+                "DELETE FROM guarded_transactions WHERE account_id = ?",
+                params![account_id],
+            ),
+            GuardedOutcome::Discarded(cause) => tx.execute(
+                "UPDATE guarded_transactions SET discard_cause = ? WHERE account_id = ?",
+                params![discard_cause_to_sql(*cause), account_id],
+            ),
+        }
+        .into_store_error()?;
+    }
+
+    Ok(())
+}
+
+/// Returns the column value of a discard cause: its protobuf enum number.
+fn discard_cause_to_sql(cause: DiscardCause) -> i32 {
+    proto::DiscardCause::from(cause).into()
+}
+
+fn discard_cause_from_sql(value: i32) -> Result<DiscardCause, StoreError> {
+    let cause = proto::DiscardCause::try_from(value).map_err(proto::ProtoDecodeError::from)?;
+    Ok(cause.try_into()?)
 }
 
 // TRANSACTION LOGS

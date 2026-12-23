@@ -17,6 +17,7 @@ use miden_protocol::note::{
 use miden_protocol::transaction::{InputNote, TransactionId};
 
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 mod states;
 pub use states::{
@@ -27,6 +28,7 @@ pub use states::{
     ExpectedNoteState,
     InputNoteState,
     InvalidNoteState,
+    NoteProcessingData,
     NoteSubmissionData,
     ProcessingAuthenticatedNoteState,
     ProcessingUnauthenticatedNoteState,
@@ -164,8 +166,22 @@ impl InputNoteRecord {
         &self.details
     }
 
+    /// Returns the transaction that is consuming the note, or `None` if the note is not in a
+    /// processing state.
+    pub fn processing_transaction(&self) -> Option<ConsumerTransaction> {
+        match &self.state {
+            InputNoteState::ProcessingAuthenticated(state) => {
+                Some(state.submission_data.consumer_transaction)
+            },
+            InputNoteState::ProcessingUnauthenticated(state) => {
+                Some(state.submission_data.consumer_transaction)
+            },
+            _ => None,
+        }
+    }
+
     /// If the note was consumed locally, it returns the corresponding transaction ID. Otherwise,
-    /// returns `None`.
+    /// returns `None`. The ID of a guarded transaction is known only after it commits.
     pub fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         self.state.consumer_transaction_id()
     }
@@ -361,7 +377,7 @@ impl InputNoteRecord {
     pub fn consumed_locally(
         &mut self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<bool, NoteRecordError> {
         let new_state = self.state.consumed_locally(
@@ -398,9 +414,10 @@ impl InputNoteRecord {
     /// is affected. Returns `true` if the state was changed.
     pub fn transaction_discarded(
         &mut self,
-        transaction_id: TransactionId,
+        consumer_account: AccountId,
+        consumer_transaction: ConsumerTransaction,
     ) -> Result<bool, NoteRecordError> {
-        let new_state = self.state.transaction_discarded(transaction_id)?;
+        let new_state = self.state.transaction_discarded(consumer_account, consumer_transaction)?;
         if let Some(new_state) = new_state {
             self.state = new_state;
             Ok(true)

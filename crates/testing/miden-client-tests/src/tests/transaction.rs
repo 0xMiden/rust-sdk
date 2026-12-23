@@ -19,6 +19,7 @@ use miden_client::store::{NoteFilter, TransactionFilter};
 use miden_client::testing::common::TestClient;
 use miden_client::testing::mock::MockRpcApi;
 use miden_client::transaction::{
+    ConsumerTransaction,
     DiscardCause,
     ForeignAccount,
     LocalTransactionProver,
@@ -1155,13 +1156,13 @@ async fn consuming_a_processing_note_is_rejected_before_submission() {
         .unwrap_err();
     let ClientError::TransactionRequestError(TransactionRequestError::InputNoteBeingProcessed {
         note: rejected_note,
-        transaction_id,
+        consumer_transaction,
     }) = err
     else {
         panic!("expected the request to be rejected before execution, got: {err:?}");
     };
     assert_eq!(rejected_note, note.details_commitment());
-    assert_eq!(transaction_id, first_tx_id);
+    assert_eq!(consumer_transaction, ConsumerTransaction::Known(first_tx_id));
 
     // No second transaction was recorded, and the note is still held by the first one.
     let transactions = client.get_transactions(TransactionFilter::All).await.unwrap();

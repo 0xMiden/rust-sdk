@@ -31,13 +31,19 @@ use miden_client_core::store::{
     InputNoteCursor,
     InputNoteRecord,
     NoteFilter,
+    NoteUpdates,
     OutputNoteRecord,
     PartialBlockchainFilter,
     Store,
     TransactionFilter,
 };
 use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
-use miden_client_core::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
+use miden_client_core::transaction::{
+    BatchStoreUpdate,
+    GuardedTransactionRecord,
+    TransactionRecord,
+    TransactionStoreUpdate,
+};
 use miden_client_proto as proto;
 use miden_protocol::account::{
     Account,
@@ -276,6 +282,22 @@ impl Store for SqliteStore {
             SqliteStore::apply_transaction_batch(conn, &batch_update)
         })
         .await
+    }
+
+    async fn insert_guarded_transaction(
+        &self,
+        transaction: GuardedTransactionRecord,
+        note_updates: NoteUpdates,
+        new_tags: Vec<NoteTagRecord>,
+    ) -> Result<(), StoreError> {
+        self.interact_with_connection(move |conn| {
+            SqliteStore::insert_guarded_transaction(conn, &transaction, &note_updates, &new_tags)
+        })
+        .await
+    }
+
+    async fn get_guarded_transactions(&self) -> Result<Vec<GuardedTransactionRecord>, StoreError> {
+        self.interact_with_connection(SqliteStore::get_guarded_transactions).await
     }
 
     async fn get_input_notes(

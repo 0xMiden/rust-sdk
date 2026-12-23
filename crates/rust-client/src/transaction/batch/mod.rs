@@ -228,6 +228,14 @@ where
         &mut self,
         submission: &ProvenBatchSubmission,
     ) -> Result<BlockNumber, ClientError> {
+        let account_ids: Vec<AccountId> = submission
+            .proposed_batch
+            .transactions()
+            .iter()
+            .map(|proven_tx| proven_tx.account_id())
+            .collect();
+        self.ensure_no_guarded_transaction(&account_ids).await?;
+
         // Each entry is sealed against its own transaction id, with fresh randomness per attempt.
         let key = self.transaction_encryption_key().await?;
         let sealed_inputs = submission

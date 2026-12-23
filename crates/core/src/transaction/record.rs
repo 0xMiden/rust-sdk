@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use miden_protocol::Word;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{AccountHeader, AccountId, AccountPatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::{RawOutputNotes, TransactionId, TransactionScript};
 use miden_protocol::utils::serde::DeserializationError;
@@ -102,6 +102,8 @@ pub enum DiscardCause {
     Stale,
     /// Another transaction reached the same account nonce first, so this one can never commit.
     Superseded,
+    /// The user discarded the transaction.
+    Manual,
 }
 
 impl DiscardCause {
@@ -112,6 +114,7 @@ impl DiscardCause {
             "DiscardedInitialState" => Ok(DiscardCause::DiscardedInitialState),
             "Stale" => Ok(DiscardCause::Stale),
             "Superseded" => Ok(DiscardCause::Superseded),
+            "Manual" => Ok(DiscardCause::Manual),
             _ => Err(DeserializationError::InvalidValue(format!("Invalid discard cause: {cause}"))),
         }
     }
@@ -125,6 +128,7 @@ impl fmt::Display for DiscardCause {
             DiscardCause::DiscardedInitialState => write!(f, "DiscardedInitialState"),
             DiscardCause::Stale => write!(f, "Stale"),
             DiscardCause::Superseded => write!(f, "Superseded"),
+            DiscardCause::Manual => write!(f, "Manual"),
         }
     }
 }
@@ -172,4 +176,85 @@ impl fmt::Display for TransactionStatus {
             TransactionStatus::Discarded(cause) => write!(f, "Discarded ({cause})"),
         }
     }
+}
+
+// CONSUMER TRANSACTION
+// ================================================================================================
+
+/// The transaction of a tracked account that consumes a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerTransaction {
+    /// A transaction with a known ID.
+    Known(TransactionId),
+    /// The [`GuardedTransactionRecord`] of the account. Its ID is not known, and the account
+    /// identifies it.
+    Guarded,
+}
+
+impl ConsumerTransaction {
+    /// Returns the transaction ID, or `None` for a guarded transaction.
+    pub fn id(&self) -> Option<&TransactionId> {
+        match self {
+            Self::Known(transaction_id) => Some(transaction_id),
+            Self::Guarded => None,
+        }
+    }
+}
+
+impl fmt::Display for ConsumerTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(transaction_id) => write!(f, "transaction {transaction_id}"),
+            Self::Guarded => write!(f, "a guarded transaction"),
+        }
+    }
+}
+
+// GUARDED TRANSACTION
+// ================================================================================================
+
+/// A transaction that a guardian executes and submits from its signed summary.
+///
+/// The client does not know the transaction ID until the sync finds the transaction in a block. So
+/// the account identifies a guarded transaction, and an account has at most one. The account does
+/// not hold the changes of the transaction, and the input notes of the transaction are reserved.
+///
+/// When the sync finds the transaction, a [`TransactionRecord`] with the transaction ID replaces
+/// the guarded transaction.
+#[derive(Debug, Clone)]
+pub struct GuardedTransactionRecord {
+    /// Details of the transaction. The final account state does not include the fee, and the
+    /// submission height is the sync height at which the client saved the transaction.
+    pub details: TransactionDetails,
+    /// Commitment of the transaction summary that the guardian executes.
+    pub summary_commitment: Word,
+    /// Final account header of the transaction, without the fee.
+    pub final_account_header: AccountHeader,
+    /// Account change of the transaction, without the fee.
+    pub account_patch: AccountPatch,
+    /// Reason for which the transaction can no longer commit. `None` while the client waits for the
+    /// transaction.
+    pub discard_cause: Option<DiscardCause>,
+}
+
+impl GuardedTransactionRecord {
+    /// Returns the ID of the account that the transaction changes.
+    pub fn account_id(&self) -> AccountId {
+        self.details.account_id
+    }
+
+    /// Returns `true` if the client waits for the transaction, and `false` if the transaction is
+    /// discarded.
+    pub fn is_waiting(&self) -> bool {
+        self.discard_cause.is_none()
+    }
+}
+
+/// What a sync found out about a [`GuardedTransactionRecord`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GuardedOutcome {
+    /// A block includes the transaction, and a [`TransactionRecord`] replaces it.
+    Committed,
+    /// The transaction can no longer commit.
+    Discarded(DiscardCause),
 }

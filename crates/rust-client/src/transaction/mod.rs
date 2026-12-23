@@ -69,7 +69,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use miden_client_core::store::AccountRecord;
-use miden_protocol::account::{AccountCode, AccountCodeInterface, AccountId, PartialAccount};
+use miden_protocol::account::{
+    Account,
+    AccountCode,
+    AccountCodeInterface,
+    AccountHeader,
+    AccountId,
+    PartialAccount,
+};
 use miden_protocol::assembly::mast::{MastForest, MastNodeId, SparseMastForest};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::account_tree::AccountWitness;
@@ -88,7 +95,7 @@ use miden_protocol::note::{
     NoteTag,
 };
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::PartialBlockchain;
+use miden_protocol::transaction::{PartialBlockchain, ToInputNoteCommitments};
 use miden_protocol::vm::MIN_STACK_DEPTH;
 #[cfg(feature = "trace")]
 use miden_protocol::vm::Package;
@@ -133,6 +140,9 @@ pub use batch::{BatchBuilder, BatchBuilderError, ProvenBatchSubmission};
 
 #[cfg(feature = "dap")]
 mod dap_executor;
+mod guarded;
+pub use guarded::{GuardedTransaction, multisig_approval_expiration};
+pub(crate) use guarded::{derive_account_update, has_executed_transaction};
 #[cfg(any(feature = "dap", feature = "trace"))]
 mod package;
 mod prover;
@@ -140,7 +150,10 @@ mod prover;
 pub mod trace;
 pub use miden_client_core::transaction::{
     BatchStoreUpdate,
+    ConsumerTransaction,
     DiscardCause,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -245,6 +258,17 @@ where
         self.store.get_transactions(filter).await.map_err(Into::into)
     }
 
+    /// Returns the guarded transactions: at most one for each account.
+    ///
+    /// The client keeps a guarded transaction until the sync finds it in a block. Then
+    /// [`Self::get_transactions`] returns it as a committed transaction. The result includes a
+    /// guarded transaction that was discarded until its account saves another one.
+    pub async fn get_guarded_transactions(
+        &self,
+    ) -> Result<Vec<GuardedTransactionRecord>, ClientError> {
+        self.store.get_guarded_transactions().await.map_err(Into::into)
+    }
+
     /// Returns the logs that a tracked transaction emitted, in emission order.
     ///
     /// The store records the logs when the transaction is applied, so this method does not contact
@@ -287,6 +311,9 @@ where
         transaction_request: TransactionRequest,
         tx_prover: Arc<dyn TransactionProver>,
     ) -> Result<TransactionId, ClientError> {
+        // Fail before any proof if the account cannot take a new submission.
+        self.ensure_no_guarded_transaction(&[account_id]).await?;
+
         // Register any missing NTX scripts before the main transaction. The registration path
         // contains its own full execute -> prove -> submit pipeline.
         if !transaction_request.expected_ntx_scripts().is_empty() {
@@ -338,6 +365,182 @@ where
         }
 
         Ok(tx_id)
+    }
+
+    /// Saves the guarded transaction of a multisig account: a transaction that a guardian executes
+    /// from its signed summary. The account must have one of the standard multisig auth components.
+    ///
+    /// Call this before the summary goes to the party that executes the transaction. The store
+    /// reserves the input notes of the transaction and does not change the account. When a block
+    /// includes a transaction that starts from the same account state and consumes the same input
+    /// notes, the sync checks that it executed the summary, and records it as a committed
+    /// transaction with its ID. For a private account, the sync derives the new account state from
+    /// the summary and the fee that the transaction paid. If the result is not the state in the
+    /// network, the sync discards the guarded transaction and locks the account.
+    ///
+    /// The account cannot submit another transaction until this one commits or is discarded. The
+    /// sync discards it when it expires, or when another transaction changes the account or
+    /// consumes one of its input notes. [`Self::discard_guarded_transaction`] discards it manually.
+    /// [`Self::get_guarded_transactions`] returns the transaction until it commits or until the
+    /// account saves another one.
+    ///
+    /// If you submit a transaction of the account in separate steps, call
+    /// [`Self::apply_transaction`] before this method. The client does not know the submitted
+    /// transaction until then.
+    ///
+    /// If another transaction changes the account first, the guardian can still execute the summary
+    /// from the new account state. Save the summary again to track it.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account.
+    /// - Returns [`ClientError::AccountLocked`] if the account is locked.
+    /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account has a pending transaction
+    ///   or a guarded transaction.
+    /// - Returns [`ClientError::TransactionExpired`] if the transaction expired at or before the
+    ///   sync height of the client.
+    /// - Returns [`ClientError::AccountError`] if the account does not have a multisig auth
+    ///   component, if it is private and has the smart multisig auth component, or if the summary
+    ///   does not apply to it.
+    pub async fn save_guarded_transaction(
+        &mut self,
+        transaction: &GuardedTransaction,
+    ) -> Result<(), ClientError> {
+        let summary = transaction.summary();
+        let account_id = summary.account_delta().id();
+
+        let account_record = self
+            .store
+            .get_account(account_id)
+            .await?
+            .ok_or(ClientError::AccountDataNotFound(account_id))?;
+        if account_record.is_locked() {
+            return Err(ClientError::AccountLocked(account_id));
+        }
+        let account = Account::try_from(account_record)?;
+
+        let pending = self.store.get_transactions(TransactionFilter::Uncommitted).await?;
+        if let Some(pending) = pending.iter().find(|tx| tx.details.account_id == account_id) {
+            return Err(ClientError::AccountAwaitsTransaction {
+                account_id,
+                transaction: ConsumerTransaction::Known(pending.id),
+            });
+        }
+        self.ensure_no_guarded_transaction(&[account_id]).await?;
+
+        let sync_height = self.store.get_sync_height().await?;
+        let expiration_block_num = transaction.expiration_block_num();
+        if expiration_block_num <= sync_height {
+            return Err(ClientError::TransactionExpired { account_id, expiration_block_num });
+        }
+
+        let account_patch = transaction.account_patch(&account)?;
+        let mut final_account = account.clone();
+        final_account.apply_patch(&account_patch)?;
+
+        let details = TransactionDetails {
+            account_id,
+            init_account_state: account.initial_commitment(),
+            final_account_state: final_account.to_commitment(),
+            input_note_nullifiers: summary
+                .input_notes()
+                .iter()
+                .map(|note| note.nullifier().as_word())
+                .collect(),
+            output_notes: summary.output_notes().clone(),
+            block_num: summary.block_number(),
+            submission_height: sync_height,
+            expiration_block_num,
+            creation_timestamp: self.store.get_current_timestamp().unwrap_or_default(),
+        };
+        let guarded_transaction = GuardedTransactionRecord {
+            details,
+            summary_commitment: summary.to_commitment(),
+            final_account_header: AccountHeader::from(&final_account),
+            account_patch,
+            discard_cause: None,
+        };
+
+        let note_updates = self
+            .transaction_note_updates(
+                account_id,
+                ConsumerTransaction::Guarded,
+                summary.input_notes(),
+                summary.output_notes(),
+                &[],
+                sync_height,
+            )
+            .await?;
+        let new_tags = expected_note_tags(&note_updates);
+
+        self.store
+            .insert_guarded_transaction(guarded_transaction, note_updates, new_tags)
+            .await?;
+        Ok(())
+    }
+
+    /// Discards the guarded transaction that `account_id` waits for, and releases its input notes.
+    ///
+    /// Use this if the guardian will not execute the transaction, for example because it rejects
+    /// the summary. Without this call, the account waits until the transaction expires.
+    ///
+    /// The discard is local. If the guardian executes the summary later, the sync does not look for
+    /// the transaction: a public account takes the network state, and a private account is locked.
+    /// To track the transaction again, save the summary again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::NoGuardedTransaction`] if the account does not wait for a guarded
+    /// transaction.
+    pub async fn discard_guarded_transaction(
+        &mut self,
+        account_id: AccountId,
+    ) -> Result<(), ClientError> {
+        let mut transaction = self
+            .waiting_transactions()
+            .await?
+            .into_iter()
+            .find(|guarded| guarded.account_id() == account_id)
+            .ok_or(ClientError::NoGuardedTransaction(account_id))?;
+        transaction.discard_cause = Some(DiscardCause::Manual);
+
+        let mut released_notes = vec![];
+        for mut note in self.store.get_input_notes(NoteFilter::Processing).await? {
+            if note.transaction_discarded(account_id, ConsumerTransaction::Guarded)? {
+                released_notes.push(note);
+            }
+        }
+        let note_updates = NoteUpdates::from_records(vec![], released_notes, vec![]);
+
+        self.store.insert_guarded_transaction(transaction, note_updates, vec![]).await?;
+        Ok(())
+    }
+
+    /// Returns an error if the client waits for the guarded transaction of one of the accounts.
+    ///
+    /// The account does not hold the changes of a guarded transaction. So another transaction would
+    /// start from the same account state, and only one of the two could commit.
+    pub(crate) async fn ensure_no_guarded_transaction(
+        &self,
+        account_ids: &[AccountId],
+    ) -> Result<(), ClientError> {
+        let waiting = self.waiting_transactions().await?;
+        match waiting.iter().find(|guarded| account_ids.contains(&guarded.account_id())) {
+            Some(guarded) => Err(ClientError::AccountAwaitsTransaction {
+                account_id: guarded.account_id(),
+                transaction: ConsumerTransaction::Guarded,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the guarded transactions that are not discarded.
+    pub(crate) async fn waiting_transactions(
+        &self,
+    ) -> Result<Vec<GuardedTransactionRecord>, ClientError> {
+        let mut transactions = self.store.get_guarded_transactions().await?;
+        transactions.retain(GuardedTransactionRecord::is_waiting);
+        Ok(transactions)
     }
 
     /// Creates and executes a transaction specified by the request against the specified account,
@@ -572,13 +775,11 @@ where
                     TransactionRequestError::InputNoteAlreadyConsumed(note.details_commitment()),
                 ));
             }
-            if let Some(transaction_id) = note.consumer_transaction_id()
-                && note.is_processing()
-            {
+            if let Some(consumer_transaction) = note.processing_transaction() {
                 return Err(ClientError::TransactionRequestError(
                     TransactionRequestError::InputNoteBeingProcessed {
                         note: note.details_commitment(),
-                        transaction_id: *transaction_id,
+                        consumer_transaction,
                     },
                 ));
             }
@@ -760,6 +961,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`ClientError::AccountAwaitsTransaction`] if the account has a guarded transaction.
+    ///
     /// Returns [`ClientError::SubmissionOutcomeUnknown`] when the submission came back without a
     /// definite answer. It carries the proven transaction and the inputs it was submitted with, so
     /// a retry does not have to execute or prove again. Every other failure is a rejection the node
@@ -771,6 +974,7 @@ where
     ) -> Result<BlockNumber, ClientError> {
         // A transaction that creates an account is gated by the network allowlist.
         let account_id = proven_transaction.account_id();
+        self.ensure_no_guarded_transaction(&[account_id]).await?;
         if self.is_allowlist_gated(account_id).await? {
             ensure_account_allowed(account_id, self.is_account_allowed(account_id).await)?;
         }
@@ -881,23 +1085,7 @@ where
     ) -> Result<TransactionStoreUpdate, TransactionStoreUpdateError> {
         let note_updates = self.get_note_updates(submission_height, tx_result).await?;
 
-        // Only expected input notes need tags; output notes are committed (with proofs) via
-        // account-matched transaction sync.
-        let new_tags: Vec<NoteTagRecord> = note_updates
-            .input_notes()
-            .iter()
-            .filter_map(|note| {
-                let note = note.inner();
-
-                if let InputNoteState::Expected(ExpectedNoteState { tag: Some(tag), .. }) =
-                    note.state()
-                {
-                    Some(NoteTagRecord::with_note_source(*tag, note.details_commitment()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let new_tags = expected_note_tags(&note_updates);
 
         Ok(TransactionStoreUpdate::new(
             tx_result.executed_transaction().clone(),
@@ -1389,6 +1577,29 @@ where
         tx_result: &TransactionResult,
     ) -> Result<NoteUpdates, TransactionStoreUpdateError> {
         let executed_tx = tx_result.executed_transaction();
+        self.transaction_note_updates(
+            executed_tx.account_id(),
+            ConsumerTransaction::Known(executed_tx.id()),
+            executed_tx.tx_inputs().input_notes(),
+            executed_tx.output_notes(),
+            tx_result.future_notes(),
+            submission_height,
+        )
+        .await
+    }
+
+    /// Returns the note updates of a transaction of `account_id`: the new output notes, the output
+    /// notes that the client can consume, the future notes, and the input notes that the
+    /// transaction consumes.
+    async fn transaction_note_updates(
+        &self,
+        account_id: AccountId,
+        transaction: ConsumerTransaction,
+        input_notes: &InputNotes<InputNote>,
+        output_notes: &RawOutputNotes,
+        future_notes: &[(NoteDetails, NoteTag)],
+        submission_height: BlockNumber,
+    ) -> Result<NoteUpdates, TransactionStoreUpdateError> {
         let current_timestamp = self.store.get_current_timestamp();
         let current_block_num = self.store.get_sync_height().await?;
 
@@ -1403,8 +1614,7 @@ where
         // kept verbatim on the transaction record (`TransactionDetails.output_notes`).
         //
         // Same discriminator, same reason as the input-note loop below.
-        let new_output_notes = executed_tx
-            .output_notes()
+        let new_output_notes = output_notes
             .iter()
             .filter(|output_note| {
                 output_note
@@ -1419,8 +1629,7 @@ where
 
         // New relevant input notes
         let mut new_input_notes = vec![];
-        let output_notes: Vec<Note> =
-            notes_from_output(executed_tx.output_notes()).cloned().collect();
+        let output_notes: Vec<Note> = notes_from_output(output_notes).cloned().collect();
         let note_screener = self.note_screener().clone();
         let output_note_relevances = note_screener.get_batch_consumability(&output_notes).await?;
 
@@ -1453,7 +1662,7 @@ where
         }
 
         // Track future input notes described in the transaction result.
-        new_input_notes.extend(tx_result.future_notes().iter().map(|(note_details, tag)| {
+        new_input_notes.extend(future_notes.iter().map(|(note_details, tag)| {
             InputNoteRecord::new(
                 note_details.clone(),
                 NoteAttachments::empty(),
@@ -1471,8 +1680,7 @@ where
         // advanced; the rest (the request's unauthenticated notes, which are not persisted before
         // the transaction succeeds) are tracked from this point on, so records for them are built
         // from the executed transaction's inputs.
-        let consumed_note_ids =
-            executed_tx.tx_inputs().input_notes().iter().map(InputNote::id).collect();
+        let consumed_note_ids = input_notes.iter().map(InputNote::id).collect();
 
         let consumed_notes =
             self.store.get_input_notes(NoteFilter::List(consumed_note_ids)).await?;
@@ -1480,14 +1688,10 @@ where
         let tracked_note_ids =
             consumed_notes.iter().filter_map(InputNoteRecord::id).collect::<BTreeSet<_>>();
 
-        for input_note in executed_tx.tx_inputs().input_notes() {
+        for input_note in input_notes {
             if !tracked_note_ids.contains(&input_note.id()) {
                 let mut input_note_record = InputNoteRecord::from(input_note.clone());
-                input_note_record.consumed_locally(
-                    executed_tx.account_id(),
-                    executed_tx.id(),
-                    current_timestamp,
-                )?;
+                input_note_record.consumed_locally(account_id, transaction, current_timestamp)?;
                 new_input_notes.push(input_note_record);
             }
         }
@@ -1495,11 +1699,7 @@ where
         let mut updated_input_notes = vec![];
 
         for mut input_note_record in consumed_notes {
-            if input_note_record.consumed_locally(
-                executed_tx.account_id(),
-                executed_tx.id(),
-                current_timestamp,
-            )? {
+            if input_note_record.consumed_locally(account_id, transaction, current_timestamp)? {
                 updated_input_notes.push(input_note_record);
             }
         }
@@ -1547,6 +1747,27 @@ pub(crate) struct PreparedTransaction {
     pub(crate) block_numbers: BTreeSet<BlockNumber>,
     pub(crate) block_num: BlockNumber,
     pub(crate) ignore_invalid_notes: bool,
+}
+
+/// Returns the tags of the expected input notes in `note_updates`.
+///
+/// Only expected input notes need tags. Output notes are committed (with proofs) via
+/// account-matched transaction sync.
+fn expected_note_tags(note_updates: &NoteUpdates) -> Vec<NoteTagRecord> {
+    note_updates
+        .input_notes()
+        .iter()
+        .filter_map(|note| {
+            let note = note.inner();
+
+            if let InputNoteState::Expected(ExpectedNoteState { tag: Some(tag), .. }) = note.state()
+            {
+                Some(NoteTagRecord::with_note_source(*tag, note.details_commitment()))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Returns the note script with root `root` and only the code that it reaches in `forest`.

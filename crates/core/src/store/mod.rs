@@ -48,7 +48,12 @@ use crate::pswap::{PswapLineageFilter, PswapLineageRecord};
 use crate::rpc::RpcLimits;
 use crate::rpc::encryption::TransactionEncryptionKey;
 use crate::sync::{NoteTagRecord, StateSyncUpdate};
-use crate::transaction::{BatchStoreUpdate, TransactionRecord, TransactionStoreUpdate};
+use crate::transaction::{
+    BatchStoreUpdate,
+    GuardedTransactionRecord,
+    TransactionRecord,
+    TransactionStoreUpdate,
+};
 
 mod account;
 pub use account::{AccountRecord, AccountRecordData, AccountStatus, ClientAccountType};
@@ -164,6 +169,27 @@ pub trait Store: Send + Sync {
         &self,
         batch_update: BatchStoreUpdate,
     ) -> Result<(), StoreError>;
+
+    /// Saves a guarded transaction, atomically.
+    ///
+    /// The store replaces the guarded transaction that it holds for the same account, if any. It
+    /// also writes the note updates. It does not change the account.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AccountNoteTagNotStorable`] if a new tag has a
+    /// [`NoteTagSource::Account`](crate::sync::NoteTagSource::Account) source. The store applies no
+    /// part of the update.
+    async fn insert_guarded_transaction(
+        &self,
+        transaction: GuardedTransactionRecord,
+        note_updates: NoteUpdates,
+        new_tags: Vec<NoteTagRecord>,
+    ) -> Result<(), StoreError>;
+
+    /// Returns the guarded transactions: at most one for each account. The result includes the
+    /// discarded ones.
+    async fn get_guarded_transactions(&self) -> Result<Vec<GuardedTransactionRecord>, StoreError>;
 
     // NOTES
     // --------------------------------------------------------------------------------------------
@@ -619,6 +645,9 @@ pub trait Store: Send + Sync {
     ///   - In turn, validating private account's state transitions. If a private account's
     ///     commitment locally does not match the `StateSyncUpdate` information, the account may be
     ///     locked.
+    /// - Removing the guarded transactions that committed, and setting the discard cause of the
+    ///   guarded transactions that were discarded.
+    /// - Applying the new states of the private accounts whose guarded transactions committed.
     /// - Storing new MMR authentication nodes.
     /// - Updating the tracked public accounts.
     /// - Adding the code that the update carries to the code registry. The implementation must

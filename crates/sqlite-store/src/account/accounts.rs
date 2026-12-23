@@ -942,7 +942,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Applies an incremental patch to a public account's state during sync.
+    /// Applies an incremental patch to an account's state during sync.
     pub(crate) fn apply_sync_account_patch(
         tx: &Transaction<'_>,
         smt_forest: &mut ScopedAccountForest<'_, '_>,

@@ -10,11 +10,12 @@ use super::{
     ConsumedExternalNoteState,
     InputNoteState,
     InvalidNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
     ProcessingUnauthenticatedNoteState,
 };
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 /// Information related to notes in the [`InputNoteState::Unverified`] state.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,10 +101,10 @@ impl NoteStateHandler for UnverifiedNoteState {
     fn consumed_locally(
         &self,
         consumer_account: miden_protocol::account::AccountId,
-        consumer_transaction: miden_protocol::transaction::TransactionId,
+        consumer_transaction: ConsumerTransaction,
         _current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        let submission_data = NoteSubmissionData {
+        let submission_data = NoteProcessingData {
             submitted_at: None,
             consumer_account,
             consumer_transaction,

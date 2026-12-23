@@ -8,12 +8,13 @@ use miden_protocol::transaction::TransactionId;
 use super::{
     ConsumedExternalNoteState,
     InputNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
     ProcessingUnauthenticatedNoteState,
     UnverifiedNoteState,
 };
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 /// Information related to notes in the [`InputNoteState::Expected`] state.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +75,7 @@ impl NoteStateHandler for ExpectedNoteState {
     fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         match &self.metadata {
@@ -82,7 +83,7 @@ impl NoteStateHandler for ExpectedNoteState {
                 "Can't consume note without metadata".to_string(),
             )),
             Some(metadata) => {
-                let submission_data = NoteSubmissionData {
+                let submission_data = NoteProcessingData {
                     submitted_at: current_timestamp,
                     consumer_account,
                     consumer_transaction,

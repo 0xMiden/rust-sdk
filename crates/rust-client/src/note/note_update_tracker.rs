@@ -12,13 +12,12 @@ use miden_protocol::note::{
     NoteMetadata,
     Nullifier,
 };
-use miden_protocol::transaction::TransactionId;
 use miden_standards::note::NetworkAccountTarget;
 
 use crate::ClientError;
 use crate::rpc::domain::note::CommittedNote;
 use crate::store::{InputNoteRecord, NoteRecordError, OutputNoteRecord};
-use crate::transaction::{TransactionRecord, TransactionStatus};
+use crate::transaction::{ConsumerTransaction, TransactionRecord, TransactionStatus};
 
 // NOTE CONSUMPTION
 // ================================================================================================
@@ -251,10 +250,11 @@ impl NoteUpdateTracker {
     /// unchanged.
     pub(crate) fn apply_transaction_discarded(
         &mut self,
-        transaction_id: TransactionId,
+        account_id: AccountId,
+        transaction: ConsumerTransaction,
     ) -> Result<(), NoteRecordError> {
         for note in self.input_notes.values_mut() {
-            if note.record.transaction_discarded(transaction_id)? {
+            if note.record.transaction_discarded(account_id, transaction)? {
                 // Mark the changed note for storage.
                 note.inner_mut();
             }
@@ -509,8 +509,9 @@ impl NoteUpdateTracker {
         let input_present = self.has_input_note_with_nullifier(nullifier);
 
         if let Some(input_note_update) = self.get_input_note_update_by_nullifier(nullifier) {
-            if let Some(consumer_transaction) = committed_transactions
-                .find(|t| input_note_update.inner().consumer_transaction_id() == Some(&t.id))
+            let note = input_note_update.inner();
+            if let Some(consumer_transaction) =
+                committed_transactions.find(|t| is_processed_by(note, nullifier, t))
             {
                 // The note was being processed by a local transaction that just got committed
                 if let TransactionStatus::Committed { block_number, .. } =
@@ -595,6 +596,25 @@ impl NoteUpdateTracker {
     }
 }
 
+/// Returns `true` if the committed `transaction` is the local transaction that was processing
+/// `note`.
+///
+/// The note of a guarded transaction does not have the transaction ID. Its consumer is the
+/// committed transaction of the same account that consumed the nullifier of the note.
+fn is_processed_by(
+    note: &InputNoteRecord,
+    nullifier: Nullifier,
+    transaction: &TransactionRecord,
+) -> bool {
+    match note.processing_transaction() {
+        Some(ConsumerTransaction::Guarded) => {
+            note.consumer_account() == Some(transaction.details.account_id)
+                && transaction.details.input_note_nullifiers.contains(&nullifier.as_word())
+        },
+        _ => note.consumer_transaction_id() == Some(&transaction.id),
+    }
+}
+
 // TESTS
 // ================================================================================================
 
@@ -623,9 +643,9 @@ mod tests {
     use miden_standards::note::StandardNote;
 
     use super::{NoteConsumption, NoteUpdateTracker, NoteUpdateType};
-    use crate::store::input_note_states::{NoteSubmissionData, ProcessingUnauthenticatedNoteState};
+    use crate::store::input_note_states::{NoteProcessingData, ProcessingUnauthenticatedNoteState};
     use crate::store::{InputNoteRecord, InputNoteState};
-    use crate::transaction::TransactionRecord;
+    use crate::transaction::{ConsumerTransaction, TransactionRecord};
 
     // HELPERS
     // --------------------------------------------------------------------------------------------
@@ -652,10 +672,12 @@ mod tests {
         let state = ProcessingUnauthenticatedNoteState {
             metadata: note_metadata(sender),
             after_block_num: BlockNumber::from(0u32),
-            submission_data: NoteSubmissionData {
+            submission_data: NoteProcessingData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction: TransactionId::from_raw(Word::default()),
+                consumer_transaction: ConsumerTransaction::Known(TransactionId::from_raw(
+                    Word::default(),
+                )),
             },
         };
         InputNoteRecord::new(note_details(seed), NoteAttachments::empty(), Some(0), state.into())
@@ -670,10 +692,10 @@ mod tests {
         let state = ProcessingUnauthenticatedNoteState {
             metadata: note_metadata(sender),
             after_block_num: BlockNumber::from(3u32),
-            submission_data: NoteSubmissionData {
+            submission_data: NoteProcessingData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction,
+                consumer_transaction: ConsumerTransaction::Known(consumer_transaction),
             },
         };
         InputNoteRecord::new(note_details(seed), NoteAttachments::empty(), Some(0), state.into())
@@ -745,7 +767,9 @@ mod tests {
             )
             .unwrap();
 
-        tracker.apply_transaction_discarded(discarded_tx).unwrap();
+        tracker
+            .apply_transaction_discarded(sender, ConsumerTransaction::Known(discarded_tx))
+            .unwrap();
 
         let state_of = |tracker: &NoteUpdateTracker, id: NoteId| {
             tracker.input_note_by_id(id).map(|note| note.state().clone()).unwrap()

@@ -162,6 +162,17 @@ CREATE TABLE transactions (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX idx_transactions_pending ON transactions(status_variant) WHERE status_variant = 0;
 
+-- Transactions that a guardian executes. Their transaction IDs are not known, so the account identifies them.
+CREATE TABLE guarded_transactions (
+    account_id BLOB NOT NULL,                        -- ID of the account that the transaction changes
+    details BLOB NOT NULL,                           -- Serialized transaction details
+    summary_commitment BLOB NOT NULL,                -- Commitment of the transaction summary
+    account_header BLOB NOT NULL,                    -- Serialized account header after the transaction, without the fee
+    account_patch BLOB NOT NULL,                     -- Serialized account patch of the transaction, without the fee
+    discard_cause INTEGER NULL,                      -- Reason for the discard, or NULL while the client waits for the transaction
+    PRIMARY KEY (account_id)
+) WITHOUT ROWID, STRICT;
+
 
 CREATE TABLE transaction_logs (
     transaction_id BLOB NOT NULL,                    -- ID of the transaction that emitted the log

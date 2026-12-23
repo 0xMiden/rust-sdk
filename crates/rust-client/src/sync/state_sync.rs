@@ -9,6 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountHeader, AccountId, StorageSlotType};
 use miden_protocol::assembly::mast::MastForest;
+use miden_protocol::asset::{AssetId, AssetVault};
 use miden_protocol::block::account_tree::{AccountIdKey, AccountWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::MerklePath;
@@ -45,7 +46,14 @@ use crate::rpc::{AccountStateAt, NodeRpcClient, RpcError};
 use crate::store::input_note_states::UnverifiedNoteState;
 use crate::store::{InputNoteRecord, OutputNoteRecord, StoreError};
 use crate::sync::{NoteContentFetch, ResolvedSyncNotesBlock, SyncedNote, sync_notes_with_content};
-use crate::transaction::TransactionRecord;
+use crate::transaction::{
+    ConsumerTransaction,
+    GuardedOutcome,
+    GuardedTransactionRecord,
+    TransactionRecord,
+    derive_account_update,
+    has_executed_transaction,
+};
 
 /// Maximum number of `get_account` requests kept in flight while syncing the state.
 pub(crate) const MAX_CONCURRENT_ACCOUNT_FETCHES: usize = 4;
@@ -147,6 +155,26 @@ pub struct StateSyncInput {
     pub output_notes: Vec<OutputNoteRecord>,
     /// Transactions to track for commitment or discard during sync.
     pub uncommitted_transactions: Vec<TransactionRecord>,
+    /// Transactions that other parties execute, to find in the synced blocks or to discard.
+    pub guarded_transactions: Vec<GuardedTransactionState>,
+    /// The asset in which accounts pay the transaction fee.
+    pub fee_asset_id: AssetId,
+}
+
+/// A guarded transaction, with the data that the sync needs to derive the new state of a private
+/// account.
+///
+/// The node holds only a commitment to the state of a private account. So the sync applies the
+/// account change of the transaction and the fee that the transaction paid to the account, and
+/// accepts the result only if it has the final state commitment of the included transaction.
+#[derive(Debug, Clone)]
+pub struct GuardedTransactionState {
+    /// The guarded transaction.
+    pub transaction: GuardedTransactionRecord,
+    /// The vault of a private account at the initial state of the transaction. The sync subtracts
+    /// the fee from it to derive the final vault root. `None` for a public account, or if the
+    /// account is no longer at that state.
+    pub initial_vault: Option<AssetVault>,
 }
 
 // SYNC CALLBACKS
@@ -339,13 +367,16 @@ impl StateSync {
             input_notes,
             output_notes,
             uncommitted_transactions,
+            guarded_transactions,
+            fee_asset_id,
         } = input;
 
         let note_tags = Arc::new(note_tags);
         let account_ids: Vec<AccountId> = accounts.iter().map(AccountHeader::id).collect();
 
         let note_updates = NoteUpdateTracker::new(input_notes, output_notes);
-        let transaction_updates = TransactionUpdateTracker::new(uncommitted_transactions);
+        let transaction_updates =
+            TransactionUpdateTracker::new(uncommitted_transactions, guarded_transactions);
         let mut account_updates = AccountUpdateTracker::default();
 
         let Some(sync_data) =
@@ -358,6 +389,7 @@ impl StateSync {
                 superseded_states: Vec::new(),
                 note_updates,
                 transaction_updates,
+                fee_asset_id,
                 account_updates,
                 code_registry_update: None,
             });
@@ -395,6 +427,7 @@ impl StateSync {
             superseded_states,
             note_updates,
             transaction_updates,
+            fee_asset_id,
             account_updates,
             code_registry_update: None,
         })
@@ -414,6 +447,8 @@ impl StateSync {
             superseded_states,
             note_updates,
             transaction_updates,
+            fee_asset_id,
+            account_updates,
             ..
         } = chain_sync_data;
 
@@ -432,6 +467,14 @@ impl StateSync {
                 note_updates,
             )
             .await?;
+
+        self.record_guarded_transactions(
+            &advance.transactions,
+            *fee_asset_id,
+            account_updates,
+            transaction_updates,
+        )
+        .await?;
 
         self.apply_transactions_and_nullifiers(
             &advance.chain_tip_header,
@@ -467,7 +510,16 @@ impl StateSync {
         // Release notes after the nullifier check. Keep notes consumed on chain in their consumed
         // state.
         for transaction in transaction_updates.discarded_transactions() {
-            note_updates.apply_transaction_discarded(transaction.id)?;
+            note_updates.apply_transaction_discarded(
+                transaction.details.account_id,
+                ConsumerTransaction::Known(transaction.id),
+            )?;
+        }
+        for (account_id, outcome) in transaction_updates.guarded_outcomes() {
+            if matches!(outcome, GuardedOutcome::Discarded(_)) {
+                note_updates
+                    .apply_transaction_discarded(*account_id, ConsumerTransaction::Guarded)?;
+            }
         }
 
         let mut partial_blockchain_updates = PartialBlockchainUpdates::default();
@@ -1038,6 +1090,58 @@ impl StateSync {
         Ok(())
     }
 
+    /// Finds the guarded transactions among the included transactions, and records them with their
+    /// IDs.
+    ///
+    /// An included transaction must start from the initial state of the guarded transaction and
+    /// consume its input notes. The new state of a public account must record that the account
+    /// executed the summary. For a private account, the state that the sync derives must be the
+    /// final state of the included transaction, and becomes the new state of the account.
+    async fn record_guarded_transactions(
+        &self,
+        transactions: &[RpcTransactionRecord],
+        fee_asset_id: AssetId,
+        account_updates: &mut AccountUpdateTracker,
+        transaction_updates: &mut TransactionUpdateTracker,
+    ) -> Result<(), ClientError> {
+        for record in transactions {
+            let header = &record.transaction_header;
+            let account_id = header.account_id();
+            let Some(guarded) = transaction_updates.guarded_candidate(header) else {
+                continue;
+            };
+
+            let is_executed = if account_id.is_private() {
+                let logs = self
+                    .rpc_api
+                    .get_transaction_logs(account_id, header.id())
+                    .await?
+                    .map_or_default(|info| info.logs);
+                let account_update = derive_account_update(
+                    guarded,
+                    header.final_state_commitment(),
+                    fee_asset_id,
+                    &logs,
+                );
+                let is_derived = account_update.is_some();
+                if let Some((new_header, patch)) = account_update {
+                    account_updates.apply_private_account_update(new_header, patch);
+                }
+                is_derived
+            } else {
+                let summary_commitment = guarded.transaction.summary_commitment;
+                account_updates
+                    .public_updates_of(account_id)
+                    .any(|update| has_executed_transaction(update, summary_commitment))
+            };
+            if is_executed {
+                transaction_updates.record_guarded_transaction(header);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Marks output notes that were erased by same-batch note erasure as consumed.
     ///
     /// When a note is created and consumed in the same batch, note erasure removes it from the
@@ -1578,6 +1682,8 @@ pub struct ChainSyncData {
     /// built has to track them here, or this sync's verdicts have no record to apply to.
     pub(crate) note_updates: NoteUpdateTracker,
     transaction_updates: TransactionUpdateTracker,
+    /// The asset in which accounts pay the transaction fee.
+    fee_asset_id: AssetId,
     /// Account updates as the sync derived them. The client adds the witnesses of the accounts it
     /// keeps fresh, which the sync only queries when their state changed.
     pub(super) account_updates: AccountUpdateTracker,
@@ -1829,6 +1935,10 @@ mod tests {
             input_notes: vec![],
             output_notes: vec![],
             uncommitted_transactions: vec![],
+            guarded_transactions: vec![],
+            fee_asset_id: AssetId::new_fungible(
+                ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap(),
+            ),
         }
     }
 
@@ -2648,6 +2758,8 @@ mod tests {
             input_notes,
             output_notes: vec![],
             uncommitted_transactions: vec![],
+            guarded_transactions: vec![],
+            fee_asset_id: mock_rpc.protocol_config().fee_asset_id(),
         };
 
         let header = current_header(&mock_rpc, &partial_mmr);
@@ -3127,6 +3239,8 @@ mod tests {
             input_notes: vec![],
             output_notes: vec![output_note],
             uncommitted_transactions: vec![],
+            guarded_transactions: vec![],
+            fee_asset_id: mock_rpc.protocol_config().fee_asset_id(),
         };
 
         let header = current_header(&mock_rpc, &partial_mmr);

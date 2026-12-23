@@ -2,7 +2,10 @@
 
 mod record;
 pub use record::{
+    ConsumerTransaction,
     DiscardCause,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,

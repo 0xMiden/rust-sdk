@@ -5,6 +5,9 @@
 ### Breaking Changes
 
 * [BREAKING][arch][all] Updated the protocol crates to `1.0.0-rc.2`. The logs of private accounts are public, so `TransactionLogsInfo` has a `logs` field instead of `log_details`, `logs()` and `logs_commitment()`. `miden_client::transaction` exports `TransactionLogsCollection` instead of `TransactionLogDetails` and `PublicTransactionLogs`.
+* [BREAKING][type][rust] Added `Client::save_guarded_transaction` to track a multisig transaction that a guardian executes from its signed summary. `Client::get_guarded_transactions` returns it until sync finds it in a block and records it as a committed transaction. An account cannot have a guarded transaction and a pending transaction at the same time. `Client::discard_guarded_transaction` discards it ([#2884](https://github.com/0xMiden/rust-sdk/pull/2884)).
+* [BREAKING][type][rust] A note that a guarded transaction is consuming has no transaction ID, so the processing note states use the new `NoteProcessingData` instead of `NoteSubmissionData`, and `InputNoteRecord::consumed_locally`, `InputNoteRecord::transaction_discarded` and `TransactionRequestError::InputNoteBeingProcessed` use the new `ConsumerTransaction` enum instead of a `TransactionId` ([#2884](https://github.com/0xMiden/rust-sdk/pull/2884)).
+* [BREAKING][type][rust,store] `StateSyncInput` has the `guarded_transactions` and `fee_asset_id` fields. Implementations of `Store` must provide `insert_guarded_transaction` and `get_guarded_transactions`, and `Store::apply_state_sync` must handle `TransactionUpdates::guarded_outcomes` and `AccountUpdates::updated_private_accounts` ([#2884](https://github.com/0xMiden/rust-sdk/pull/2884)).
 
 ## 1.0.0-rc.1 (2026-12-18)
 

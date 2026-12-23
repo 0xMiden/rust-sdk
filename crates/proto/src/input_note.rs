@@ -402,7 +402,7 @@ impl From<&NoteSubmissionData> for proto::NoteSubmissionData {
         Self {
             submitted_at: data.submitted_at,
             consumer_account: Some(data.consumer_account.into()),
-            consumer_transaction: Some(data.consumer_transaction.into()),
+            consumer_transaction: data.consumer_transaction.map(Into::into),
         }
     }
 }
@@ -417,12 +417,10 @@ impl TryFrom<proto::NoteSubmissionData> for NoteSubmissionData {
             submitted_at: data.submitted_at,
             consumer_account: required(data.consumer_account, MESSAGE, "consumer account")?
                 .decode_and_verify()?,
-            consumer_transaction: required(
-                data.consumer_transaction,
-                MESSAGE,
-                "consumer transaction",
-            )?
-            .decode_and_verify()?,
+            consumer_transaction: data
+                .consumer_transaction
+                .map(DecodeMessageExt::decode_and_verify)
+                .transpose()?,
         })
     }
 }
@@ -463,7 +461,7 @@ mod tests {
         let submission = NoteSubmissionData {
             submitted_at: Some(10),
             consumer_account: account,
-            consumer_transaction: TransactionId::from_raw(Word::empty()),
+            consumer_transaction: Some(TransactionId::from_raw(Word::empty())),
         };
         // Distinct block numbers, so a swap between two of them fails the comparison.
         let after = BlockNumber::from(2u32);

@@ -5,6 +5,7 @@ use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
 use miden_client_core::sync::{NoteTagRecord, NoteTagSource, PublicAccountUpdate, StateSyncUpdate};
+use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::address::Address;
 use miden_protocol::block::BlockNumber;
@@ -17,11 +18,7 @@ use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::note::apply_note_updates_tx;
 use crate::settings::protocol_config_key;
 use crate::sql_error::SqlResultExt;
-use crate::transaction::{
-    remove_transaction_account_updates,
-    remove_transaction_records,
-    upsert_transaction_record,
-};
+use crate::transaction::{update_expected_transactions, upsert_transaction_record};
 use crate::{insert_sql, proto, subst, with_write_tx};
 
 impl SqliteStore {
@@ -174,18 +171,15 @@ impl SqliteStore {
             {
                 upsert_transaction_record(db_tx, transaction_record)?;
             }
-            remove_transaction_account_updates(
-                db_tx,
-                transaction_updates.updated_transaction_ids(),
-            )?;
-            remove_transaction_records(db_tx, transaction_updates.replaced_transactions())?;
+            update_expected_transactions(db_tx, &transaction_updates)?;
 
-            // Remove the account states that the discarded transactions made.
-            Self::undo_account_state(
-                db_tx,
-                &mut smt_forest,
-                transaction_updates.undone_account_states(),
-            )?;
+            // Remove the accounts that are originated from the discarded transactions
+            let discarded_states: Vec<(AccountId, Word)> = transaction_updates
+                .discarded_transactions()
+                .map(|tx| (tx.details.account_id, tx.details.final_account_state))
+                .collect();
+
+            Self::undo_account_state(db_tx, &mut smt_forest, &discarded_states)?;
 
             // Update public accounts on the db that have been updated onchain
             for update in account_updates.updated_public_accounts() {

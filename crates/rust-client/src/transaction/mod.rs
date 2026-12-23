@@ -151,6 +151,7 @@ pub mod trace;
 pub use miden_client_core::transaction::{
     BatchStoreUpdate,
     DiscardCause,
+    ExpectedTransaction,
     ExpectedTransactionStoreUpdate,
     TransactionDetails,
     TransactionRecord,
@@ -256,6 +257,15 @@ where
         self.store.get_transactions(filter).await.map_err(Into::into)
     }
 
+    /// Returns the expected transactions: at most one for each account.
+    ///
+    /// A transaction that another party executes is expected until the sync finds it in a block.
+    /// Then [`Self::get_transactions`] returns it as a committed transaction. The result includes
+    /// an expected transaction that was discarded until its account saves another one.
+    pub async fn get_expected_transactions(&self) -> Result<Vec<ExpectedTransaction>, ClientError> {
+        self.store.get_expected_transactions().await.map_err(Into::into)
+    }
+
     /// Returns the logs that a tracked transaction emitted, in emission order.
     ///
     /// The store records the logs when the transaction is applied, so this method does not contact
@@ -354,18 +364,19 @@ where
         Ok(tx_id)
     }
 
-    /// Saves a transaction that a guardian executes as expected, and returns its provisional ID.
+    /// Saves a transaction that a guardian executes as the expected transaction of its account.
     ///
     /// Call this before the summary goes to the party that executes the transaction. The store
-    /// keeps the transaction under the commitment of its summary, reserves its input notes, and
-    /// does not change the account. The sync finds the transaction in a block by its account, its
-    /// initial account state and its notes, and commits it under its real ID. For a private
-    /// account, the sync derives the new account state from the summary and the fee that the
-    /// transaction paid. If it cannot, it locks the account.
+    /// reserves the input notes of the transaction and does not change the account. The sync finds
+    /// the transaction in a block by its account, its initial account state and its notes, and
+    /// records it as a committed transaction with its ID. For a private account, the sync derives
+    /// the new account state from the summary and the fee that the transaction paid. If it cannot,
+    /// it locks the account.
     ///
     /// The account cannot submit another transaction until this one commits or is discarded. The
     /// sync discards it when it expires, or when another transaction changes the account or
-    /// consumes one of its input notes.
+    /// consumes one of its input notes. [`Self::get_expected_transactions`] returns the transaction
+    /// until it commits or until the account saves another one.
     ///
     /// If another transaction changes the account first, the guardian can still execute the summary
     /// from the new account state. Save the summary again to track it.
@@ -374,18 +385,18 @@ where
     ///
     /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account.
     /// - Returns [`ClientError::AccountLocked`] if the account is locked.
-    /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account has another pending or
-    ///   expected transaction.
+    /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account has a pending transaction
+    ///   or waits for another expected transaction.
     /// - Returns [`ClientError::TransactionExpired`] if the transaction expired at or before the
     ///   sync height of the client.
     /// - Returns [`ClientError::AccountError`] if the summary does not apply to the account.
     pub async fn save_guarded_transaction(
         &self,
         transaction: &GuardedTransaction,
-    ) -> Result<TransactionId, ClientError> {
+    ) -> Result<(), ClientError> {
         let summary = transaction.summary();
+        let summary_commitment = summary.to_commitment();
         let account_id = summary.account_delta().id();
-        let transaction_id = transaction.provisional_id();
 
         let account_record = self
             .store
@@ -397,16 +408,25 @@ where
         }
         let account = Account::try_from(account_record)?;
 
-        // The same summary replaces its record.
-        let uncommitted = self.uncommitted_transactions(&[account_id]).await?;
-        if let Some(other) = uncommitted.iter().find(|other| other.id != transaction_id) {
-            return Err(awaits_transaction(other));
+        let pending = self.store.get_transactions(TransactionFilter::Uncommitted).await?;
+        if let Some(pending) = pending.iter().find(|tx| tx.details.account_id == account_id) {
+            return Err(ClientError::AccountAwaitsTransaction {
+                account_id,
+                transaction_id: Some(pending.id),
+            });
+        }
+        // The same summary replaces the expected transaction.
+        let awaits_other_summary = self.waiting_transactions().await?.iter().any(|expected| {
+            expected.account_id() == account_id && expected.summary_commitment != summary_commitment
+        });
+        if awaits_other_summary {
+            return Err(ClientError::AccountAwaitsTransaction { account_id, transaction_id: None });
         }
 
         let sync_height = self.store.get_sync_height().await?;
         let expiration_block_num = transaction.expiration_block_num();
         if expiration_block_num <= sync_height {
-            return Err(ClientError::TransactionExpired { transaction_id, expiration_block_num });
+            return Err(ClientError::TransactionExpired { account_id, expiration_block_num });
         }
 
         let account_patch = transaction.account_patch(&account)?;
@@ -428,13 +448,18 @@ where
             expiration_block_num,
             creation_timestamp: self.store.get_current_timestamp().unwrap_or_default(),
         };
-        let record =
-            TransactionRecord::new(transaction_id, details, None, TransactionStatus::Expected);
+        let expected_transaction = ExpectedTransaction {
+            details,
+            summary_commitment,
+            final_account_header: AccountHeader::from(&final_account),
+            account_patch,
+            discard_cause: None,
+        };
 
         let note_updates = self
             .transaction_note_updates(
                 account_id,
-                transaction_id,
+                None,
                 summary.input_notes(),
                 summary.output_notes(),
                 &[],
@@ -445,17 +470,15 @@ where
 
         self.store
             .insert_expected_transaction(ExpectedTransactionStoreUpdate::new(
-                record,
-                AccountHeader::from(&final_account),
-                account_patch,
+                expected_transaction,
                 note_updates,
                 new_tags,
             ))
             .await?;
-        Ok(transaction_id)
+        Ok(())
     }
 
-    /// Returns an error if one of the accounts has an expected transaction.
+    /// Returns an error if the client waits for the expected transaction of one of the accounts.
     ///
     /// The account does not hold the changes of an expected transaction. So another transaction
     /// would start from the same account state, and only one of the two could commit.
@@ -463,21 +486,23 @@ where
         &self,
         account_ids: &[AccountId],
     ) -> Result<(), ClientError> {
-        let uncommitted = self.uncommitted_transactions(account_ids).await?;
-        match uncommitted.iter().find(|tx| tx.status == TransactionStatus::Expected) {
-            Some(transaction) => Err(awaits_transaction(transaction)),
+        let waiting = self.waiting_transactions().await?;
+        match waiting.iter().find(|expected| account_ids.contains(&expected.account_id())) {
+            Some(expected) => Err(ClientError::AccountAwaitsTransaction {
+                account_id: expected.account_id(),
+                transaction_id: None,
+            }),
             None => Ok(()),
         }
     }
 
-    /// Returns the pending and the expected transactions of the accounts.
-    async fn uncommitted_transactions(
+    /// Returns the expected transactions that are not discarded.
+    pub(crate) async fn waiting_transactions(
         &self,
-        account_ids: &[AccountId],
-    ) -> Result<Vec<TransactionRecord>, ClientError> {
-        let mut uncommitted = self.store.get_transactions(TransactionFilter::Uncommitted).await?;
-        uncommitted.retain(|transaction| account_ids.contains(&transaction.details.account_id));
-        Ok(uncommitted)
+    ) -> Result<Vec<ExpectedTransaction>, ClientError> {
+        let mut transactions = self.store.get_expected_transactions().await?;
+        transactions.retain(ExpectedTransaction::is_waiting);
+        Ok(transactions)
     }
 
     /// Creates and executes a transaction specified by the request against the specified account,
@@ -712,13 +737,11 @@ where
                     TransactionRequestError::InputNoteAlreadyConsumed(note.details_commitment()),
                 ));
             }
-            if let Some(transaction_id) = note.consumer_transaction_id()
-                && note.is_processing()
-            {
+            if note.is_processing() {
                 return Err(ClientError::TransactionRequestError(
                     TransactionRequestError::InputNoteBeingProcessed {
                         note: note.details_commitment(),
-                        transaction_id: *transaction_id,
+                        transaction_id: note.consumer_transaction_id().copied(),
                     },
                 ));
             }
@@ -1519,7 +1542,7 @@ where
         let executed_tx = tx_result.executed_transaction();
         self.transaction_note_updates(
             executed_tx.account_id(),
-            executed_tx.id(),
+            Some(executed_tx.id()),
             executed_tx.tx_inputs().input_notes(),
             executed_tx.output_notes(),
             tx_result.future_notes(),
@@ -1528,13 +1551,13 @@ where
         .await
     }
 
-    /// Returns the note updates of a transaction of `account_id` with ID `transaction_id`: the new
-    /// output notes, the output notes that the client can consume, the future notes, and the input
-    /// notes that the transaction consumes.
+    /// Returns the note updates of a transaction of `account_id`: the new output notes, the output
+    /// notes that the client can consume, the future notes, and the input notes that the
+    /// transaction consumes. `transaction_id` is `None` for an expected transaction.
     async fn transaction_note_updates(
         &self,
         account_id: AccountId,
-        transaction_id: TransactionId,
+        transaction_id: Option<TransactionId>,
         input_notes: &InputNotes<InputNote>,
         output_notes: &RawOutputNotes,
         future_notes: &[(NoteDetails, NoteTag)],
@@ -1644,7 +1667,11 @@ where
 
         for mut input_note_record in consumed_notes {
             // An earlier save of the same expected transaction already reserved the note.
-            if input_note_record.consumer_transaction_id() == Some(&transaction_id) {
+            if transaction_id.is_none()
+                && input_note_record.is_processing()
+                && input_note_record.consumer_transaction_id().is_none()
+                && input_note_record.consumer_account() == Some(account_id)
+            {
                 continue;
             }
             if input_note_record.consumed_locally(account_id, transaction_id, current_timestamp)? {
@@ -1716,14 +1743,6 @@ fn expected_note_tags(note_updates: &NoteUpdates) -> Vec<NoteTagRecord> {
             }
         })
         .collect()
-}
-
-/// Returns the error for an account that waits for the expected `transaction`.
-fn awaits_transaction(transaction: &TransactionRecord) -> ClientError {
-    ClientError::AccountAwaitsTransaction {
-        account_id: transaction.details.account_id,
-        transaction_id: transaction.id,
-    }
 }
 
 /// Returns the note script with root `root` and only the code that it reaches in `forest`.

@@ -2,8 +2,8 @@
 //!
 //! The client gets the summary of a multisig transaction, saves it as an expected transaction, and
 //! then plays the role of the guardian: it signs the summary, executes and proves the transaction,
-//! and submits it without a local store update. The sync must find the transaction under its real
-//! ID.
+//! and submits it without a local store update. The sync must find the transaction and record it
+//! with its ID.
 
 use core::num::NonZeroU32;
 use std::sync::Arc;
@@ -199,6 +199,35 @@ async fn note_consumer(client: &TestClient, note: &Note) -> Option<TransactionId
     note.consumer_transaction_id().copied()
 }
 
+/// Checks that the client waits for the expected transaction of `account_id`.
+async fn assert_waiting(client: &TestClient, account_id: AccountId) {
+    let transactions = client.get_expected_transactions().await.unwrap();
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].account_id(), account_id);
+    assert!(transactions[0].is_waiting());
+}
+
+/// Returns the discard cause of the expected transaction of `account_id`.
+async fn discard_cause(client: &TestClient, account_id: AccountId) -> Option<DiscardCause> {
+    let transactions = client.get_expected_transactions().await.unwrap();
+    let transaction = transactions.iter().find(|tx| tx.account_id() == account_id).unwrap();
+    transaction.discard_cause
+}
+
+/// Checks that the expected transaction of `account_id` reserves `note`. The client does not know
+/// the ID of the consumer transaction.
+async fn assert_note_reserved(client: &TestClient, note: &Note, account_id: AccountId) {
+    let note = client.get_input_note(note.id()).await.unwrap().unwrap();
+    assert!(note.is_processing());
+    assert_eq!(note.consumer_account(), Some(account_id));
+    assert_eq!(note.consumer_transaction_id(), None);
+}
+
+async fn assert_note_available(client: &TestClient, note: &Note) {
+    let note = client.get_input_note(note.id()).await.unwrap().unwrap();
+    assert!(!note.is_processing() && !note.is_consumed());
+}
+
 async fn is_locked(client: &TestClient, account_id: AccountId) -> bool {
     client.account_reader(account_id).status().await.unwrap().is_locked()
 }
@@ -207,14 +236,14 @@ async fn is_locked(client: &TestClient, account_id: AccountId) -> bool {
 // ================================================================================================
 
 /// The sync finds the executed transaction of an expected transaction by its account, its initial
-/// state and its notes. It commits the transaction under its real ID, the account gets the network
-/// state, the input note is consumed by the transaction, and the output note is tracked. For a
-/// private account, the client derives the new state from the summary.
+/// state and its notes. It records the committed transaction with its ID, the account gets the
+/// network state, the input note is consumed by the transaction, and the output note is tracked.
+/// For a private account, the client derives the new state from the summary.
 #[rstest]
 #[case::private_account(AccountType::Private)]
 #[case::public_account(AccountType::Public)]
 #[tokio::test]
-async fn expected_transaction_commits_under_the_real_id(#[case] account_type: AccountType) {
+async fn expected_transaction_commits_with_its_id(#[case] account_type: AccountType) {
     let (mut client, rpc, account_id, faucet_id, note) = multisig_client(account_type).await;
     let request =
         consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
@@ -223,15 +252,14 @@ async fn expected_transaction_commits_under_the_real_id(#[case] account_type: Ac
     let final_commitment = result.executed_transaction().final_account().to_commitment();
 
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
-    assert_eq!(provisional_id, guarded.provisional_id());
-    assert_ne!(provisional_id, result.id());
-    assert_eq!(status(&client, provisional_id).await, Some(TransactionStatus::Expected));
-    assert_eq!(note_consumer(&client, &note).await, Some(provisional_id));
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    assert_waiting(&client, account_id).await;
+    assert!(transaction(&client, result.id()).await.is_none());
+    assert_note_reserved(&client, &note, account_id).await;
 
     prove_block_and_sync(&mut client, &rpc).await;
 
-    assert!(transaction(&client, provisional_id).await.is_none());
+    assert!(client.get_expected_transactions().await.unwrap().is_empty());
     let record = transaction(&client, result.id()).await.unwrap();
     assert!(matches!(record.status, TransactionStatus::Committed { .. }));
     assert_eq!(record.details.final_account_state, final_commitment);
@@ -249,8 +277,8 @@ async fn expected_transaction_commits_under_the_real_id(#[case] account_type: Ac
 }
 
 /// On a chain that charges a fee, the executed transaction creates the fee note, which is not in
-/// the summary. The sync still finds the transaction of the expected transaction and commits it
-/// under its real ID. The public account gets the network state.
+/// the summary. The sync still finds the transaction of the expected transaction and records it
+/// with its ID. The public account gets the network state.
 #[tokio::test]
 async fn expected_transaction_matches_a_transaction_that_pays_a_fee() {
     let (mut client, rpc, account) = Box::pin(multisig_client_with_fee_balance(1_000_000)).await;
@@ -274,10 +302,10 @@ async fn expected_transaction_matches_a_transaction_that_pays_a_fee() {
     let final_commitment = result.executed_transaction().final_account().to_commitment();
 
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
     prove_block_and_sync(&mut client, &rpc).await;
 
-    assert!(transaction(&client, provisional_id).await.is_none());
+    assert!(client.get_expected_transactions().await.unwrap().is_empty());
     assert!(matches!(
         status(&client, result.id()).await,
         Some(TransactionStatus::Committed { .. })
@@ -385,8 +413,8 @@ async fn private_account_derives_its_state_from_the_paid_fee(
 
 /// The network includes a transaction with the notes of the expected transaction but with another
 /// account change: here, the replay record of another summary. The sync finds the transaction by
-/// its notes and commits it under its real ID. The derived state does not match the network, so the
-/// sync locks the private account.
+/// its notes and records it with its ID. The derived state does not match the network, so the sync
+/// locks the private account.
 #[tokio::test]
 async fn expected_transaction_with_other_account_changes_commits_and_locks_the_account() {
     let (mut client, rpc, account_id, faucet_id, note) =
@@ -399,10 +427,10 @@ async fn expected_transaction_with_other_account_changes_commits_and_locks_the_a
     let (_, result) = submit_as_guardian(&mut client, account_id, other_request).await;
 
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
     prove_block_and_sync(&mut client, &rpc).await;
 
-    assert!(transaction(&client, provisional_id).await.is_none());
+    assert!(client.get_expected_transactions().await.unwrap().is_empty());
     assert!(matches!(
         status(&client, result.id()).await,
         Some(TransactionStatus::Committed { .. })
@@ -431,14 +459,11 @@ async fn expected_transaction_is_superseded_by_another_transaction(
     let summary = Box::pin(client.execute_for_summary(account_id, request)).await.unwrap();
 
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
     prove_block_and_sync(&mut client, &rpc).await;
 
-    assert_eq!(
-        status(&client, provisional_id).await,
-        Some(TransactionStatus::Discarded(DiscardCause::Superseded))
-    );
-    assert_eq!(note_consumer(&client, &note).await, None);
+    assert_eq!(discard_cause(&client, account_id).await, Some(DiscardCause::Superseded));
+    assert_note_available(&client, &note).await;
     assert_eq!(is_locked(&client, account_id).await, account_type == AccountType::Private);
 
     if account_type == AccountType::Public {
@@ -447,7 +472,7 @@ async fn expected_transaction_is_superseded_by_another_transaction(
             other_result.executed_transaction().final_account().to_commitment()
         );
         Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
-        assert_eq!(status(&client, provisional_id).await, Some(TransactionStatus::Expected));
+        assert_waiting(&client, account_id).await;
     }
 }
 
@@ -468,7 +493,7 @@ async fn expected_transaction_without_notes_matches_only_its_summary(
 
     let saved_summary = if executes_the_summary { summary } else { other_summary };
     let guarded = GuardedTransaction::from_multisig_summary(saved_summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
     prove_block_and_sync(&mut client, &rpc).await;
 
     if executes_the_summary {
@@ -478,10 +503,7 @@ async fn expected_transaction_without_notes_matches_only_its_summary(
         ));
     } else {
         assert!(transaction(&client, result.id()).await.is_none());
-        assert_eq!(
-            status(&client, provisional_id).await,
-            Some(TransactionStatus::Discarded(DiscardCause::Superseded))
-        );
+        assert_eq!(discard_cause(&client, account_id).await, Some(DiscardCause::Superseded));
     }
 }
 
@@ -529,20 +551,17 @@ async fn expected_transaction_that_never_lands_waits_and_expires() {
     let summary = Box::pin(client.execute_for_summary(account_id, request)).await.unwrap();
 
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
 
     rpc.advance_blocks(TX_DISCARD_DELTA + 1);
     client.sync_state().await.unwrap();
-    assert_eq!(status(&client, provisional_id).await, Some(TransactionStatus::Expected));
-    assert_eq!(note_consumer(&client, &note).await, Some(provisional_id));
+    assert_waiting(&client, account_id).await;
+    assert_note_reserved(&client, &note, account_id).await;
 
     rpc.advance_blocks(TX_DISCARD_DELTA);
     client.sync_state().await.unwrap();
-    assert_eq!(
-        status(&client, provisional_id).await,
-        Some(TransactionStatus::Discarded(DiscardCause::Expired))
-    );
-    assert_eq!(note_consumer(&client, &note).await, None);
+    assert_eq!(discard_cause(&client, account_id).await, Some(DiscardCause::Expired));
+    assert_note_available(&client, &note).await;
     assert_eq!(client.account_reader(account_id).commitment().await.unwrap(), commitment_before);
     assert!(!is_locked(&client, account_id).await);
 }
@@ -561,7 +580,7 @@ async fn expired_guarded_transaction_is_rejected() {
 
     let err = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap_err();
     assert!(matches!(err, ClientError::TransactionExpired { .. }), "got: {err:?}");
-    assert!(transaction(&client, guarded.provisional_id()).await.is_none());
+    assert!(client.get_expected_transactions().await.unwrap().is_empty());
 }
 
 /// While an expected transaction is open, the account cannot start another transaction: a local
@@ -574,10 +593,10 @@ async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
         consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
     let summary = Box::pin(client.execute_for_summary(account_id, request)).await.unwrap();
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    let provisional_id = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
 
-    let resaved = Box::pin(client.save_guarded_transaction(&guarded)).await;
-    assert_eq!(resaved.unwrap(), provisional_id);
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    assert_waiting(&client, account_id).await;
 
     let other_summary = Box::pin(
         client.execute_for_summary(account_id, empty_request(&auth_args(&client, 2).await)),
@@ -588,8 +607,7 @@ async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
     let err = Box::pin(client.save_guarded_transaction(&other)).await.unwrap_err();
     assert!(matches!(
         err,
-        ClientError::AccountAwaitsTransaction { transaction_id, .. }
-            if transaction_id == provisional_id
+        ClientError::AccountAwaitsTransaction { transaction_id: None, .. }
     ));
 
     // Execute and prove before the check, as a caller of the separate steps does.
@@ -627,7 +645,7 @@ async fn pending_transaction_blocks_a_guarded_transaction() {
     let err = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap_err();
     assert!(matches!(
         err,
-        ClientError::AccountAwaitsTransaction { transaction_id, .. } if transaction_id == pending_id
+        ClientError::AccountAwaitsTransaction { transaction_id: Some(id), .. } if id == pending_id
     ));
 
     prove_block_and_sync(&mut client, &rpc).await;

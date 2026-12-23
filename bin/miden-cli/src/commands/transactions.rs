@@ -6,6 +6,7 @@ use miden_client::block::BlockNumber;
 use miden_client::keystore::Keystore;
 use miden_client::store::{TransactionFilter, TransactionFilterQuery};
 use miden_client::transaction::{
+    ExpectedTransaction,
     ExpirationTransactionScript,
     SendNotesTransactionScript,
     TransactionRecord,
@@ -25,7 +26,6 @@ pub enum TransactionStatusFilter {
     Pending,
     Committed,
     Discarded,
-    Expected,
 }
 
 impl From<&TransactionStatusFilter> for TransactionStatusVariant {
@@ -34,7 +34,6 @@ impl From<&TransactionStatusFilter> for TransactionStatusVariant {
             TransactionStatusFilter::Pending => TransactionStatusVariant::Pending,
             TransactionStatusFilter::Committed => TransactionStatusVariant::Committed,
             TransactionStatusFilter::Discarded => TransactionStatusVariant::Discarded,
-            TransactionStatusFilter::Expected => TransactionStatusVariant::Expected,
         }
     }
 }
@@ -101,6 +100,16 @@ async fn list_transactions<AUTH: Keystore + Sync + 'static>(
         .await?;
 
     print_transactions_summary(&transactions);
+
+    // An expected transaction has no status of the filter, and the limit applies to the
+    // transactions that the client created.
+    if status.is_none() {
+        let mut expected = client.get_expected_transactions().await?;
+        expected.retain(|tx| account_id.is_none_or(|account_id| tx.account_id() == account_id));
+        if !expected.is_empty() {
+            print_expected_transactions(&expected);
+        }
+    }
     Ok(())
 }
 
@@ -135,7 +144,7 @@ fn print_transaction_details(transaction: &TransactionRecord) {
     table.add_row(vec![Cell::new("Status"), Cell::new(transaction.status.to_string())]);
 
     // The expiration block only bounds a transaction that isn't in a block yet.
-    if matches!(transaction.status, TransactionStatus::Pending | TransactionStatus::Expected) {
+    if transaction.status == TransactionStatus::Pending {
         table.add_row(vec![
             Cell::new("Expiration Block"),
             Cell::new(format_expiration_block(details.expiration_block_num)),
@@ -203,6 +212,30 @@ where
     println!("{table}");
 }
 
+/// Prints the transactions that other parties execute. The client does not know their IDs.
+fn print_expected_transactions(transactions: &[ExpectedTransaction]) {
+    let mut table = create_dynamic_table(&[
+        "Expected Transaction of Account",
+        "Status",
+        "Expiration Block",
+        "Input Notes Count",
+        "Output Notes Count",
+    ]);
+
+    for tx in transactions {
+        table.add_row(vec![
+            tx.account_id().to_string(),
+            tx.discard_cause
+                .map_or("Waiting".to_string(), |cause| format!("Discarded ({cause})")),
+            format_expiration_block(tx.details.expiration_block_num),
+            tx.details.input_note_nullifiers.len().to_string(),
+            tx.details.output_notes.num_notes().to_string(),
+        ]);
+    }
+
+    println!("{table}");
+}
+
 /// Returns the display name of the standard transaction script with the given root, if any.
 fn standard_transaction_script_name(root: TransactionScriptRoot) -> Option<&'static str> {
     if SendNotesTransactionScript::script_roots().contains(&root) {
@@ -258,7 +291,6 @@ mod tests {
     fn transaction_status_filter_selects_the_variant_of_its_status() {
         let cases = [
             (TransactionStatusFilter::Pending, TransactionStatus::Pending),
-            (TransactionStatusFilter::Expected, TransactionStatus::Expected),
             (
                 TransactionStatusFilter::Committed,
                 TransactionStatus::Committed {

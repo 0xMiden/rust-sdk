@@ -716,6 +716,7 @@ async fn sync_persists_auth_nodes_for_skipped_blocks() {
                 output_notes: vec![],
                 uncommitted_transactions: vec![],
                 expected_transactions: vec![],
+                expected_transaction_states: vec![],
             },
         )
         .await
@@ -805,6 +806,7 @@ async fn sync_state_no_redundant_get_account_calls() {
         output_notes: vec![],
         uncommitted_transactions: vec![],
         expected_transactions: vec![],
+        expected_transaction_states: vec![],
     };
     let state_sync_update = state_sync.sync_state(&genesis, &mut partial_mmr, input).await.unwrap();
 

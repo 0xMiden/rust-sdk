@@ -197,7 +197,7 @@ impl InputNoteState {
     pub(crate) fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: Option<TransactionId>,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         self.inner()
@@ -219,9 +219,10 @@ impl InputNoteState {
     /// transaction changes state; for any other state `None` is returned.
     pub(crate) fn transaction_discarded(
         &self,
-        transaction_id: TransactionId,
+        consumer_account: AccountId,
+        consumer_transaction: Option<TransactionId>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        self.inner().transaction_discarded(transaction_id)
+        self.inner().transaction_discarded(consumer_account, consumer_transaction)
     }
 }
 
@@ -338,7 +339,7 @@ pub trait NoteStateHandler {
     fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: Option<TransactionId>,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError>;
 
@@ -352,7 +353,8 @@ pub trait NoteStateHandler {
     /// proofs. Leaves notes in all other states unchanged.
     fn transaction_discarded(
         &self,
-        _transaction_id: TransactionId,
+        _consumer_account: AccountId,
+        _consumer_transaction: Option<TransactionId>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Ok(None)
     }
@@ -365,8 +367,10 @@ pub struct NoteSubmissionData {
     pub submitted_at: Option<u64>,
     /// The ID of the account that is consuming the note.
     pub consumer_account: AccountId,
-    /// The ID of the transaction that is consuming the note.
-    pub consumer_transaction: TransactionId,
+    /// The ID of the transaction that is consuming the note. `None` while the consumer is an
+    /// [`ExpectedTransaction`](crate::transaction::ExpectedTransaction), because the client does
+    /// not know its ID.
+    pub consumer_transaction: Option<TransactionId>,
 }
 
 // TESTS

@@ -73,7 +73,7 @@ impl NoteStateHandler for CommittedNoteState {
     fn consumed_locally(
         &self,
         consumer_account: miden_protocol::account::AccountId,
-        consumer_transaction: miden_protocol::transaction::TransactionId,
+        consumer_transaction: Option<miden_protocol::transaction::TransactionId>,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         let submission_data = NoteSubmissionData {

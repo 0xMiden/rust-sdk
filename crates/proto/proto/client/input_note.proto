@@ -100,6 +100,7 @@ message NoteSubmissionData {
   // Time at which the note was submitted, in seconds since the Unix epoch.
   optional uint64 submitted_at = 1;
   account.AccountId consumer_account = 2;
+  // Absent while the client does not know the ID of the transaction that consumes the note.
   .transaction.TransactionId consumer_transaction = 3;
 }
 

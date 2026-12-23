@@ -626,7 +626,7 @@ impl TestClient {
                     info!(tx_id = %transaction_id, %block_number, "Transaction committed");
                     break;
                 },
-                TransactionStatus::Pending | TransactionStatus::Expected => {
+                TransactionStatus::Pending => {
                     // Cooldown between polling iterations to reduce pressure on the node's rate
                     // limiter when many integration tests poll concurrently.
                     tokio::time::sleep(Duration::from_millis(500)).await;

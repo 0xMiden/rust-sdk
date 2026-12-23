@@ -21,7 +21,6 @@ use miden_protocol::account::{
     AccountCode,
     AccountHeader,
     AccountId,
-    AccountPatch,
     AccountStorage,
     StorageMapKey,
     StorageMapWitness,
@@ -51,6 +50,7 @@ use crate::rpc::encryption::TransactionEncryptionKey;
 use crate::sync::{NoteTagRecord, StateSyncUpdate};
 use crate::transaction::{
     BatchStoreUpdate,
+    ExpectedTransaction,
     ExpectedTransactionStoreUpdate,
     TransactionRecord,
     TransactionStoreUpdate,
@@ -173,8 +173,8 @@ pub trait Store: Send + Sync {
 
     /// Saves an expected transaction, atomically.
     ///
-    /// The store writes the record, the account change of the transaction and the note updates. It
-    /// does not change the account.
+    /// The store replaces the expected transaction that it holds for the same account, if any. It
+    /// also writes the note updates. It does not change the account.
     ///
     /// # Errors
     ///
@@ -186,12 +186,9 @@ pub trait Store: Send + Sync {
         update: ExpectedTransactionStoreUpdate,
     ) -> Result<(), StoreError>;
 
-    /// Returns the saved final account header and account patch of an expected transaction, or
-    /// `None` if the store holds no saved change for the transaction.
-    async fn get_transaction_account_update(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<Option<(AccountHeader, AccountPatch)>, StoreError>;
+    /// Returns the expected transactions: at most one for each account. The result includes the
+    /// discarded ones.
+    async fn get_expected_transactions(&self) -> Result<Vec<ExpectedTransaction>, StoreError>;
 
     // NOTES
     // --------------------------------------------------------------------------------------------
@@ -647,8 +644,8 @@ pub trait Store: Send + Sync {
     ///   - In turn, validating private account's state transitions. If a private account's
     ///     commitment locally does not match the `StateSyncUpdate` information, the account may be
     ///     locked.
-    ///   - Removing the records of the replaced transactions, and the saved account changes of the
-    ///     replaced, committed and discarded transactions.
+    /// - Removing the expected transactions that committed, and setting the discard cause of the
+    ///   expected transactions that were discarded.
     /// - Applying the new states of the private accounts whose expected transactions committed.
     /// - Storing new MMR authentication nodes.
     /// - Updating the tracked public accounts.

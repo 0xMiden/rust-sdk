@@ -544,12 +544,14 @@ pub enum TransactionRequestError {
     #[error("note with details commitment {} has already been consumed", .0.to_hex())]
     InputNoteAlreadyConsumed(NoteDetailsCommitment),
     #[error(
-        "note with details commitment {} is being consumed by pending transaction {transaction_id}",
-        note.to_hex()
+        "note with details commitment {} is being consumed by {}",
+        note.to_hex(),
+        transaction_id.map_or(String::from("an expected transaction"), |id| format!("pending transaction {id}"))
     )]
     InputNoteBeingProcessed {
         note: NoteDetailsCommitment,
-        transaction_id: TransactionId,
+        /// `None` if the consumer is an expected transaction.
+        transaction_id: Option<TransactionId>,
     },
     #[error(
         "output note declares sender {actual} but the transaction is executed by account {expected}"

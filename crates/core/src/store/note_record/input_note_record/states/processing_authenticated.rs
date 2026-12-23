@@ -71,7 +71,7 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
     fn consumed_locally(
         &self,
         _consumer_account: AccountId,
-        _consumer_transaction: TransactionId,
+        _consumer_transaction: Option<TransactionId>,
         _current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Err(NoteRecordError::NoteNotConsumable("Note being consumed".to_string()))
@@ -82,7 +82,7 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
         transaction_id: TransactionId,
         block_height: BlockNumber,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        if transaction_id != self.submission_data.consumer_transaction {
+        if self.submission_data.consumer_transaction.is_some_and(|id| id != transaction_id) {
             return Err(NoteRecordError::StateTransitionError(
                 "Transaction ID does not match the expected value".to_string(),
             ));
@@ -94,7 +94,10 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
                 inclusion_proof: self.inclusion_proof.clone(),
                 block_note_root: self.block_note_root,
                 nullifier_block_height: block_height,
-                submission_data: self.submission_data,
+                submission_data: NoteSubmissionData {
+                    consumer_transaction: Some(transaction_id),
+                    ..self.submission_data
+                },
                 consumed_tx_order: None,
             }
             .into(),
@@ -103,9 +106,12 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
 
     fn transaction_discarded(
         &self,
-        transaction_id: TransactionId,
+        consumer_account: AccountId,
+        consumer_transaction: Option<TransactionId>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        if transaction_id != self.submission_data.consumer_transaction {
+        if consumer_account != self.submission_data.consumer_account
+            || consumer_transaction != self.submission_data.consumer_transaction
+        {
             return Ok(None);
         }
 
@@ -128,7 +134,7 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
     }
 
     fn consumer_transaction_id(&self) -> Option<&TransactionId> {
-        Some(&self.submission_data.consumer_transaction)
+        self.submission_data.consumer_transaction.as_ref()
     }
 }
 

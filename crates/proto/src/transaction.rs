@@ -121,11 +121,10 @@ impl ProtobufValue for TransactionStatus {
     type Message = proto::TransactionStatus;
 
     fn to_proto(&self) -> Self::Message {
-        use proto::transaction_status::{Committed, Discarded, Expected, Pending, Status};
+        use proto::transaction_status::{Committed, Discarded, Pending, Status};
 
         let status = match self {
             TransactionStatus::Pending => Status::Pending(Pending {}),
-            TransactionStatus::Expected => Status::Expected(Expected {}),
             TransactionStatus::Committed { block_number, commit_timestamp } => {
                 Status::Committed(Committed {
                     block_number: Some((*block_number).into()),
@@ -147,7 +146,6 @@ impl ProtobufValue for TransactionStatus {
 
         match required(status.status, MESSAGE, "variant")? {
             Status::Pending(_) => Ok(TransactionStatus::Pending),
-            Status::Expected(_) => Ok(TransactionStatus::Expected),
             Status::Committed(committed) => Ok(TransactionStatus::Committed {
                 block_number: required(committed.block_number, MESSAGE, "block number")?
                     .decode_and_verify()?,

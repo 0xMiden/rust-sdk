@@ -219,16 +219,18 @@ pub enum ClientError {
         source: Box<ClientError>,
     },
     #[error(
-        "account {account_id} waits for the transaction {transaction_id}, so it cannot start \
-         another transaction until that transaction commits or is discarded"
+        "account {account_id} waits for {}, so it cannot start another transaction until that \
+         transaction commits or is discarded",
+        transaction_name(*transaction_id)
     )]
     AccountAwaitsTransaction {
         account_id: AccountId,
-        transaction_id: TransactionId,
+        /// `None` if the account waits for an expected transaction.
+        transaction_id: Option<TransactionId>,
     },
-    #[error("transaction {transaction_id} expired at block {expiration_block_num}")]
+    #[error("the transaction of account {account_id} expired at block {expiration_block_num}")]
     TransactionExpired {
-        transaction_id: TransactionId,
+        account_id: AccountId,
         expiration_block_num: BlockNumber,
     },
     #[error(
@@ -413,6 +415,14 @@ impl ClientError {
     }
 }
 
+/// Returns how an error message names a transaction. An expected transaction has no ID.
+fn transaction_name(transaction_id: Option<TransactionId>) -> String {
+    transaction_id.map_or_else(
+        || "an expected transaction".to_string(),
+        |transaction_id| format!("pending transaction {transaction_id}"),
+    )
+}
+
 /// Returns the hint for a [`TransactionRequestError`], if it has one.
 fn transaction_request_hint(err: &TransactionRequestError) -> Option<ErrorHint> {
     match err {
@@ -433,9 +443,10 @@ fn transaction_request_hint(err: &TransactionRequestError) -> Option<ErrorHint> 
         TransactionRequestError::InputNoteBeingProcessed { transaction_id, .. } => {
             Some(ErrorHint {
                 message: format!(
-                    "The note is an input of pending transaction {transaction_id}. Run `sync` \
+                    "The note is an input of {}. Run `sync` \
                      until that transaction is committed or discarded before consuming the \
-                     note again."
+                     note again.",
+                    transaction_name(*transaction_id)
                 ),
                 docs_url: Some(TROUBLESHOOTING_DOC),
             })

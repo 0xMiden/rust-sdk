@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use miden_protocol::Word;
-use miden_protocol::account::AccountId;
+use miden_protocol::account::{AccountHeader, AccountId, AccountPatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::{RawOutputNotes, TransactionId, TransactionScript};
 use miden_protocol::utils::serde::DeserializationError;
@@ -43,7 +43,7 @@ impl TransactionRecord {
         commit_timestamp: u64,
     ) -> bool {
         match self.status {
-            TransactionStatus::Pending | TransactionStatus::Expected => {
+            TransactionStatus::Pending => {
                 self.status = TransactionStatus::Committed {
                     block_number: commit_height,
                     commit_timestamp,
@@ -61,7 +61,7 @@ impl TransactionRecord {
     /// Will return true if the record was modified, false otherwise.
     pub fn discard_transaction(&mut self, cause: DiscardCause) -> bool {
         match self.status {
-            TransactionStatus::Pending | TransactionStatus::Expected => {
+            TransactionStatus::Pending => {
                 self.status = TransactionStatus::Discarded(cause);
                 true
             },
@@ -85,8 +85,7 @@ pub struct TransactionDetails {
     pub output_notes: RawOutputNotes,
     /// Block number for the block against which the transaction was executed.
     pub block_num: BlockNumber,
-    /// Block number at which the transaction was submitted. For an expected transaction, the sync
-    /// height at which the client saved it.
+    /// Block number at which the transaction was submitted.
     pub submission_height: BlockNumber,
     /// Block number at which the transaction is set to expire.
     pub expiration_block_num: BlockNumber,
@@ -144,11 +143,6 @@ pub enum TransactionStatus {
     },
     /// Transaction has been discarded and isn't included in the node.
     Discarded(DiscardCause),
-    /// Another party executes and submits the transaction, and the client expects it in a block.
-    /// The account does not hold its changes. Its input notes are reserved. Until the sync finds
-    /// the transaction in a block, the client does not know its real ID and its final account
-    /// state.
-    Expected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +150,6 @@ pub enum TransactionStatusVariant {
     Pending = 0,
     Committed = 1,
     Discarded = 2,
-    Expected = 3,
 }
 
 impl TransactionStatus {
@@ -165,7 +158,6 @@ impl TransactionStatus {
             TransactionStatus::Pending => TransactionStatusVariant::Pending,
             TransactionStatus::Committed { .. } => TransactionStatusVariant::Committed,
             TransactionStatus::Discarded(_) => TransactionStatusVariant::Discarded,
-            TransactionStatus::Expected => TransactionStatusVariant::Expected,
         }
     }
 }
@@ -178,7 +170,46 @@ impl fmt::Display for TransactionStatus {
                 write!(f, "Committed (Block: {block_number})")
             },
             TransactionStatus::Discarded(cause) => write!(f, "Discarded ({cause})"),
-            TransactionStatus::Expected => write!(f, "Expected"),
         }
+    }
+}
+
+// EXPECTED TRANSACTION
+// ================================================================================================
+
+/// A transaction that another party executes and submits, and that the client expects in a block.
+///
+/// The client does not know the transaction ID until the sync finds the transaction in a block. So
+/// the account identifies an expected transaction, and an account has at most one. The account does
+/// not hold the changes of the transaction, and the input notes of the transaction are reserved.
+///
+/// When the sync finds the transaction, a [`TransactionRecord`] with the transaction ID replaces
+/// the expected transaction.
+#[derive(Debug, Clone)]
+pub struct ExpectedTransaction {
+    /// Details of the transaction. The final account state does not include the fee, and the
+    /// submission height is the sync height at which the client saved the transaction.
+    pub details: TransactionDetails,
+    /// Commitment of the transaction summary that the other party executes.
+    pub summary_commitment: Word,
+    /// Final account header of the transaction, without the fee.
+    pub final_account_header: AccountHeader,
+    /// Account change of the transaction, without the fee.
+    pub account_patch: AccountPatch,
+    /// Reason for which the transaction can no longer commit. `None` while the client waits for the
+    /// transaction.
+    pub discard_cause: Option<DiscardCause>,
+}
+
+impl ExpectedTransaction {
+    /// Returns the ID of the account that the transaction changes.
+    pub fn account_id(&self) -> AccountId {
+        self.details.account_id
+    }
+
+    /// Returns `true` if the client waits for the transaction, and `false` if the transaction is
+    /// discarded.
+    pub fn is_waiting(&self) -> bool {
+        self.discard_cause.is_none()
     }
 }

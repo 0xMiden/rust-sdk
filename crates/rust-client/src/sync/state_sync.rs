@@ -47,7 +47,12 @@ use crate::rpc::{AccountStateAt, NodeRpcClient, RpcError};
 use crate::store::input_note_states::UnverifiedNoteState;
 use crate::store::{InputNoteRecord, OutputNoteRecord, StoreError};
 use crate::sync::{NoteContentFetch, ResolvedSyncNotesBlock, SyncedNote, sync_notes_with_content};
-use crate::transaction::{TransactionRecord, derive_account_update, has_executed_transaction};
+use crate::transaction::{
+    ExpectedTransaction,
+    TransactionRecord,
+    derive_account_update,
+    has_executed_transaction,
+};
 
 /// Maximum number of `get_account` requests kept in flight while syncing the state.
 pub(crate) const MAX_CONCURRENT_ACCOUNT_FETCHES: usize = 4;
@@ -149,9 +154,11 @@ pub struct StateSyncInput {
     pub output_notes: Vec<OutputNoteRecord>,
     /// Transactions to track for commitment or discard during sync.
     pub uncommitted_transactions: Vec<TransactionRecord>,
+    /// Transactions that other parties execute, to find in the synced blocks or to discard.
+    pub expected_transactions: Vec<ExpectedTransaction>,
     /// The data to derive the account state of the expected transactions of private accounts.
     /// Without it, the sync locks a private account when its expected transaction commits.
-    pub expected_transactions: Vec<ExpectedTransactionState>,
+    pub expected_transaction_states: Vec<ExpectedTransactionState>,
 }
 
 /// The data that the sync needs to derive the account state of an expected transaction of a private
@@ -162,10 +169,8 @@ pub struct StateSyncInput {
 /// accepts the result only if it has the final state commitment of the included transaction.
 #[derive(Debug, Clone)]
 pub struct ExpectedTransactionState {
-    /// Provisional ID of the transaction.
-    pub transaction_id: TransactionId,
     /// The final account header of the transaction, without the fee.
-    pub final_account_state: AccountHeader,
+    pub final_account_header: AccountHeader,
     /// The account change of the transaction, without the fee.
     pub account_patch: AccountPatch,
     /// The account vault at the initial state of the transaction.
@@ -365,13 +370,15 @@ impl StateSync {
             output_notes,
             uncommitted_transactions,
             expected_transactions,
+            expected_transaction_states,
         } = input;
 
         let note_tags = Arc::new(note_tags);
         let account_ids: Vec<AccountId> = accounts.iter().map(AccountHeader::id).collect();
 
         let note_updates = NoteUpdateTracker::new(input_notes, output_notes);
-        let transaction_updates = TransactionUpdateTracker::new(uncommitted_transactions);
+        let transaction_updates =
+            TransactionUpdateTracker::new(uncommitted_transactions, expected_transactions);
         let mut account_updates = AccountUpdateTracker::default();
 
         let Some(sync_data) =
@@ -384,7 +391,7 @@ impl StateSync {
                 superseded_states: Vec::new(),
                 note_updates,
                 transaction_updates,
-                expected_transactions,
+                expected_transaction_states,
                 account_updates,
                 code_registry_update: None,
             });
@@ -422,7 +429,7 @@ impl StateSync {
             superseded_states,
             note_updates,
             transaction_updates,
-            expected_transactions,
+            expected_transaction_states,
             account_updates,
             code_registry_update: None,
         })
@@ -442,7 +449,7 @@ impl StateSync {
             superseded_states,
             note_updates,
             transaction_updates,
-            expected_transactions,
+            expected_transaction_states,
             account_updates,
             ..
         } = chain_sync_data;
@@ -465,7 +472,7 @@ impl StateSync {
 
         self.reject_unconfirmed_matches(
             &advance.transactions,
-            expected_transactions,
+            expected_transaction_states,
             account_updates,
             transaction_updates,
         )
@@ -480,7 +487,7 @@ impl StateSync {
 
         self.derive_expected_account_updates(
             transaction_updates,
-            expected_transactions,
+            expected_transaction_states,
             account_updates,
         )
         .await?;
@@ -512,7 +519,13 @@ impl StateSync {
         // Release notes after the nullifier check. Keep notes consumed on chain in their consumed
         // state.
         for transaction in transaction_updates.discarded_transactions() {
-            note_updates.apply_transaction_discarded(transaction.id)?;
+            note_updates.apply_transaction_discarded(
+                transaction.details.account_id,
+                Some(transaction.id),
+            )?;
+        }
+        for (account_id, _) in transaction_updates.discarded_expected_transactions() {
+            note_updates.apply_transaction_discarded(account_id, None)?;
         }
 
         let mut partial_blockchain_updates = PartialBlockchainUpdates::default();
@@ -1070,14 +1083,6 @@ impl StateSync {
         transaction_updates
             .apply_sync_height_update(chain_tip_header.block_num(), self.tx_discard_delta);
 
-        for (provisional_id, transaction) in transaction_updates.replaced_transactions() {
-            note_updates.replace_consumer_transaction(
-                transaction.details.account_id,
-                provisional_id,
-                transaction.id,
-            )?;
-        }
-
         for transaction in transactions {
             // Transition tracked output notes to Committed using inclusion proofs from the
             // transaction sync response. This covers output notes regardless of whether their tags
@@ -1099,14 +1104,12 @@ impl StateSync {
     async fn derive_expected_account_updates(
         &self,
         transaction_updates: &TransactionUpdateTracker,
-        expected_transactions: &[ExpectedTransactionState],
+        expected_transaction_states: &[ExpectedTransactionState],
         account_updates: &mut AccountUpdateTracker,
     ) -> Result<(), ClientError> {
-        for (provisional_id, transaction) in transaction_updates.replaced_transactions() {
-            let Some(state) = expected_transactions
-                .iter()
-                .find(|state| state.transaction_id == provisional_id)
-            else {
+        for transaction in transaction_updates.committed_expected_transactions() {
+            let account_id = transaction.details.account_id;
+            let Some(state) = state_of(expected_transaction_states, account_id) else {
                 continue;
             };
 
@@ -1141,7 +1144,7 @@ impl StateSync {
             return Ok(account_update);
         }
 
-        let account_id = state.final_account_state.id();
+        let account_id = state.final_account_header.id();
         let logs = self.rpc_api.get_transaction_logs(account_id, transaction_id).await?;
         Ok(logs
             .and_then(|info| derive_account_update(state, final_account_state, Some(&info.logs))))
@@ -1155,21 +1158,19 @@ impl StateSync {
     async fn reject_unconfirmed_matches(
         &self,
         transactions: &[RpcTransactionRecord],
-        expected_transactions: &[ExpectedTransactionState],
+        expected_transaction_states: &[ExpectedTransactionState],
         account_updates: &AccountUpdateTracker,
         transaction_updates: &mut TransactionUpdateTracker,
     ) -> Result<(), ClientError> {
         for record in transactions {
             let header = &record.transaction_header;
-            let Some(provisional_id) = transaction_updates.match_without_notes(header) else {
+            let account_id = header.account_id();
+            let Some(expected) = transaction_updates.match_without_notes(header) else {
                 continue;
             };
 
-            let is_executed = if header.account_id().is_private() {
-                match expected_transactions
-                    .iter()
-                    .find(|state| state.transaction_id == provisional_id)
-                {
+            let is_executed = if account_id.is_private() {
+                match state_of(expected_transaction_states, account_id) {
                     Some(state) => self
                         .derive_expected_account_update(
                             state,
@@ -1182,11 +1183,11 @@ impl StateSync {
                 }
             } else {
                 account_updates
-                    .public_updates_of(header.account_id())
-                    .any(|update| has_executed_transaction(update, provisional_id))
+                    .public_updates_of(account_id)
+                    .any(|update| has_executed_transaction(update, expected.summary_commitment))
             };
             if !is_executed {
-                transaction_updates.reject_match(provisional_id);
+                transaction_updates.reject_match(account_id);
             }
         }
 
@@ -1713,6 +1714,14 @@ impl StateSync {
     }
 }
 
+/// Returns the state of the expected transaction of `account_id`.
+fn state_of(
+    states: &[ExpectedTransactionState],
+    account_id: AccountId,
+) -> Option<&ExpectedTransactionState> {
+    states.iter().find(|state| state.final_account_header.id() == account_id)
+}
+
 // CHAIN SYNC DATA
 // ================================================================================================
 
@@ -1734,7 +1743,7 @@ pub struct ChainSyncData {
     pub(crate) note_updates: NoteUpdateTracker,
     transaction_updates: TransactionUpdateTracker,
     /// The data to derive the account state of expected transactions.
-    expected_transactions: Vec<ExpectedTransactionState>,
+    expected_transaction_states: Vec<ExpectedTransactionState>,
     /// Account updates as the sync derived them. The client adds the witnesses of the accounts it
     /// keeps fresh, which the sync only queries when their state changed.
     pub(super) account_updates: AccountUpdateTracker,
@@ -1987,6 +1996,7 @@ mod tests {
             output_notes: vec![],
             uncommitted_transactions: vec![],
             expected_transactions: vec![],
+            expected_transaction_states: vec![],
         }
     }
 
@@ -2807,6 +2817,7 @@ mod tests {
             output_notes: vec![],
             uncommitted_transactions: vec![],
             expected_transactions: vec![],
+            expected_transaction_states: vec![],
         };
 
         let header = current_header(&mock_rpc, &partial_mmr);
@@ -3287,6 +3298,7 @@ mod tests {
             output_notes: vec![output_note],
             uncommitted_transactions: vec![],
             expected_transactions: vec![],
+            expected_transaction_states: vec![],
         };
 
         let header = current_header(&mock_rpc, &partial_mmr);

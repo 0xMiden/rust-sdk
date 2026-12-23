@@ -39,6 +39,7 @@ use miden_client_core::store::{
 use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
 use miden_client_core::transaction::{
     BatchStoreUpdate,
+    ExpectedTransaction,
     ExpectedTransactionStoreUpdate,
     TransactionRecord,
     TransactionStoreUpdate,
@@ -49,7 +50,6 @@ use miden_protocol::account::{
     AccountCode,
     AccountHeader,
     AccountId,
-    AccountPatch,
     AccountStorage,
     StorageMapKey,
     StorageMapWitness,
@@ -294,14 +294,8 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn get_transaction_account_update(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<Option<(AccountHeader, AccountPatch)>, StoreError> {
-        self.interact_with_connection(move |conn| {
-            SqliteStore::get_transaction_account_update(conn, transaction_id)
-        })
-        .await
+    async fn get_expected_transactions(&self) -> Result<Vec<ExpectedTransaction>, StoreError> {
+        self.interact_with_connection(SqliteStore::get_expected_transactions).await
     }
 
     async fn get_input_notes(

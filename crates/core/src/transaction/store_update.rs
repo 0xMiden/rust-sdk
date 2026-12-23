@@ -1,11 +1,10 @@
 use alloc::vec::Vec;
 
-use miden_protocol::account::{AccountHeader, AccountPatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{NoteDetails, NoteTag};
 use miden_protocol::transaction::ExecutedTransaction;
 
-use super::TransactionRecord;
+use super::ExpectedTransaction;
 use crate::store::NoteUpdates;
 use crate::sync::NoteTagRecord;
 
@@ -15,13 +14,8 @@ use crate::sync::NoteTagRecord;
 /// The data that the store writes to save an expected transaction.
 #[derive(Debug, Clone)]
 pub struct ExpectedTransactionStoreUpdate {
-    /// Record of the transaction, under its provisional ID.
-    record: TransactionRecord,
-    /// Final account header of the transaction, as far as the client knows it before the
-    /// transaction commits.
-    final_account_state: AccountHeader,
-    /// Account change that leads to `final_account_state`.
-    account_patch: AccountPatch,
+    /// The transaction to save.
+    transaction: ExpectedTransaction,
     /// Note changes of the transaction.
     note_updates: NoteUpdates,
     /// New note tags to track.
@@ -31,35 +25,16 @@ pub struct ExpectedTransactionStoreUpdate {
 impl ExpectedTransactionStoreUpdate {
     /// Creates a new [`ExpectedTransactionStoreUpdate`].
     pub fn new(
-        record: TransactionRecord,
-        final_account_state: AccountHeader,
-        account_patch: AccountPatch,
+        transaction: ExpectedTransaction,
         note_updates: NoteUpdates,
         new_tags: Vec<NoteTagRecord>,
     ) -> Self {
-        Self {
-            record,
-            final_account_state,
-            account_patch,
-            note_updates,
-            new_tags,
-        }
+        Self { transaction, note_updates, new_tags }
     }
 
-    /// Returns the record of the transaction.
-    pub fn record(&self) -> &TransactionRecord {
-        &self.record
-    }
-
-    /// Returns the final account header of the transaction, as far as the client knows it before
-    /// the transaction commits.
-    pub fn final_account_state(&self) -> &AccountHeader {
-        &self.final_account_state
-    }
-
-    /// Returns the account change that leads to [`Self::final_account_state`].
-    pub fn account_patch(&self) -> &AccountPatch {
-        &self.account_patch
+    /// Returns the transaction to save.
+    pub fn transaction(&self) -> &ExpectedTransaction {
+        &self.transaction
     }
 
     /// Returns the note changes of the transaction.

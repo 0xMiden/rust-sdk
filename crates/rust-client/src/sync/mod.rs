@@ -81,7 +81,7 @@ use crate::pswap::PswapChainObserver;
 use crate::rpc::AccountStateAt;
 use crate::rpc::domain::account::GetAccountRequest;
 use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
-use crate::transaction::{TransactionRecord, TransactionStatus};
+use crate::transaction::ExpectedTransaction;
 use crate::{Client, ClientError};
 mod block_header;
 pub use miden_client_core::sync::{NoteTagRecord, NoteTagSource};
@@ -430,8 +430,9 @@ where
 
         let uncommitted_transactions =
             self.store.get_transactions(TransactionFilter::Uncommitted).await?;
-        let expected_transactions =
-            self.expected_transaction_states(&uncommitted_transactions).await?;
+        let expected_transactions = self.waiting_transactions().await?;
+        let expected_transaction_states =
+            self.expected_transaction_states(&expected_transactions).await?;
 
         Ok(StateSyncInput {
             accounts,
@@ -440,6 +441,7 @@ where
             output_notes,
             uncommitted_transactions,
             expected_transactions,
+            expected_transaction_states,
         })
     }
 
@@ -451,16 +453,10 @@ where
     /// account if it commits.
     async fn expected_transaction_states(
         &self,
-        transactions: &[TransactionRecord],
+        transactions: &[ExpectedTransaction],
     ) -> Result<Vec<ExpectedTransactionState>, ClientError> {
-        let expected: Vec<&TransactionRecord> = transactions
-            .iter()
-            .filter(|transaction| {
-                transaction.status == TransactionStatus::Expected
-                    && transaction.details.account_id.is_private()
-            })
-            .collect();
-        if expected.is_empty() {
+        let mut private = transactions.iter().filter(|tx| tx.account_id().is_private()).peekable();
+        if private.peek().is_none() {
             return Ok(Vec::new());
         }
 
@@ -471,25 +467,19 @@ where
             .fee_asset_id();
 
         let mut states = Vec::new();
-        for transaction in expected {
-            let account_id = transaction.details.account_id;
-            let Some(account_record) = self.store.get_account(account_id).await? else {
+        for transaction in private {
+            let Some(account_record) = self.store.get_account(transaction.account_id()).await?
+            else {
                 continue;
             };
             let account = Account::try_from(account_record)?;
             if account.initial_commitment() != transaction.details.init_account_state {
                 continue;
             }
-            let Some((final_account_state, account_patch)) =
-                self.store.get_transaction_account_update(transaction.id).await?
-            else {
-                continue;
-            };
 
             states.push(ExpectedTransactionState {
-                transaction_id: transaction.id,
-                final_account_state,
-                account_patch,
+                final_account_header: transaction.final_account_header.clone(),
+                account_patch: transaction.account_patch.clone(),
                 initial_vault: account.vault().clone(),
                 fee_asset_id,
             });

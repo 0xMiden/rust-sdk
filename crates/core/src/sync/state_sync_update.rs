@@ -13,7 +13,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_protocol::{Felt, Word};
 
 use crate::store::NoteUpdates;
-use crate::transaction::{TransactionRecord, TransactionStatus};
+use crate::transaction::{DiscardCause, TransactionRecord, TransactionStatus};
 
 // STATE SYNC UPDATE
 // ================================================================================================
@@ -247,49 +247,47 @@ impl PartialBlockchainUpdates {
 pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
-    replaced: Vec<TransactionId>,
-    undone_account_states: Vec<(AccountId, Word)>,
+    committed_expected: Vec<AccountId>,
+    discarded_expected: Vec<(AccountId, DiscardCause)>,
 }
 
 impl TransactionUpdates {
-    /// Collects the terminal records. Pending and expected records need no store write.
+    /// Collects the terminal records. Pending records need no store write.
     pub fn new(records: impl IntoIterator<Item = TransactionRecord>) -> Self {
         let mut updates = Self::default();
         for record in records {
             match record.status {
                 TransactionStatus::Committed { .. } => updates.committed.push(record),
                 TransactionStatus::Discarded(_) => updates.discarded.push(record),
-                TransactionStatus::Pending | TransactionStatus::Expected => {},
+                TransactionStatus::Pending => {},
             }
         }
         updates
     }
 
-    /// Sets the provisional IDs of the expected transactions that the sync found under their real
-    /// IDs.
+    /// Sets the accounts whose expected transaction committed, and the accounts whose expected
+    /// transaction was discarded.
     #[must_use]
-    pub fn with_replaced_transactions(mut self, replaced: Vec<TransactionId>) -> Self {
-        self.replaced = replaced;
+    pub fn with_expected_transactions(
+        mut self,
+        committed: Vec<AccountId>,
+        discarded: Vec<(AccountId, DiscardCause)>,
+    ) -> Self {
+        self.committed_expected = committed;
+        self.discarded_expected = discarded;
         self
     }
 
-    /// Returns the provisional IDs of the expected transactions that this sync committed under
-    /// their real IDs. The store must remove the records under these IDs.
-    pub fn replaced_transactions(&self) -> &[TransactionId] {
-        &self.replaced
+    /// Returns the accounts whose expected transaction committed in this sync. The store must
+    /// remove these expected transactions, because the committed transactions contain their
+    /// records.
+    pub fn committed_expected_transactions(&self) -> &[AccountId] {
+        &self.committed_expected
     }
 
-    /// Sets the account states that the store must undo.
-    #[must_use]
-    pub fn with_undone_account_states(mut self, states: Vec<(AccountId, Word)>) -> Self {
-        self.undone_account_states = states;
-        self
-    }
-
-    /// Returns the account states that the store must undo. Each one is the final account state of
-    /// a discarded transaction whose changes the account holds.
-    pub fn undone_account_states(&self) -> &[(AccountId, Word)] {
-        &self.undone_account_states
+    /// Returns the accounts whose expected transaction was discarded in this sync, with the cause.
+    pub fn discarded_expected_transactions(&self) -> &[(AccountId, DiscardCause)] {
+        &self.discarded_expected
     }
 
     /// Returns the transactions committed in this sync.

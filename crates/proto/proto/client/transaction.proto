@@ -33,14 +33,10 @@ message TransactionStatus {
     DiscardCause cause = 1;
   }
 
-  // Another party executes and submits the transaction, and the client expects it in a block.
-  message Expected {}
-
   oneof status {
     Pending pending = 1;
     Committed committed = 2;
     Discarded discarded = 3;
-    Expected expected = 4;
   }
 }
 

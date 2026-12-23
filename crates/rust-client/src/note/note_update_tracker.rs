@@ -249,31 +249,18 @@ impl NoteUpdateTracker {
 
     /// Releases notes that the discarded transaction was processing. Leaves all other notes
     /// unchanged.
+    ///
+    /// `transaction_id` is `None` if the discarded transaction is the expected transaction of
+    /// `account_id`.
     pub(crate) fn apply_transaction_discarded(
         &mut self,
-        transaction_id: TransactionId,
+        account_id: AccountId,
+        transaction_id: Option<TransactionId>,
     ) -> Result<(), NoteRecordError> {
         for note in self.input_notes.values_mut() {
-            if note.record.transaction_discarded(transaction_id)? {
+            if note.record.transaction_discarded(account_id, transaction_id)? {
                 // Mark the changed note for storage.
                 note.inner_mut();
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Moves the notes that `provisional_id` was processing to `transaction_id`, the real ID of the
-    /// same transaction of `account_id`.
-    pub(crate) fn replace_consumer_transaction(
-        &mut self,
-        account_id: AccountId,
-        provisional_id: TransactionId,
-        transaction_id: TransactionId,
-    ) -> Result<(), NoteRecordError> {
-        for note in self.input_notes.values_mut() {
-            if note.record.transaction_discarded(provisional_id)? {
-                note.inner_mut().consumed_locally(account_id, transaction_id, None)?;
             }
         }
 
@@ -526,8 +513,9 @@ impl NoteUpdateTracker {
         let input_present = self.has_input_note_with_nullifier(nullifier);
 
         if let Some(input_note_update) = self.get_input_note_update_by_nullifier(nullifier) {
-            if let Some(consumer_transaction) = committed_transactions
-                .find(|t| input_note_update.inner().consumer_transaction_id() == Some(&t.id))
+            let note = input_note_update.inner();
+            if let Some(consumer_transaction) =
+                committed_transactions.find(|t| is_processed_by(note, nullifier, t))
             {
                 // The note was being processed by a local transaction that just got committed
                 if let TransactionStatus::Committed { block_number, .. } =
@@ -612,6 +600,26 @@ impl NoteUpdateTracker {
     }
 }
 
+/// Returns `true` if the committed `transaction` is the local transaction that was processing
+/// `note`.
+///
+/// A note of an expected transaction has no transaction ID. Its consumer is the committed
+/// transaction of the same account that consumed the nullifier of the note.
+fn is_processed_by(
+    note: &InputNoteRecord,
+    nullifier: Nullifier,
+    transaction: &TransactionRecord,
+) -> bool {
+    match note.consumer_transaction_id() {
+        Some(transaction_id) => *transaction_id == transaction.id,
+        None => {
+            note.is_processing()
+                && note.consumer_account() == Some(transaction.details.account_id)
+                && transaction.details.input_note_nullifiers.contains(&nullifier.as_word())
+        },
+    }
+}
+
 // TESTS
 // ================================================================================================
 
@@ -672,7 +680,7 @@ mod tests {
             submission_data: NoteSubmissionData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction: TransactionId::from_raw(Word::default()),
+                consumer_transaction: Some(TransactionId::from_raw(Word::default())),
             },
         };
         InputNoteRecord::new(note_details(seed), NoteAttachments::empty(), Some(0), state.into())
@@ -690,7 +698,7 @@ mod tests {
             submission_data: NoteSubmissionData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction,
+                consumer_transaction: Some(consumer_transaction),
             },
         };
         InputNoteRecord::new(note_details(seed), NoteAttachments::empty(), Some(0), state.into())
@@ -762,7 +770,7 @@ mod tests {
             )
             .unwrap();
 
-        tracker.apply_transaction_discarded(discarded_tx).unwrap();
+        tracker.apply_transaction_discarded(sender, Some(discarded_tx)).unwrap();
 
         let state_of = |tracker: &NoteUpdateTracker, id: NoteId| {
             tracker.input_note_by_id(id).map(|note| note.state().clone()).unwrap()

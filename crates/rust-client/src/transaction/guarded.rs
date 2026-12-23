@@ -6,9 +6,8 @@
 //! is part of what determines it.
 //!
 //! [`Client::save_guarded_transaction`](crate::Client::save_guarded_transaction) saves the
-//! transaction as expected under the commitment of its summary. The sync finds the transaction in a
-//! block by its account, its initial account state and its notes, and then keeps the transaction
-//! under its real ID.
+//! transaction as the expected transaction of the account. The sync finds the transaction in a
+//! block by its account, its initial account state and its notes, and then records it with its ID.
 
 use miden_protocol::account::delta::AssetDeltaOperation;
 use miden_protocol::account::{
@@ -26,7 +25,7 @@ use miden_protocol::account::{
 use miden_protocol::asset::{AssetId, AssetVault, FungibleAsset};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::errors::AccountError;
-use miden_protocol::transaction::{TransactionId, TransactionLogs, TransactionSummary};
+use miden_protocol::transaction::{TransactionLogs, TransactionSummary};
 use miden_protocol::{Felt, Word, ZERO};
 use miden_standards::account::auth::{AuthMultisig, AuthMultisigSmart};
 
@@ -57,9 +56,8 @@ pub struct GuardedTransaction {
 impl GuardedTransaction {
     /// Creates a guarded transaction from the summary that the signers signed.
     ///
-    /// Use the summary that the signers signed, after any change to its max fee. The provisional ID
-    /// of the transaction is the commitment of this summary. The transaction expires at the
-    /// approval expiration block of the summary.
+    /// Use the summary that the signers signed, after any change to its max fee. The transaction
+    /// expires at the approval expiration block of the summary.
     ///
     /// # Errors
     ///
@@ -69,11 +67,6 @@ impl GuardedTransaction {
             AccountError::other("the multisig summary does not set an approval expiration")
         })?;
         Ok(Self { summary, expiration_block_num })
-    }
-
-    /// Returns the provisional ID of the transaction: the commitment of its summary.
-    pub fn provisional_id(&self) -> TransactionId {
-        TransactionId::from_raw(self.summary.to_commitment())
     }
 
     /// Returns the summary of the transaction.
@@ -184,9 +177,9 @@ pub(crate) fn derive_account_update(
     final_account_state: Word,
     logs: Option<&TransactionLogs>,
 ) -> Option<(AccountHeader, AccountPatch)> {
-    let fee = logs.map_or(0, |logs| paid_fee(transaction.final_account_state.id(), logs));
+    let fee = logs.map_or(0, |logs| paid_fee(transaction.final_account_header.id(), logs));
     apply_fee(
-        &transaction.final_account_state,
+        &transaction.final_account_header,
         &transaction.account_patch,
         &transaction.initial_vault,
         transaction.fee_asset_id,
@@ -195,14 +188,15 @@ pub(crate) fn derive_account_update(
     .filter(|(header, _)| header.to_commitment() == final_account_state)
 }
 
-/// Returns `true` if `update` records that the account executed the transaction with
-/// `provisional_id`. The multisig auth procedure records the commitment of each executed summary.
+/// Returns `true` if `update` records that the account executed the summary with
+/// `summary_commitment`. The multisig auth procedure records the commitment of each executed
+/// summary.
 pub(crate) fn has_executed_transaction(
     update: &PublicAccountUpdate,
-    provisional_id: TransactionId,
+    summary_commitment: Word,
 ) -> bool {
     let slot = AuthMultisig::executed_transactions_slot();
-    let key = StorageMapKey::new(provisional_id.as_word());
+    let key = StorageMapKey::new(summary_commitment);
     let flag = match update {
         PublicAccountUpdate::Full(account) => account.storage().get_map_item(slot, key).ok(),
         PublicAccountUpdate::Patch { patch, .. } => match patch.storage().get(slot) {

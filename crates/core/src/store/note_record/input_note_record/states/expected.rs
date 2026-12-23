@@ -74,7 +74,7 @@ impl NoteStateHandler for ExpectedNoteState {
     fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: Option<TransactionId>,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         match &self.metadata {

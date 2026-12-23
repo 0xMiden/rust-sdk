@@ -3,6 +3,7 @@
 mod record;
 pub use record::{
     DiscardCause,
+    ExpectedTransaction,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,

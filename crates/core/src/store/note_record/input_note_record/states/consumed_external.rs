@@ -54,7 +54,7 @@ impl NoteStateHandler for ConsumedExternalNoteState {
     fn consumed_locally(
         &self,
         _consumer_account: miden_protocol::account::AccountId,
-        _consumer_transaction: miden_protocol::transaction::TransactionId,
+        _consumer_transaction: Option<miden_protocol::transaction::TransactionId>,
         _current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Err(NoteRecordError::NoteNotConsumable("Note already consumed".to_string()))

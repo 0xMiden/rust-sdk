@@ -78,7 +78,8 @@ pub enum NoteFilter {
 pub enum TransactionFilter {
     /// Return all transactions.
     All,
-    /// Return the transactions that can still commit: the pending and the expected transactions.
+    /// Filter by transactions that haven't yet been committed to the blockchain as per the last
+    /// sync.
     Uncommitted,
     /// Return a list of the transaction that matches the provided [`TransactionId`]s.
     Ids(Vec<TransactionId>),

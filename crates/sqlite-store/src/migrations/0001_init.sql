@@ -160,16 +160,17 @@ CREATE TABLE transactions (
     FOREIGN KEY (script_root) REFERENCES transaction_scripts(script_root),
     PRIMARY KEY (id)
 ) WITHOUT ROWID, STRICT;
--- Pending (0) and expected (3) transactions.
-CREATE INDEX idx_transactions_uncommitted ON transactions(status_variant) WHERE status_variant IN (0, 3);
+CREATE INDEX idx_transactions_pending ON transactions(status_variant) WHERE status_variant = 0;
 
--- Account change of each expected transaction, to apply when the transaction commits.
-CREATE TABLE transaction_account_updates (
-    transaction_id BLOB NOT NULL,                    -- ID of the transaction that makes the change
-    account_header BLOB NOT NULL,                    -- Serialized account header after the transaction
-    account_patch BLOB NOT NULL,                     -- Serialized account patch of the transaction
-    FOREIGN KEY (transaction_id) REFERENCES transactions(id),
-    PRIMARY KEY (transaction_id)
+-- Transactions that another party executes. Their transaction IDs are not known, so the account identifies them.
+CREATE TABLE expected_transactions (
+    account_id BLOB NOT NULL,                        -- ID of the account that the transaction changes
+    details BLOB NOT NULL,                           -- Serialized transaction details
+    summary_commitment BLOB NOT NULL,                -- Commitment of the transaction summary
+    account_header BLOB NOT NULL,                    -- Serialized account header after the transaction, without the fee
+    account_patch BLOB NOT NULL,                     -- Serialized account patch of the transaction, without the fee
+    discard_cause INTEGER NULL,                      -- Reason for the discard, or NULL while the client waits for the transaction
+    PRIMARY KEY (account_id)
 ) WITHOUT ROWID, STRICT;
 
 

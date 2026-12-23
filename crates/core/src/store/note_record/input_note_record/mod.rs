@@ -358,10 +358,13 @@ impl InputNoteRecord {
 
     /// Modifies the state of the note record to reflect that the client began processing the note
     /// to be consumed. Returns `true` if the state was changed.
+    ///
+    /// `consumer_transaction` is `None` if the consumer is the
+    /// [`ExpectedTransaction`](crate::transaction::ExpectedTransaction) of `consumer_account`.
     pub fn consumed_locally(
         &mut self,
         consumer_account: AccountId,
-        consumer_transaction: TransactionId,
+        consumer_transaction: Option<TransactionId>,
         current_timestamp: Option<u64>,
     ) -> Result<bool, NoteRecordError> {
         let new_state = self.state.consumed_locally(
@@ -396,11 +399,15 @@ impl InputNoteRecord {
     /// Modifies the state of the note record to reflect that the transaction consuming the note was
     /// discarded, making the note available again. Only a note being processed by that transaction
     /// is affected. Returns `true` if the state was changed.
+    ///
+    /// `consumer_transaction` is `None` if the consumer is the
+    /// [`ExpectedTransaction`](crate::transaction::ExpectedTransaction) of `consumer_account`.
     pub fn transaction_discarded(
         &mut self,
-        transaction_id: TransactionId,
+        consumer_account: AccountId,
+        consumer_transaction: Option<TransactionId>,
     ) -> Result<bool, NoteRecordError> {
-        let new_state = self.state.transaction_discarded(transaction_id)?;
+        let new_state = self.state.transaction_discarded(consumer_account, consumer_transaction)?;
         if let Some(new_state) = new_state {
             self.state = new_state;
             Ok(true)

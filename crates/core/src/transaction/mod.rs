@@ -2,6 +2,7 @@
 
 mod record;
 pub use record::{
+    ConsumerTransaction,
     DiscardCause,
     ExpectedTransaction,
     TransactionDetails,

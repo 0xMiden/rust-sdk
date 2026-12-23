@@ -21,6 +21,7 @@ use miden_client::store::{NoteFilter, TransactionFilter};
 use miden_client::testing::common::TestClient;
 use miden_client::testing::mock::MockRpcApi;
 use miden_client::transaction::{
+    ConsumerTransaction,
     DiscardCause,
     ForeignAccount,
     GuardedTransaction,
@@ -220,7 +221,7 @@ async fn assert_note_reserved(client: &TestClient, note: &Note, account_id: Acco
     let note = client.get_input_note(note.id()).await.unwrap().unwrap();
     assert!(note.is_processing());
     assert_eq!(note.consumer_account(), Some(account_id));
-    assert_eq!(note.consumer_transaction_id(), None);
+    assert_eq!(note.consumer_transaction(), Some(&ConsumerTransaction::Expected));
 }
 
 async fn assert_note_available(client: &TestClient, note: &Note) {
@@ -607,7 +608,10 @@ async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
     let err = Box::pin(client.save_guarded_transaction(&other)).await.unwrap_err();
     assert!(matches!(
         err,
-        ClientError::AccountAwaitsTransaction { transaction_id: None, .. }
+        ClientError::AccountAwaitsTransaction {
+            transaction: ConsumerTransaction::Expected,
+            ..
+        }
     ));
 
     // Execute and prove before the check, as a caller of the separate steps does.
@@ -645,7 +649,7 @@ async fn pending_transaction_blocks_a_guarded_transaction() {
     let err = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap_err();
     assert!(matches!(
         err,
-        ClientError::AccountAwaitsTransaction { transaction_id: Some(id), .. } if id == pending_id
+        ClientError::AccountAwaitsTransaction { transaction: ConsumerTransaction::Known(id), .. } if id == pending_id
     ));
 
     prove_block_and_sync(&mut client, &rpc).await;

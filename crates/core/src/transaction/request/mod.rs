@@ -21,13 +21,7 @@ use miden_protocol::note::{
     NoteTag,
     PartialNote,
 };
-use miden_protocol::transaction::{
-    InputNote,
-    InputNotes,
-    TransactionArgs,
-    TransactionId,
-    TransactionScript,
-};
+use miden_protocol::transaction::{InputNote, InputNotes, TransactionArgs, TransactionScript};
 use miden_protocol::vm::AdviceMap;
 use miden_protocol::{Felt, Word};
 use miden_standards::errors::CodeBuilderError;
@@ -51,6 +45,7 @@ mod foreign;
 pub use foreign::{ForeignAccount, build_fpi_script};
 
 use crate::store::InputNoteRecord;
+use crate::transaction::ConsumerTransaction;
 
 // TRANSACTION REQUEST
 // ================================================================================================
@@ -544,14 +539,12 @@ pub enum TransactionRequestError {
     #[error("note with details commitment {} has already been consumed", .0.to_hex())]
     InputNoteAlreadyConsumed(NoteDetailsCommitment),
     #[error(
-        "note with details commitment {} is being consumed by {}",
-        note.to_hex(),
-        transaction_id.map_or(String::from("an expected transaction"), |id| format!("pending transaction {id}"))
+        "note with details commitment {} is being consumed by {consumer_transaction}",
+        note.to_hex()
     )]
     InputNoteBeingProcessed {
         note: NoteDetailsCommitment,
-        /// `None` if the consumer is an expected transaction.
-        transaction_id: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
     },
     #[error(
         "output note declares sender {actual} but the transaction is executed by account {expected}"

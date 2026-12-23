@@ -150,6 +150,7 @@ mod prover;
 pub mod trace;
 pub use miden_client_core::transaction::{
     BatchStoreUpdate,
+    ConsumerTransaction,
     DiscardCause,
     ExpectedTransaction,
     ExpectedTransactionStoreUpdate,
@@ -412,7 +413,7 @@ where
         if let Some(pending) = pending.iter().find(|tx| tx.details.account_id == account_id) {
             return Err(ClientError::AccountAwaitsTransaction {
                 account_id,
-                transaction_id: Some(pending.id),
+                transaction: ConsumerTransaction::Known(pending.id),
             });
         }
         // The same summary replaces the expected transaction.
@@ -420,7 +421,10 @@ where
             expected.account_id() == account_id && expected.summary_commitment != summary_commitment
         });
         if awaits_other_summary {
-            return Err(ClientError::AccountAwaitsTransaction { account_id, transaction_id: None });
+            return Err(ClientError::AccountAwaitsTransaction {
+                account_id,
+                transaction: ConsumerTransaction::Expected,
+            });
         }
 
         let sync_height = self.store.get_sync_height().await?;
@@ -459,7 +463,7 @@ where
         let note_updates = self
             .transaction_note_updates(
                 account_id,
-                None,
+                ConsumerTransaction::Expected,
                 summary.input_notes(),
                 summary.output_notes(),
                 &[],
@@ -490,7 +494,7 @@ where
         match waiting.iter().find(|expected| account_ids.contains(&expected.account_id())) {
             Some(expected) => Err(ClientError::AccountAwaitsTransaction {
                 account_id: expected.account_id(),
-                transaction_id: None,
+                transaction: ConsumerTransaction::Expected,
             }),
             None => Ok(()),
         }
@@ -737,11 +741,13 @@ where
                     TransactionRequestError::InputNoteAlreadyConsumed(note.details_commitment()),
                 ));
             }
-            if note.is_processing() {
+            if let Some(consumer_transaction) = note.consumer_transaction()
+                && note.is_processing()
+            {
                 return Err(ClientError::TransactionRequestError(
                     TransactionRequestError::InputNoteBeingProcessed {
                         note: note.details_commitment(),
-                        transaction_id: note.consumer_transaction_id().copied(),
+                        consumer_transaction: *consumer_transaction,
                     },
                 ));
             }
@@ -1542,7 +1548,7 @@ where
         let executed_tx = tx_result.executed_transaction();
         self.transaction_note_updates(
             executed_tx.account_id(),
-            Some(executed_tx.id()),
+            ConsumerTransaction::Known(executed_tx.id()),
             executed_tx.tx_inputs().input_notes(),
             executed_tx.output_notes(),
             tx_result.future_notes(),
@@ -1553,11 +1559,11 @@ where
 
     /// Returns the note updates of a transaction of `account_id`: the new output notes, the output
     /// notes that the client can consume, the future notes, and the input notes that the
-    /// transaction consumes. `transaction_id` is `None` for an expected transaction.
+    /// transaction consumes.
     async fn transaction_note_updates(
         &self,
         account_id: AccountId,
-        transaction_id: Option<TransactionId>,
+        transaction: ConsumerTransaction,
         input_notes: &InputNotes<InputNote>,
         output_notes: &RawOutputNotes,
         future_notes: &[(NoteDetails, NoteTag)],
@@ -1654,11 +1660,7 @@ where
         for input_note in input_notes {
             if !tracked_note_ids.contains(&input_note.id()) {
                 let mut input_note_record = InputNoteRecord::from(input_note.clone());
-                input_note_record.consumed_locally(
-                    account_id,
-                    transaction_id,
-                    current_timestamp,
-                )?;
+                input_note_record.consumed_locally(account_id, transaction, current_timestamp)?;
                 new_input_notes.push(input_note_record);
             }
         }
@@ -1667,14 +1669,13 @@ where
 
         for mut input_note_record in consumed_notes {
             // An earlier save of the same expected transaction already reserved the note.
-            if transaction_id.is_none()
-                && input_note_record.is_processing()
-                && input_note_record.consumer_transaction_id().is_none()
+            if transaction == ConsumerTransaction::Expected
+                && input_note_record.consumer_transaction() == Some(&transaction)
                 && input_note_record.consumer_account() == Some(account_id)
             {
                 continue;
             }
-            if input_note_record.consumed_locally(account_id, transaction_id, current_timestamp)? {
+            if input_note_record.consumed_locally(account_id, transaction, current_timestamp)? {
                 updated_input_notes.push(input_note_record);
             }
         }

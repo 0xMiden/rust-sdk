@@ -14,6 +14,7 @@ use super::{
     NoteSubmissionData,
 };
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 /// Information related to notes in the [`InputNoteState::ProcessingUnauthenticated`] state.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +64,7 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
     fn consumed_locally(
         &self,
         _consumer_account: miden_protocol::account::AccountId,
-        _consumer_transaction: Option<miden_protocol::transaction::TransactionId>,
+        _consumer_transaction: ConsumerTransaction,
         _current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Err(NoteRecordError::NoteNotConsumable("Note being consumed".to_string()))
@@ -74,7 +75,12 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
         transaction_id: TransactionId,
         block_height: BlockNumber,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        if self.submission_data.consumer_transaction.is_some_and(|id| id != transaction_id) {
+        if self
+            .submission_data
+            .consumer_transaction
+            .id()
+            .is_some_and(|id| *id != transaction_id)
+        {
             return Err(NoteRecordError::StateTransitionError(
                 "Transaction ID does not match the expected value".to_string(),
             ));
@@ -85,7 +91,7 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
                 metadata: self.metadata,
                 nullifier_block_height: block_height,
                 submission_data: NoteSubmissionData {
-                    consumer_transaction: Some(transaction_id),
+                    consumer_transaction: ConsumerTransaction::Known(transaction_id),
                     ..self.submission_data
                 },
                 consumed_tx_order: None,
@@ -97,7 +103,7 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
     fn transaction_discarded(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         if consumer_account != self.submission_data.consumer_account
             || consumer_transaction != self.submission_data.consumer_transaction
@@ -123,8 +129,8 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
         None
     }
 
-    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
-        self.submission_data.consumer_transaction.as_ref()
+    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+        Some(&self.submission_data.consumer_transaction)
     }
 }
 

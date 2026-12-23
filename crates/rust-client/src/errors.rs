@@ -36,6 +36,7 @@ use crate::rpc::{EndpointError, RegisterAccountError, RpcError};
 use crate::store::{NoteRecordError, StoreError};
 use crate::transaction::{
     BatchBuilderError,
+    ConsumerTransaction,
     ProvenBatchSubmission,
     TransactionRequestError,
     TransactionStoreUpdateError,
@@ -219,14 +220,12 @@ pub enum ClientError {
         source: Box<ClientError>,
     },
     #[error(
-        "account {account_id} waits for {}, so it cannot start another transaction until that \
-         transaction commits or is discarded",
-        transaction_name(*transaction_id)
+        "account {account_id} waits for {transaction}, so it cannot start another transaction until that \
+         transaction commits or is discarded"
     )]
     AccountAwaitsTransaction {
         account_id: AccountId,
-        /// `None` if the account waits for an expected transaction.
-        transaction_id: Option<TransactionId>,
+        transaction: ConsumerTransaction,
     },
     #[error("the transaction of account {account_id} expired at block {expiration_block_num}")]
     TransactionExpired {
@@ -415,14 +414,6 @@ impl ClientError {
     }
 }
 
-/// Returns how an error message names a transaction. An expected transaction has no ID.
-fn transaction_name(transaction_id: Option<TransactionId>) -> String {
-    transaction_id.map_or_else(
-        || "an expected transaction".to_string(),
-        |transaction_id| format!("pending transaction {transaction_id}"),
-    )
-}
-
 /// Returns the hint for a [`TransactionRequestError`], if it has one.
 fn transaction_request_hint(err: &TransactionRequestError) -> Option<ErrorHint> {
     match err {
@@ -440,13 +431,12 @@ fn transaction_request_hint(err: &TransactionRequestError) -> Option<ErrorHint> 
             ),
             docs_url: Some(TROUBLESHOOTING_DOC),
         }),
-        TransactionRequestError::InputNoteBeingProcessed { transaction_id, .. } => {
+        TransactionRequestError::InputNoteBeingProcessed { consumer_transaction, .. } => {
             Some(ErrorHint {
                 message: format!(
-                    "The note is an input of {}. Run `sync` \
+                    "The note is an input of {consumer_transaction}. Run `sync` \
                      until that transaction is committed or discarded before consuming the \
-                     note again.",
-                    transaction_name(*transaction_id)
+                     note again."
                 ),
                 docs_url: Some(TROUBLESHOOTING_DOC),
             })

@@ -14,6 +14,7 @@ use super::{
     UnverifiedNoteState,
 };
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 /// Information related to notes in the [`InputNoteState::Expected`] state.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +75,7 @@ impl NoteStateHandler for ExpectedNoteState {
     fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         match &self.metadata {
@@ -118,7 +119,7 @@ impl NoteStateHandler for ExpectedNoteState {
         None
     }
 
-    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
+    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
         None
     }
 }

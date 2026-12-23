@@ -174,6 +174,38 @@ impl fmt::Display for TransactionStatus {
     }
 }
 
+// CONSUMER TRANSACTION
+// ================================================================================================
+
+/// The transaction of a tracked account that consumes a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerTransaction {
+    /// A transaction with a known ID.
+    Known(TransactionId),
+    /// The [`ExpectedTransaction`] of the account. Its ID is not known, and the account identifies
+    /// it.
+    Expected,
+}
+
+impl ConsumerTransaction {
+    /// Returns the transaction ID, or `None` for an expected transaction.
+    pub fn id(&self) -> Option<&TransactionId> {
+        match self {
+            Self::Known(transaction_id) => Some(transaction_id),
+            Self::Expected => None,
+        }
+    }
+}
+
+impl fmt::Display for ConsumerTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(transaction_id) => write!(f, "transaction {transaction_id}"),
+            Self::Expected => write!(f, "an expected transaction"),
+        }
+    }
+}
+
 // EXPECTED TRANSACTION
 // ================================================================================================
 

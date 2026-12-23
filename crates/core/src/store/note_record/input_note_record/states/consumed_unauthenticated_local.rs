@@ -7,6 +7,7 @@ use miden_protocol::transaction::TransactionId;
 
 use super::{InputNoteState, NoteStateHandler, NoteSubmissionData};
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 /// Information related to notes in the [`InputNoteState::ConsumedUnauthenticatedLocal`] state.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +51,7 @@ impl NoteStateHandler for ConsumedUnauthenticatedLocalNoteState {
     fn consumed_locally(
         &self,
         _consumer_account: miden_protocol::account::AccountId,
-        _consumer_transaction: Option<miden_protocol::transaction::TransactionId>,
+        _consumer_transaction: ConsumerTransaction,
         _current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Err(NoteRecordError::NoteNotConsumable("Note already consumed".to_string()))
@@ -74,8 +75,8 @@ impl NoteStateHandler for ConsumedUnauthenticatedLocalNoteState {
         None
     }
 
-    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
-        self.submission_data.consumer_transaction.as_ref()
+    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+        Some(&self.submission_data.consumer_transaction)
     }
 }
 

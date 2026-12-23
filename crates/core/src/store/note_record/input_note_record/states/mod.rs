@@ -28,6 +28,7 @@ pub use processing_unauthenticated::ProcessingUnauthenticatedNoteState;
 pub use unverified::UnverifiedNoteState;
 
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 #[derive(Clone, Debug, PartialEq)]
 
@@ -41,15 +42,19 @@ pub enum InputNoteState {
     Committed(CommittedNoteState),
     /// The store holds the note's inclusion proof, which is invalid.
     Invalid(InvalidNoteState),
-    /// Authenticated note being consumed locally by the client, awaiting network confirmation.
+    /// Authenticated note being consumed by a transaction that this client tracks, awaiting network
+    /// confirmation.
     ProcessingAuthenticated(ProcessingAuthenticatedNoteState),
-    /// Unauthenticated note being consumed locally by the client, awaiting network confirmation.
+    /// Unauthenticated note being consumed by a transaction that this client tracks, awaiting
+    /// network confirmation.
     ProcessingUnauthenticated(ProcessingUnauthenticatedNoteState),
-    /// Authenticated note consumed locally by the client and confirmed by the network.
+    /// Authenticated note consumed by a transaction that this client tracks, and confirmed by the
+    /// network. The client or another party submitted the transaction.
     ConsumedAuthenticatedLocal(ConsumedAuthenticatedLocalNoteState),
-    /// Unauthenticated note consumed locally by the client and confirmed by the network.
+    /// Unauthenticated note consumed by a transaction that this client tracks, and confirmed by the
+    /// network. The client or another party submitted the transaction.
     ConsumedUnauthenticatedLocal(ConsumedUnauthenticatedLocalNoteState),
-    /// Note consumed by a transaction not submitted by this client and confirmed by the network.
+    /// Note consumed by a transaction that this client did not track, and confirmed by the network.
     ConsumedExternal(ConsumedExternalNoteState),
 }
 
@@ -125,8 +130,8 @@ impl InputNoteState {
         self.inner().inclusion_proof()
     }
 
-    pub(crate) fn consumer_transaction_id(&self) -> Option<&TransactionId> {
-        self.inner().consumer_transaction_id()
+    pub(crate) fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+        self.inner().consumer_transaction()
     }
 
     /// Returns the block height at which this note was consumed, if it is in a consumed state.
@@ -197,7 +202,7 @@ impl InputNoteState {
     pub(crate) fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         self.inner()
@@ -220,7 +225,7 @@ impl InputNoteState {
     pub(crate) fn transaction_discarded(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         self.inner().transaction_discarded(consumer_account, consumer_transaction)
     }
@@ -316,7 +321,7 @@ pub trait NoteStateHandler {
 
     fn inclusion_proof(&self) -> Option<&NoteInclusionProof>;
 
-    fn consumer_transaction_id(&self) -> Option<&TransactionId>;
+    fn consumer_transaction(&self) -> Option<&ConsumerTransaction>;
 
     fn inclusion_proof_received(
         &self,
@@ -339,7 +344,7 @@ pub trait NoteStateHandler {
     fn consumed_locally(
         &self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError>;
 
@@ -354,23 +359,21 @@ pub trait NoteStateHandler {
     fn transaction_discarded(
         &self,
         _consumer_account: AccountId,
-        _consumer_transaction: Option<TransactionId>,
+        _consumer_transaction: ConsumerTransaction,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
         Ok(None)
     }
 }
 
-/// Information about a locally consumed note submitted to the node.
+/// Information about a note that a transaction tracked by this client consumes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoteSubmissionData {
-    /// The timestamp at which the note was submitted.
+    /// The timestamp at which the client stored the transaction that consumes the note.
     pub submitted_at: Option<u64>,
     /// The ID of the account that is consuming the note.
     pub consumer_account: AccountId,
-    /// The ID of the transaction that is consuming the note. `None` while the consumer is an
-    /// [`ExpectedTransaction`](crate::transaction::ExpectedTransaction), because the client does
-    /// not know its ID.
-    pub consumer_transaction: Option<TransactionId>,
+    /// The transaction that is consuming the note.
+    pub consumer_transaction: ConsumerTransaction,
 }
 
 // TESTS

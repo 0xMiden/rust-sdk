@@ -95,13 +95,18 @@ message InputNoteState {
   }
 }
 
-// Facts about a note the client submitted for consumption.
+// Facts about a note that a transaction tracked by the client consumes.
 message NoteSubmissionData {
-  // Time at which the note was submitted, in seconds since the Unix epoch.
+  // The expected transaction of the consumer account. The client does not know its ID.
+  message Expected {}
+
+  // Time at which the client stored the transaction that consumes the note, in seconds since the Unix epoch.
   optional uint64 submitted_at = 1;
   account.AccountId consumer_account = 2;
-  // Absent while the client does not know the ID of the transaction that consumes the note.
-  .transaction.TransactionId consumer_transaction = 3;
+  oneof consumer_transaction {
+    .transaction.TransactionId known = 3;
+    Expected expected = 4;
+  }
 }
 
 // A note the client consumes or expects to consume, and its state.

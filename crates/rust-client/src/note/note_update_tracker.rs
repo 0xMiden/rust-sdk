@@ -12,13 +12,12 @@ use miden_protocol::note::{
     NoteMetadata,
     Nullifier,
 };
-use miden_protocol::transaction::TransactionId;
 use miden_standards::note::NetworkAccountTarget;
 
 use crate::ClientError;
 use crate::rpc::domain::note::CommittedNote;
 use crate::store::{InputNoteRecord, NoteRecordError, OutputNoteRecord};
-use crate::transaction::{TransactionRecord, TransactionStatus};
+use crate::transaction::{ConsumerTransaction, TransactionRecord, TransactionStatus};
 
 // NOTE CONSUMPTION
 // ================================================================================================
@@ -249,16 +248,13 @@ impl NoteUpdateTracker {
 
     /// Releases notes that the discarded transaction was processing. Leaves all other notes
     /// unchanged.
-    ///
-    /// `transaction_id` is `None` if the discarded transaction is the expected transaction of
-    /// `account_id`.
     pub(crate) fn apply_transaction_discarded(
         &mut self,
         account_id: AccountId,
-        transaction_id: Option<TransactionId>,
+        transaction: ConsumerTransaction,
     ) -> Result<(), NoteRecordError> {
         for note in self.input_notes.values_mut() {
-            if note.record.transaction_discarded(account_id, transaction_id)? {
+            if note.record.transaction_discarded(account_id, transaction)? {
                 // Mark the changed note for storage.
                 note.inner_mut();
             }
@@ -603,20 +599,20 @@ impl NoteUpdateTracker {
 /// Returns `true` if the committed `transaction` is the local transaction that was processing
 /// `note`.
 ///
-/// A note of an expected transaction has no transaction ID. Its consumer is the committed
-/// transaction of the same account that consumed the nullifier of the note.
+/// The note of an expected transaction does not have the transaction ID. Its consumer is the
+/// committed transaction of the same account that consumed the nullifier of the note.
 fn is_processed_by(
     note: &InputNoteRecord,
     nullifier: Nullifier,
     transaction: &TransactionRecord,
 ) -> bool {
-    match note.consumer_transaction_id() {
-        Some(transaction_id) => *transaction_id == transaction.id,
-        None => {
-            note.is_processing()
-                && note.consumer_account() == Some(transaction.details.account_id)
+    match note.consumer_transaction() {
+        Some(ConsumerTransaction::Known(transaction_id)) => *transaction_id == transaction.id,
+        Some(ConsumerTransaction::Expected) => {
+            note.consumer_account() == Some(transaction.details.account_id)
                 && transaction.details.input_note_nullifiers.contains(&nullifier.as_word())
         },
+        None => false,
     }
 }
 
@@ -650,7 +646,7 @@ mod tests {
     use super::{NoteConsumption, NoteUpdateTracker, NoteUpdateType};
     use crate::store::input_note_states::{NoteSubmissionData, ProcessingUnauthenticatedNoteState};
     use crate::store::{InputNoteRecord, InputNoteState};
-    use crate::transaction::TransactionRecord;
+    use crate::transaction::{ConsumerTransaction, TransactionRecord};
 
     // HELPERS
     // --------------------------------------------------------------------------------------------
@@ -680,7 +676,9 @@ mod tests {
             submission_data: NoteSubmissionData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction: Some(TransactionId::from_raw(Word::default())),
+                consumer_transaction: ConsumerTransaction::Known(TransactionId::from_raw(
+                    Word::default(),
+                )),
             },
         };
         InputNoteRecord::new(note_details(seed), NoteAttachments::empty(), Some(0), state.into())
@@ -698,7 +696,7 @@ mod tests {
             submission_data: NoteSubmissionData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction: Some(consumer_transaction),
+                consumer_transaction: ConsumerTransaction::Known(consumer_transaction),
             },
         };
         InputNoteRecord::new(note_details(seed), NoteAttachments::empty(), Some(0), state.into())
@@ -770,7 +768,9 @@ mod tests {
             )
             .unwrap();
 
-        tracker.apply_transaction_discarded(sender, Some(discarded_tx)).unwrap();
+        tracker
+            .apply_transaction_discarded(sender, ConsumerTransaction::Known(discarded_tx))
+            .unwrap();
 
         let state_of = |tracker: &NoteUpdateTracker, id: NoteId| {
             tracker.input_note_by_id(id).map(|note| note.state().clone()).unwrap()

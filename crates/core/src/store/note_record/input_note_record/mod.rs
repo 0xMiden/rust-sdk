@@ -17,6 +17,7 @@ use miden_protocol::note::{
 use miden_protocol::transaction::{InputNote, TransactionId};
 
 use crate::errors::NoteRecordError;
+use crate::transaction::ConsumerTransaction;
 
 mod states;
 pub use states::{
@@ -164,10 +165,15 @@ impl InputNoteRecord {
         &self.details
     }
 
-    /// If the note was consumed locally, it returns the corresponding transaction ID. Otherwise,
-    /// returns `None`.
+    /// Returns the tracked transaction that consumes or consumed the note, if any.
+    pub fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+        self.state.consumer_transaction()
+    }
+
+    /// Returns the ID of the tracked transaction that consumes or consumed the note. Returns `None`
+    /// if there is no such transaction, or if it is an expected transaction.
     pub fn consumer_transaction_id(&self) -> Option<&TransactionId> {
-        self.state.consumer_transaction_id()
+        self.consumer_transaction().and_then(ConsumerTransaction::id)
     }
 
     /// Returns the account ID that consumed this note, if available.
@@ -358,13 +364,10 @@ impl InputNoteRecord {
 
     /// Modifies the state of the note record to reflect that the client began processing the note
     /// to be consumed. Returns `true` if the state was changed.
-    ///
-    /// `consumer_transaction` is `None` if the consumer is the
-    /// [`ExpectedTransaction`](crate::transaction::ExpectedTransaction) of `consumer_account`.
     pub fn consumed_locally(
         &mut self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<bool, NoteRecordError> {
         let new_state = self.state.consumed_locally(
@@ -399,13 +402,10 @@ impl InputNoteRecord {
     /// Modifies the state of the note record to reflect that the transaction consuming the note was
     /// discarded, making the note available again. Only a note being processed by that transaction
     /// is affected. Returns `true` if the state was changed.
-    ///
-    /// `consumer_transaction` is `None` if the consumer is the
-    /// [`ExpectedTransaction`](crate::transaction::ExpectedTransaction) of `consumer_account`.
     pub fn transaction_discarded(
         &mut self,
         consumer_account: AccountId,
-        consumer_transaction: Option<TransactionId>,
+        consumer_transaction: ConsumerTransaction,
     ) -> Result<bool, NoteRecordError> {
         let new_state = self.state.transaction_discarded(consumer_account, consumer_transaction)?;
         if let Some(new_state) = new_state {

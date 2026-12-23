@@ -264,6 +264,7 @@ mod tests {
         ConsumedUnauthenticatedLocalNoteState,
         NoteSubmissionData,
     };
+    use crate::transaction::ConsumerTransaction;
 
     // HELPERS
     // --------------------------------------------------------------------------------------------
@@ -293,7 +294,9 @@ mod tests {
             submission_data: NoteSubmissionData {
                 submitted_at: Some(0),
                 consumer_account: sender,
-                consumer_transaction: Some(TransactionId::from_raw(Word::default())),
+                consumer_transaction: ConsumerTransaction::Known(TransactionId::from_raw(
+                    Word::default(),
+                )),
             },
             consumed_tx_order: Some(0),
         };

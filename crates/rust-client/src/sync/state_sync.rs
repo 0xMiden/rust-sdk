@@ -48,6 +48,7 @@ use crate::store::input_note_states::UnverifiedNoteState;
 use crate::store::{InputNoteRecord, OutputNoteRecord, StoreError};
 use crate::sync::{NoteContentFetch, ResolvedSyncNotesBlock, SyncedNote, sync_notes_with_content};
 use crate::transaction::{
+    ConsumerTransaction,
     ExpectedTransaction,
     TransactionRecord,
     derive_account_update,
@@ -521,11 +522,11 @@ impl StateSync {
         for transaction in transaction_updates.discarded_transactions() {
             note_updates.apply_transaction_discarded(
                 transaction.details.account_id,
-                Some(transaction.id),
+                ConsumerTransaction::Known(transaction.id),
             )?;
         }
         for (account_id, _) in transaction_updates.discarded_expected_transactions() {
-            note_updates.apply_transaction_discarded(account_id, None)?;
+            note_updates.apply_transaction_discarded(account_id, ConsumerTransaction::Expected)?;
         }
 
         let mut partial_blockchain_updates = PartialBlockchainUpdates::default();

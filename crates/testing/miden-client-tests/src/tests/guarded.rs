@@ -579,6 +579,35 @@ async fn guarded_transaction_that_never_lands_waits_and_expires() {
     assert!(!is_locked(&client, account_id).await);
 }
 
+/// A manual discard releases the account and the input note of a guarded transaction. The client
+/// can then save the summary again and find the transaction.
+#[tokio::test]
+async fn discarded_guarded_transaction_releases_the_account_and_its_note() {
+    let (mut client, rpc, account_id, faucet_id, note) =
+        multisig_client(AccountType::Private).await;
+    let err = client.discard_guarded_transaction(account_id).await.unwrap_err();
+    assert!(matches!(err, ClientError::NoGuardedTransaction(_)), "got: {err:?}");
+
+    let request =
+        consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
+    let (summary, result) = submit_as_guardian(&mut client, account_id, request).await;
+    let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+
+    client.discard_guarded_transaction(account_id).await.unwrap();
+    assert_eq!(discard_cause(&client, account_id).await, Some(DiscardCause::Manual));
+    assert_note_available(&client, &note).await;
+
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+    assert_note_reserved(&client, &note, account_id).await;
+    prove_block_and_sync(&mut client, &rpc).await;
+    assert!(matches!(
+        status(&client, result.id()).await,
+        Some(TransactionStatus::Committed { .. })
+    ));
+    assert!(!is_locked(&client, account_id).await);
+}
+
 /// The client rejects a transaction whose approval expired, because the network can no longer
 /// include it.
 #[tokio::test]

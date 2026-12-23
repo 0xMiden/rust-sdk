@@ -379,8 +379,9 @@ where
     ///
     /// The account cannot submit another transaction until this one commits or is discarded. The
     /// sync discards it when it expires, or when another transaction changes the account or
-    /// consumes one of its input notes. [`Self::get_guarded_transactions`] returns the transaction
-    /// until it commits or until the account saves another one.
+    /// consumes one of its input notes. [`Self::discard_guarded_transaction`] discards it manually.
+    /// [`Self::get_guarded_transactions`] returns the transaction until it commits or until the
+    /// account saves another one.
     ///
     /// If you submit a transaction of the account in separate steps, call
     /// [`Self::apply_transaction`] before this method. The client does not know the submitted
@@ -472,6 +473,43 @@ where
         self.store
             .insert_guarded_transaction(guarded_transaction, note_updates, new_tags)
             .await?;
+        Ok(())
+    }
+
+    /// Discards the guarded transaction that `account_id` waits for, and releases its input notes.
+    ///
+    /// Use this if the guardian will not execute the transaction, for example because it rejects
+    /// the summary. Without this call, the account waits until the transaction expires.
+    ///
+    /// The discard is local. If the guardian executes the summary later, the sync does not look for
+    /// the transaction: a public account takes the network state, and a private account is locked.
+    /// To track the transaction again, save the summary again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::NoGuardedTransaction`] if the account does not wait for a guarded
+    /// transaction.
+    pub async fn discard_guarded_transaction(
+        &mut self,
+        account_id: AccountId,
+    ) -> Result<(), ClientError> {
+        let mut transaction = self
+            .waiting_transactions()
+            .await?
+            .into_iter()
+            .find(|guarded| guarded.account_id() == account_id)
+            .ok_or(ClientError::NoGuardedTransaction(account_id))?;
+        transaction.discard_cause = Some(DiscardCause::Manual);
+
+        let mut released_notes = vec![];
+        for mut note in self.store.get_input_notes(NoteFilter::Processing).await? {
+            if note.transaction_discarded(account_id, ConsumerTransaction::Guarded)? {
+                released_notes.push(note);
+            }
+        }
+        let note_updates = NoteUpdates::from_records(vec![], released_notes, vec![]);
+
+        self.store.insert_guarded_transaction(transaction, note_updates, vec![]).await?;
         Ok(())
     }
 

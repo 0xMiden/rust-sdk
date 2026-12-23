@@ -227,6 +227,8 @@ pub enum ClientError {
         account_id: AccountId,
         transaction: ConsumerTransaction,
     },
+    #[error("account {0} does not wait for a guarded transaction")]
+    NoGuardedTransaction(AccountId),
     #[error("the transaction of account {account_id} expired at block {expiration_block_num}")]
     TransactionExpired {
         account_id: AccountId,

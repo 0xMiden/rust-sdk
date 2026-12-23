@@ -8,8 +8,8 @@ use miden_protocol::transaction::TransactionId;
 use super::{
     ConsumedExternalNoteState,
     InputNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
     ProcessingUnauthenticatedNoteState,
     UnverifiedNoteState,
 };
@@ -83,7 +83,7 @@ impl NoteStateHandler for ExpectedNoteState {
                 "Can't consume note without metadata".to_string(),
             )),
             Some(metadata) => {
-                let submission_data = NoteSubmissionData {
+                let submission_data = NoteProcessingData {
                     submitted_at: current_timestamp,
                     consumer_account,
                     consumer_transaction,
@@ -119,7 +119,7 @@ impl NoteStateHandler for ExpectedNoteState {
         None
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         None
     }
 }

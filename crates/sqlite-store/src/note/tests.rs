@@ -38,7 +38,6 @@ use miden_client_core::sync::{
     StateSyncUpdate,
     TransactionUpdates,
 };
-use miden_client_core::transaction::ConsumerTransaction;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
@@ -229,9 +228,7 @@ fn create_consumed_input_note_with_consumer(
         submission_data: NoteSubmissionData {
             submitted_at: Some(0),
             consumer_account: consumer,
-            consumer_transaction: ConsumerTransaction::Known(TransactionId::from_raw(
-                Word::default(),
-            )),
+            consumer_transaction: TransactionId::from_raw(Word::default()),
         },
         consumed_tx_order: Some(consumed_tx_order),
     };

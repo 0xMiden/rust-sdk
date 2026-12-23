@@ -775,13 +775,11 @@ where
                     TransactionRequestError::InputNoteAlreadyConsumed(note.details_commitment()),
                 ));
             }
-            if let Some(consumer_transaction) = note.consumer_transaction()
-                && note.is_processing()
-            {
+            if let Some(consumer_transaction) = note.processing_transaction() {
                 return Err(ClientError::TransactionRequestError(
                     TransactionRequestError::InputNoteBeingProcessed {
                         note: note.details_commitment(),
-                        consumer_transaction: *consumer_transaction,
+                        consumer_transaction,
                     },
                 ));
             }

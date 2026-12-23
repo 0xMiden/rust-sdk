@@ -221,7 +221,7 @@ async fn assert_note_reserved(client: &TestClient, note: &Note, account_id: Acco
     let note = client.get_input_note(note.id()).await.unwrap().unwrap();
     assert!(note.is_processing());
     assert_eq!(note.consumer_account(), Some(account_id));
-    assert_eq!(note.consumer_transaction(), Some(&ConsumerTransaction::Guarded));
+    assert_eq!(note.processing_transaction(), Some(ConsumerTransaction::Guarded));
 }
 
 async fn assert_note_available(client: &TestClient, note: &Note) {

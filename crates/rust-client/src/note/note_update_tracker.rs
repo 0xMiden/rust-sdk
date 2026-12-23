@@ -606,13 +606,12 @@ fn is_processed_by(
     nullifier: Nullifier,
     transaction: &TransactionRecord,
 ) -> bool {
-    match note.consumer_transaction() {
-        Some(ConsumerTransaction::Known(transaction_id)) => *transaction_id == transaction.id,
+    match note.processing_transaction() {
         Some(ConsumerTransaction::Guarded) => {
             note.consumer_account() == Some(transaction.details.account_id)
                 && transaction.details.input_note_nullifiers.contains(&nullifier.as_word())
         },
-        None => false,
+        _ => note.consumer_transaction_id() == Some(&transaction.id),
     }
 }
 
@@ -644,7 +643,7 @@ mod tests {
     use miden_standards::note::StandardNote;
 
     use super::{NoteConsumption, NoteUpdateTracker, NoteUpdateType};
-    use crate::store::input_note_states::{NoteSubmissionData, ProcessingUnauthenticatedNoteState};
+    use crate::store::input_note_states::{NoteProcessingData, ProcessingUnauthenticatedNoteState};
     use crate::store::{InputNoteRecord, InputNoteState};
     use crate::transaction::{ConsumerTransaction, TransactionRecord};
 
@@ -673,7 +672,7 @@ mod tests {
         let state = ProcessingUnauthenticatedNoteState {
             metadata: note_metadata(sender),
             after_block_num: BlockNumber::from(0u32),
-            submission_data: NoteSubmissionData {
+            submission_data: NoteProcessingData {
                 submitted_at: Some(0),
                 consumer_account: sender,
                 consumer_transaction: ConsumerTransaction::Known(TransactionId::from_raw(
@@ -693,7 +692,7 @@ mod tests {
         let state = ProcessingUnauthenticatedNoteState {
             metadata: note_metadata(sender),
             after_block_num: BlockNumber::from(3u32),
-            submission_data: NoteSubmissionData {
+            submission_data: NoteProcessingData {
                 submitted_at: Some(0),
                 consumer_account: sender,
                 consumer_transaction: ConsumerTransaction::Known(consumer_transaction),

@@ -30,7 +30,7 @@ use miden_client::store::input_note_states::{
     NoteSubmissionData,
 };
 use miden_client::testing::account_id::ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE;
-use miden_client::transaction::{ConsumerTransaction, TransactionId};
+use miden_client::transaction::TransactionId;
 use miden_client::{EMPTY_WORD, Felt, Word, ZERO};
 
 /// Notes consumed by a single transaction of the benchmarked account. Consumed notes are spread
@@ -135,9 +135,7 @@ fn consumed_input_notes(
                 submission_data: NoteSubmissionData {
                     submitted_at: Some(0),
                     consumer_account: consumer,
-                    consumer_transaction: ConsumerTransaction::Known(TransactionId::from_raw(
-                        Word::default(),
-                    )),
+                    consumer_transaction: TransactionId::from_raw(Word::default()),
                 },
                 consumed_tx_order: Some(tx_order),
             };

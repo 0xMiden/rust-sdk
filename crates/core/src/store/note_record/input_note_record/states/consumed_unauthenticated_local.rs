@@ -75,7 +75,7 @@ impl NoteStateHandler for ConsumedUnauthenticatedLocalNoteState {
         None
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         Some(&self.submission_data.consumer_transaction)
     }
 }

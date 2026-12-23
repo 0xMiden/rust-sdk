@@ -7,6 +7,7 @@ use miden_client_core::store::input_note_states::{
     ExpectedNoteState,
     InputNoteState,
     InvalidNoteState,
+    NoteProcessingData,
     NoteSubmissionData,
     ProcessingAuthenticatedNoteState,
     ProcessingUnauthenticatedNoteState,
@@ -398,9 +399,9 @@ impl TryFrom<proto::input_note_state::ConsumedExternal> for ConsumedExternalNote
 // SUBMISSION DATA
 // ================================================================================================
 
-impl From<&NoteSubmissionData> for proto::NoteSubmissionData {
-    fn from(data: &NoteSubmissionData) -> Self {
-        use proto::note_submission_data::{ConsumerTransaction as Consumer, Guarded};
+impl From<&NoteProcessingData> for proto::NoteProcessingData {
+    fn from(data: &NoteProcessingData) -> Self {
+        use proto::note_processing_data::{ConsumerTransaction as Consumer, Guarded};
 
         let consumer_transaction = match data.consumer_transaction {
             ConsumerTransaction::Known(transaction_id) => Consumer::Known(transaction_id.into()),
@@ -414,13 +415,13 @@ impl From<&NoteSubmissionData> for proto::NoteSubmissionData {
     }
 }
 
-impl TryFrom<proto::NoteSubmissionData> for NoteSubmissionData {
+impl TryFrom<proto::NoteProcessingData> for NoteProcessingData {
     type Error = ProtoDecodeError;
 
-    fn try_from(data: proto::NoteSubmissionData) -> Result<Self, Self::Error> {
-        use proto::note_submission_data::ConsumerTransaction as Consumer;
+    fn try_from(data: proto::NoteProcessingData) -> Result<Self, Self::Error> {
+        use proto::note_processing_data::ConsumerTransaction as Consumer;
 
-        const MESSAGE: &str = "note submission data";
+        const MESSAGE: &str = "note processing data";
 
         let consumer_transaction =
             match required(data.consumer_transaction, MESSAGE, "consumer transaction")? {
@@ -430,11 +431,41 @@ impl TryFrom<proto::NoteSubmissionData> for NoteSubmissionData {
                 Consumer::Guarded(_) => ConsumerTransaction::Guarded,
             };
 
-        Ok(NoteSubmissionData {
+        Ok(NoteProcessingData {
             submitted_at: data.submitted_at,
             consumer_account: required(data.consumer_account, MESSAGE, "consumer account")?
                 .decode_and_verify()?,
             consumer_transaction,
+        })
+    }
+}
+
+impl From<&NoteSubmissionData> for proto::NoteSubmissionData {
+    fn from(data: &NoteSubmissionData) -> Self {
+        Self {
+            submitted_at: data.submitted_at,
+            consumer_account: Some(data.consumer_account.into()),
+            consumer_transaction: Some(data.consumer_transaction.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::NoteSubmissionData> for NoteSubmissionData {
+    type Error = ProtoDecodeError;
+
+    fn try_from(data: proto::NoteSubmissionData) -> Result<Self, Self::Error> {
+        const MESSAGE: &str = "note submission data";
+
+        Ok(NoteSubmissionData {
+            submitted_at: data.submitted_at,
+            consumer_account: required(data.consumer_account, MESSAGE, "consumer account")?
+                .decode_and_verify()?,
+            consumer_transaction: required(
+                data.consumer_transaction,
+                MESSAGE,
+                "consumer transaction",
+            )?
+            .decode_and_verify()?,
         })
     }
 }
@@ -475,9 +506,12 @@ mod tests {
         let submission = NoteSubmissionData {
             submitted_at: Some(10),
             consumer_account: account,
-            consumer_transaction: ConsumerTransaction::Known(
-                TransactionId::from_raw(Word::empty()),
-            ),
+            consumer_transaction: TransactionId::from_raw(Word::empty()),
+        };
+        let processing = NoteProcessingData {
+            submitted_at: Some(10),
+            consumer_account: account,
+            consumer_transaction: ConsumerTransaction::Known(submission.consumer_transaction),
         };
         // Distinct block numbers, so a swap between two of them fails the comparison.
         let after = BlockNumber::from(2u32);
@@ -507,15 +541,15 @@ mod tests {
                 metadata,
                 inclusion_proof: proof.clone(),
                 block_note_root: root,
-                submission_data: submission,
+                submission_data: processing,
             }
             .into(),
             ProcessingUnauthenticatedNoteState {
                 metadata,
                 after_block_num: after,
-                submission_data: NoteSubmissionData {
+                submission_data: NoteProcessingData {
                     consumer_transaction: ConsumerTransaction::Guarded,
-                    ..submission
+                    ..processing
                 },
             }
             .into(),

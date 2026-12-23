@@ -129,8 +129,8 @@ impl InputNoteState {
         self.inner().inclusion_proof()
     }
 
-    pub(crate) fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
-        self.inner().consumer_transaction()
+    pub(crate) fn consumer_transaction_id(&self) -> Option<&TransactionId> {
+        self.inner().consumer_transaction_id()
     }
 
     /// Returns the block height at which this note was consumed, if it is in a consumed state.
@@ -320,7 +320,7 @@ pub trait NoteStateHandler {
 
     fn inclusion_proof(&self) -> Option<&NoteInclusionProof>;
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction>;
+    fn consumer_transaction_id(&self) -> Option<&TransactionId>;
 
     fn inclusion_proof_received(
         &self,
@@ -364,15 +364,49 @@ pub trait NoteStateHandler {
     }
 }
 
-/// Information about a note that a transaction tracked by this client consumes.
+/// Information about a note that a transaction tracked by this client is consuming.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NoteSubmissionData {
-    /// The timestamp at which the client stored the transaction that consumes the note.
+pub struct NoteProcessingData {
+    /// The timestamp at which the client stored the transaction that is consuming the note.
     pub submitted_at: Option<u64>,
     /// The ID of the account that is consuming the note.
     pub consumer_account: AccountId,
     /// The transaction that is consuming the note.
     pub consumer_transaction: ConsumerTransaction,
+}
+
+impl NoteProcessingData {
+    /// Returns the submission data of the note after the transaction `transaction_id` committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another transaction with a known ID is consuming the note.
+    fn committed(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<NoteSubmissionData, NoteRecordError> {
+        if self.consumer_transaction.id().is_some_and(|id| *id != transaction_id) {
+            return Err(NoteRecordError::StateTransitionError(
+                "Transaction ID does not match the expected value".to_string(),
+            ));
+        }
+        Ok(NoteSubmissionData {
+            submitted_at: self.submitted_at,
+            consumer_account: self.consumer_account,
+            consumer_transaction: transaction_id,
+        })
+    }
+}
+
+/// Information about a locally consumed note submitted to the node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteSubmissionData {
+    /// The timestamp at which the note was submitted.
+    pub submitted_at: Option<u64>,
+    /// The ID of the account that is consuming the note.
+    pub consumer_account: AccountId,
+    /// The ID of the transaction that is consuming the note.
+    pub consumer_transaction: TransactionId,
 }
 
 // TESTS

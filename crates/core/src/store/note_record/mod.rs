@@ -31,6 +31,7 @@ pub mod input_note_states {
         ExpectedNoteState,
         InputNoteState,
         InvalidNoteState,
+        NoteProcessingData,
         NoteSubmissionData,
         ProcessingAuthenticatedNoteState,
         ProcessingUnauthenticatedNoteState,

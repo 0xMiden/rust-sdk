@@ -28,6 +28,7 @@ pub use states::{
     ExpectedNoteState,
     InputNoteState,
     InvalidNoteState,
+    NoteProcessingData,
     NoteSubmissionData,
     ProcessingAuthenticatedNoteState,
     ProcessingUnauthenticatedNoteState,
@@ -165,15 +166,24 @@ impl InputNoteRecord {
         &self.details
     }
 
-    /// Returns the tracked transaction that consumes or consumed the note, if any.
-    pub fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
-        self.state.consumer_transaction()
+    /// Returns the transaction that is consuming the note, or `None` if the note is not in a
+    /// processing state.
+    pub fn processing_transaction(&self) -> Option<ConsumerTransaction> {
+        match &self.state {
+            InputNoteState::ProcessingAuthenticated(state) => {
+                Some(state.submission_data.consumer_transaction)
+            },
+            InputNoteState::ProcessingUnauthenticated(state) => {
+                Some(state.submission_data.consumer_transaction)
+            },
+            _ => None,
+        }
     }
 
-    /// Returns the ID of the tracked transaction that consumes or consumed the note. Returns `None`
-    /// if there is no such transaction, or if it is a guarded transaction.
+    /// If the note was consumed locally, it returns the corresponding transaction ID. Otherwise,
+    /// returns `None`. The ID of a guarded transaction is known only after it commits.
     pub fn consumer_transaction_id(&self) -> Option<&TransactionId> {
-        self.consumer_transaction().and_then(ConsumerTransaction::id)
+        self.state.consumer_transaction_id()
     }
 
     /// Returns the account ID that consumed this note, if available.

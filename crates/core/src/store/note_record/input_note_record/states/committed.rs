@@ -9,8 +9,8 @@ use miden_protocol::transaction::TransactionId;
 use super::{
     ConsumedExternalNoteState,
     InputNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
     ProcessingAuthenticatedNoteState,
 };
 use crate::errors::NoteRecordError;
@@ -77,7 +77,7 @@ impl NoteStateHandler for CommittedNoteState {
         consumer_transaction: ConsumerTransaction,
         current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        let submission_data = NoteSubmissionData {
+        let submission_data = NoteProcessingData {
             submitted_at: current_timestamp,
             consumer_account,
             consumer_transaction,
@@ -112,7 +112,7 @@ impl NoteStateHandler for CommittedNoteState {
         Some(&self.inclusion_proof)
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         None
     }
 }

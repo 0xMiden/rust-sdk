@@ -46,14 +46,14 @@ message InputNoteState {
     note.NoteMetadata metadata = 1;
     protocol.NoteInclusionProof inclusion_proof = 2;
     primitives.Word block_note_root = 3;
-    NoteSubmissionData submission_data = 4;
+    NoteProcessingData submission_data = 4;
   }
 
   // A transaction that consumes the note is submitted before the note is authenticated.
   message ProcessingUnauthenticated {
     note.NoteMetadata metadata = 1;
     blockchain.BlockNumber after_block_num = 2;
-    NoteSubmissionData submission_data = 3;
+    NoteProcessingData submission_data = 3;
   }
 
   // The client consumed the authenticated note.
@@ -95,8 +95,8 @@ message InputNoteState {
   }
 }
 
-// Facts about a note that a transaction tracked by the client consumes.
-message NoteSubmissionData {
+// Facts about a note that a transaction tracked by the client is consuming.
+message NoteProcessingData {
   // The guarded transaction of the consumer account. The client does not know its ID.
   message Guarded {}
 
@@ -107,6 +107,14 @@ message NoteSubmissionData {
     .transaction.TransactionId known = 3;
     Guarded guarded = 4;
   }
+}
+
+// Facts about a note the client submitted for consumption.
+message NoteSubmissionData {
+  // Time at which the note was submitted, in seconds since the Unix epoch.
+  optional uint64 submitted_at = 1;
+  account.AccountId consumer_account = 2;
+  .transaction.TransactionId consumer_transaction = 3;
 }
 
 // A note the client consumes or expects to consume, and its state.

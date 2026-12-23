@@ -10,8 +10,8 @@ use super::{
     ConsumedExternalNoteState,
     InputNoteState,
     InvalidNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
     ProcessingUnauthenticatedNoteState,
 };
 use crate::errors::NoteRecordError;
@@ -104,7 +104,7 @@ impl NoteStateHandler for UnverifiedNoteState {
         consumer_transaction: ConsumerTransaction,
         _current_timestamp: Option<u64>,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        let submission_data = NoteSubmissionData {
+        let submission_data = NoteProcessingData {
             submitted_at: None,
             consumer_account,
             consumer_transaction,
@@ -140,7 +140,7 @@ impl NoteStateHandler for UnverifiedNoteState {
         Some(&self.inclusion_proof)
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         None
     }
 }

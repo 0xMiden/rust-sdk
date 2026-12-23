@@ -113,7 +113,7 @@ impl NoteStateHandler for InvalidNoteState {
         Some(&self.invalid_inclusion_proof)
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         None
     }
 }

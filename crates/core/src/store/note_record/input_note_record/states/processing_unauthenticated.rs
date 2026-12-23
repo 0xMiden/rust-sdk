@@ -10,8 +10,8 @@ use super::{
     ConsumedUnauthenticatedLocalNoteState,
     ExpectedNoteState,
     InputNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
 };
 use crate::errors::NoteRecordError;
 use crate::transaction::ConsumerTransaction;
@@ -25,7 +25,7 @@ pub struct ProcessingUnauthenticatedNoteState {
     /// Block height after which the note is expected to be committed.
     pub after_block_num: BlockNumber,
     /// Information about the submission of the note.
-    pub submission_data: NoteSubmissionData,
+    pub submission_data: NoteProcessingData,
 }
 
 impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
@@ -75,25 +75,11 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
         transaction_id: TransactionId,
         block_height: BlockNumber,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        if self
-            .submission_data
-            .consumer_transaction
-            .id()
-            .is_some_and(|id| *id != transaction_id)
-        {
-            return Err(NoteRecordError::StateTransitionError(
-                "Transaction ID does not match the expected value".to_string(),
-            ));
-        }
-
         Ok(Some(
             ConsumedUnauthenticatedLocalNoteState {
                 metadata: self.metadata,
                 nullifier_block_height: block_height,
-                submission_data: NoteSubmissionData {
-                    consumer_transaction: ConsumerTransaction::Known(transaction_id),
-                    ..self.submission_data
-                },
+                submission_data: self.submission_data.committed(transaction_id)?,
                 consumed_tx_order: None,
             }
             .into(),
@@ -129,8 +115,8 @@ impl NoteStateHandler for ProcessingUnauthenticatedNoteState {
         None
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
-        Some(&self.submission_data.consumer_transaction)
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
+        self.submission_data.consumer_transaction.id()
     }
 }
 

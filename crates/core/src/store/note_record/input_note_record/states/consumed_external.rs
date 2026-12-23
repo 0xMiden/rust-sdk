@@ -79,7 +79,7 @@ impl NoteStateHandler for ConsumedExternalNoteState {
         None
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         None
     }
 }

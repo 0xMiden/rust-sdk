@@ -11,8 +11,8 @@ use super::{
     ConsumedAuthenticatedLocalNoteState,
     ConsumedExternalNoteState,
     InputNoteState,
+    NoteProcessingData,
     NoteStateHandler,
-    NoteSubmissionData,
 };
 use crate::errors::NoteRecordError;
 use crate::transaction::ConsumerTransaction;
@@ -28,7 +28,7 @@ pub struct ProcessingAuthenticatedNoteState {
     /// Root of the note tree inside the block that verifies the note inclusion proof.
     pub block_note_root: Word,
     /// Information about the submission of the note.
-    pub submission_data: NoteSubmissionData,
+    pub submission_data: NoteProcessingData,
 }
 
 impl NoteStateHandler for ProcessingAuthenticatedNoteState {
@@ -83,27 +83,13 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
         transaction_id: TransactionId,
         block_height: BlockNumber,
     ) -> Result<Option<InputNoteState>, NoteRecordError> {
-        if self
-            .submission_data
-            .consumer_transaction
-            .id()
-            .is_some_and(|id| *id != transaction_id)
-        {
-            return Err(NoteRecordError::StateTransitionError(
-                "Transaction ID does not match the expected value".to_string(),
-            ));
-        }
-
         Ok(Some(
             ConsumedAuthenticatedLocalNoteState {
                 metadata: self.metadata,
                 inclusion_proof: self.inclusion_proof.clone(),
                 block_note_root: self.block_note_root,
                 nullifier_block_height: block_height,
-                submission_data: NoteSubmissionData {
-                    consumer_transaction: ConsumerTransaction::Known(transaction_id),
-                    ..self.submission_data
-                },
+                submission_data: self.submission_data.committed(transaction_id)?,
                 consumed_tx_order: None,
             }
             .into(),
@@ -139,8 +125,8 @@ impl NoteStateHandler for ProcessingAuthenticatedNoteState {
         Some(&self.inclusion_proof)
     }
 
-    fn consumer_transaction(&self) -> Option<&ConsumerTransaction> {
-        Some(&self.submission_data.consumer_transaction)
+    fn consumer_transaction_id(&self) -> Option<&TransactionId> {
+        self.submission_data.consumer_transaction.id()
     }
 }
 

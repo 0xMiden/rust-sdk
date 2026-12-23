@@ -97,15 +97,15 @@ message InputNoteState {
 
 // Facts about a note that a transaction tracked by the client consumes.
 message NoteSubmissionData {
-  // The expected transaction of the consumer account. The client does not know its ID.
-  message Expected {}
+  // The guarded transaction of the consumer account. The client does not know its ID.
+  message Guarded {}
 
   // Time at which the client stored the transaction that consumes the note, in seconds since the Unix epoch.
   optional uint64 submitted_at = 1;
   account.AccountId consumer_account = 2;
   oneof consumer_transaction {
     .transaction.TransactionId known = 3;
-    Expected expected = 4;
+    Guarded guarded = 4;
   }
 }
 

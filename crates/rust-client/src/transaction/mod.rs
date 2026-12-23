@@ -152,8 +152,8 @@ pub use miden_client_core::transaction::{
     BatchStoreUpdate,
     ConsumerTransaction,
     DiscardCause,
-    ExpectedOutcome,
-    ExpectedTransaction,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -258,13 +258,15 @@ where
         self.store.get_transactions(filter).await.map_err(Into::into)
     }
 
-    /// Returns the expected transactions: at most one for each account.
+    /// Returns the guarded transactions: at most one for each account.
     ///
-    /// A transaction that another party executes is expected until the sync finds it in a block.
-    /// Then [`Self::get_transactions`] returns it as a committed transaction. The result includes
-    /// an expected transaction that was discarded until its account saves another one.
-    pub async fn get_expected_transactions(&self) -> Result<Vec<ExpectedTransaction>, ClientError> {
-        self.store.get_expected_transactions().await.map_err(Into::into)
+    /// The client keeps a guarded transaction until the sync finds it in a block. Then
+    /// [`Self::get_transactions`] returns it as a committed transaction. The result includes a
+    /// guarded transaction that was discarded until its account saves another one.
+    pub async fn get_guarded_transactions(
+        &self,
+    ) -> Result<Vec<GuardedTransactionRecord>, ClientError> {
+        self.store.get_guarded_transactions().await.map_err(Into::into)
     }
 
     /// Returns the logs that a tracked transaction emitted, in emission order.
@@ -310,7 +312,7 @@ where
         tx_prover: Arc<dyn TransactionProver>,
     ) -> Result<TransactionId, ClientError> {
         // Fail before any proof if the account cannot take a new submission.
-        self.ensure_no_expected_transaction(&[account_id]).await?;
+        self.ensure_no_guarded_transaction(&[account_id]).await?;
 
         // Register any missing NTX scripts before the main transaction. The registration path
         // contains its own full execute -> prove -> submit pipeline.
@@ -365,7 +367,7 @@ where
         Ok(tx_id)
     }
 
-    /// Saves a transaction that a guardian executes as the expected transaction of its account.
+    /// Saves the guarded transaction of an account: a transaction that a guardian executes.
     ///
     /// Call this before the summary goes to the party that executes the transaction. The store
     /// reserves the input notes of the transaction and does not change the account. When a block
@@ -373,11 +375,11 @@ where
     /// notes, the sync checks that it executed the summary, and records it as a committed
     /// transaction with its ID. For a private account, the sync derives the new account state from
     /// the summary and the fee that the transaction paid. If the result is not the state in the
-    /// network, the sync discards the expected transaction and locks the account.
+    /// network, the sync discards the guarded transaction and locks the account.
     ///
     /// The account cannot submit another transaction until this one commits or is discarded. The
     /// sync discards it when it expires, or when another transaction changes the account or
-    /// consumes one of its input notes. [`Self::get_expected_transactions`] returns the transaction
+    /// consumes one of its input notes. [`Self::get_guarded_transactions`] returns the transaction
     /// until it commits or until the account saves another one.
     ///
     /// If you submit a transaction of the account in separate steps, call
@@ -392,7 +394,7 @@ where
     /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account.
     /// - Returns [`ClientError::AccountLocked`] if the account is locked.
     /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account has a pending transaction
-    ///   or an expected transaction.
+    ///   or a guarded transaction.
     /// - Returns [`ClientError::TransactionExpired`] if the transaction expired at or before the
     ///   sync height of the client.
     /// - Returns [`ClientError::AccountError`] if the summary does not apply to the account.
@@ -420,7 +422,7 @@ where
                 transaction: ConsumerTransaction::Known(pending.id),
             });
         }
-        self.ensure_no_expected_transaction(&[account_id]).await?;
+        self.ensure_no_guarded_transaction(&[account_id]).await?;
 
         let sync_height = self.store.get_sync_height().await?;
         let expiration_block_num = transaction.expiration_block_num();
@@ -447,7 +449,7 @@ where
             expiration_block_num,
             creation_timestamp: self.store.get_current_timestamp().unwrap_or_default(),
         };
-        let expected_transaction = ExpectedTransaction {
+        let guarded_transaction = GuardedTransactionRecord {
             details,
             summary_commitment: summary.to_commitment(),
             final_account_header: AccountHeader::from(&final_account),
@@ -458,7 +460,7 @@ where
         let note_updates = self
             .transaction_note_updates(
                 account_id,
-                ConsumerTransaction::Expected,
+                ConsumerTransaction::Guarded,
                 summary.input_notes(),
                 summary.output_notes(),
                 &[],
@@ -468,35 +470,35 @@ where
         let new_tags = expected_note_tags(&note_updates);
 
         self.store
-            .insert_expected_transaction(expected_transaction, note_updates, new_tags)
+            .insert_guarded_transaction(guarded_transaction, note_updates, new_tags)
             .await?;
         Ok(())
     }
 
-    /// Returns an error if the client waits for the expected transaction of one of the accounts.
+    /// Returns an error if the client waits for the guarded transaction of one of the accounts.
     ///
-    /// The account does not hold the changes of an expected transaction. So another transaction
-    /// would start from the same account state, and only one of the two could commit.
-    pub(crate) async fn ensure_no_expected_transaction(
+    /// The account does not hold the changes of a guarded transaction. So another transaction would
+    /// start from the same account state, and only one of the two could commit.
+    pub(crate) async fn ensure_no_guarded_transaction(
         &self,
         account_ids: &[AccountId],
     ) -> Result<(), ClientError> {
         let waiting = self.waiting_transactions().await?;
-        match waiting.iter().find(|expected| account_ids.contains(&expected.account_id())) {
-            Some(expected) => Err(ClientError::AccountAwaitsTransaction {
-                account_id: expected.account_id(),
-                transaction: ConsumerTransaction::Expected,
+        match waiting.iter().find(|guarded| account_ids.contains(&guarded.account_id())) {
+            Some(guarded) => Err(ClientError::AccountAwaitsTransaction {
+                account_id: guarded.account_id(),
+                transaction: ConsumerTransaction::Guarded,
             }),
             None => Ok(()),
         }
     }
 
-    /// Returns the expected transactions that are not discarded.
+    /// Returns the guarded transactions that are not discarded.
     pub(crate) async fn waiting_transactions(
         &self,
-    ) -> Result<Vec<ExpectedTransaction>, ClientError> {
-        let mut transactions = self.store.get_expected_transactions().await?;
-        transactions.retain(ExpectedTransaction::is_waiting);
+    ) -> Result<Vec<GuardedTransactionRecord>, ClientError> {
+        let mut transactions = self.store.get_guarded_transactions().await?;
+        transactions.retain(GuardedTransactionRecord::is_waiting);
         Ok(transactions)
     }
 
@@ -920,8 +922,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::AccountAwaitsTransaction`] if the account has an expected
-    /// transaction.
+    /// Returns [`ClientError::AccountAwaitsTransaction`] if the account has a guarded transaction.
     ///
     /// Returns [`ClientError::SubmissionOutcomeUnknown`] when the submission came back without a
     /// definite answer. It carries the proven transaction and the inputs it was submitted with, so
@@ -934,7 +935,7 @@ where
     ) -> Result<BlockNumber, ClientError> {
         // A transaction that creates an account is gated by the network allowlist.
         let account_id = proven_transaction.account_id();
-        self.ensure_no_expected_transaction(&[account_id]).await?;
+        self.ensure_no_guarded_transaction(&[account_id]).await?;
         if self.is_allowlist_gated(account_id).await? {
             ensure_account_allowed(account_id, self.is_account_allowed(account_id).await)?;
         }

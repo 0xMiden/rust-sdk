@@ -13,7 +13,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_protocol::{Felt, Word};
 
 use crate::store::NoteUpdates;
-use crate::transaction::{ExpectedOutcome, TransactionRecord, TransactionStatus};
+use crate::transaction::{GuardedOutcome, TransactionRecord, TransactionStatus};
 
 // STATE SYNC UPDATE
 // ================================================================================================
@@ -247,7 +247,7 @@ impl PartialBlockchainUpdates {
 pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
-    expected_outcomes: Vec<(AccountId, ExpectedOutcome)>,
+    guarded_outcomes: Vec<(AccountId, GuardedOutcome)>,
 }
 
 impl TransactionUpdates {
@@ -264,17 +264,17 @@ impl TransactionUpdates {
         updates
     }
 
-    /// Sets the outcome of the expected transaction of each account.
+    /// Sets the outcome of the guarded transaction of each account.
     #[must_use]
-    pub fn with_expected_outcomes(mut self, outcomes: Vec<(AccountId, ExpectedOutcome)>) -> Self {
-        self.expected_outcomes = outcomes;
+    pub fn with_guarded_outcomes(mut self, outcomes: Vec<(AccountId, GuardedOutcome)>) -> Self {
+        self.guarded_outcomes = outcomes;
         self
     }
 
-    /// Returns the outcome of the expected transaction of each account. The store must remove an
-    /// expected transaction that committed, and must set the cause of a discarded one.
-    pub fn expected_outcomes(&self) -> &[(AccountId, ExpectedOutcome)] {
-        &self.expected_outcomes
+    /// Returns the outcome of the guarded transaction of each account. The store must remove a
+    /// guarded transaction that committed, and must set the cause of a discarded one.
+    pub fn guarded_outcomes(&self) -> &[(AccountId, GuardedOutcome)] {
+        &self.guarded_outcomes
     }
 
     /// Returns the transactions committed in this sync.
@@ -356,7 +356,7 @@ pub struct AccountUpdates {
     /// hasn't been committed). If this is not the case, the account may be locked until the state
     /// is restored manually.
     mismatched_private_accounts: Vec<(AccountId, Word)>,
-    /// New states of the private accounts whose expected transactions committed. Each item is the
+    /// New states of the private accounts whose guarded transactions committed. Each item is the
     /// new account header and the patch that leads to it from the current account state.
     updated_private_accounts: Vec<(AccountHeader, AccountPatch)>,
     /// Witnesses validated at the target block, for the accounts the sync queried anyway. Kept so
@@ -378,7 +378,7 @@ impl AccountUpdates {
         }
     }
 
-    /// Sets the new states of the private accounts whose expected transactions committed.
+    /// Sets the new states of the private accounts whose guarded transactions committed.
     #[must_use]
     pub fn with_updated_private_accounts(
         mut self,
@@ -408,7 +408,7 @@ impl AccountUpdates {
         &self.mismatched_private_accounts
     }
 
-    /// Returns the new states of the private accounts whose expected transactions committed. The
+    /// Returns the new states of the private accounts whose guarded transactions committed. The
     /// store must apply them before it locks the mismatched accounts.
     pub fn updated_private_accounts(&self) -> &[(AccountHeader, AccountPatch)] {
         &self.updated_private_accounts

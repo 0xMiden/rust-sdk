@@ -182,17 +182,17 @@ impl fmt::Display for TransactionStatus {
 pub enum ConsumerTransaction {
     /// A transaction with a known ID.
     Known(TransactionId),
-    /// The [`ExpectedTransaction`] of the account. Its ID is not known, and the account identifies
-    /// it.
-    Expected,
+    /// The [`GuardedTransactionRecord`] of the account. Its ID is not known, and the account
+    /// identifies it.
+    Guarded,
 }
 
 impl ConsumerTransaction {
-    /// Returns the transaction ID, or `None` for an expected transaction.
+    /// Returns the transaction ID, or `None` for a guarded transaction.
     pub fn id(&self) -> Option<&TransactionId> {
         match self {
             Self::Known(transaction_id) => Some(transaction_id),
-            Self::Expected => None,
+            Self::Guarded => None,
         }
     }
 }
@@ -201,28 +201,28 @@ impl fmt::Display for ConsumerTransaction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Known(transaction_id) => write!(f, "transaction {transaction_id}"),
-            Self::Expected => write!(f, "an expected transaction"),
+            Self::Guarded => write!(f, "a guarded transaction"),
         }
     }
 }
 
-// EXPECTED TRANSACTION
+// GUARDED TRANSACTION
 // ================================================================================================
 
-/// A transaction that another party executes and submits, and that the client expects in a block.
+/// A transaction that a guardian executes and submits from its signed summary.
 ///
 /// The client does not know the transaction ID until the sync finds the transaction in a block. So
-/// the account identifies an expected transaction, and an account has at most one. The account does
+/// the account identifies a guarded transaction, and an account has at most one. The account does
 /// not hold the changes of the transaction, and the input notes of the transaction are reserved.
 ///
 /// When the sync finds the transaction, a [`TransactionRecord`] with the transaction ID replaces
-/// the expected transaction.
+/// the guarded transaction.
 #[derive(Debug, Clone)]
-pub struct ExpectedTransaction {
+pub struct GuardedTransactionRecord {
     /// Details of the transaction. The final account state does not include the fee, and the
     /// submission height is the sync height at which the client saved the transaction.
     pub details: TransactionDetails,
-    /// Commitment of the transaction summary that the other party executes.
+    /// Commitment of the transaction summary that the guardian executes.
     pub summary_commitment: Word,
     /// Final account header of the transaction, without the fee.
     pub final_account_header: AccountHeader,
@@ -233,7 +233,7 @@ pub struct ExpectedTransaction {
     pub discard_cause: Option<DiscardCause>,
 }
 
-impl ExpectedTransaction {
+impl GuardedTransactionRecord {
     /// Returns the ID of the account that the transaction changes.
     pub fn account_id(&self) -> AccountId {
         self.details.account_id
@@ -246,9 +246,9 @@ impl ExpectedTransaction {
     }
 }
 
-/// What a sync found out about an [`ExpectedTransaction`].
+/// What a sync found out about a [`GuardedTransactionRecord`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ExpectedOutcome {
+pub enum GuardedOutcome {
     /// A block includes the transaction, and a [`TransactionRecord`] replaces it.
     Committed,
     /// The transaction can no longer commit.

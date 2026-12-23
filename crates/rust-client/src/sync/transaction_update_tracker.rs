@@ -7,10 +7,10 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::note::Nullifier;
 use miden_protocol::transaction::{TransactionHeader, TransactionId};
 
-use super::{ExpectedTransactionState, TransactionUpdates};
+use super::{GuardedTransactionState, TransactionUpdates};
 use crate::transaction::{
     DiscardCause,
-    ExpectedOutcome,
+    GuardedOutcome,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -23,38 +23,38 @@ pub struct TransactionUpdateTracker {
     transactions: BTreeMap<TransactionId, TransactionRecord>,
     /// Nullifier-to-account mappings from external transactions by tracked accounts.
     external_nullifier_accounts: BTreeMap<Nullifier, AccountId>,
-    /// Expected transactions that the client still waits for, by account.
-    expected: BTreeMap<AccountId, ExpectedTransactionState>,
-    /// Outcomes of the expected transactions that this sync resolved.
-    expected_outcomes: Vec<(AccountId, ExpectedOutcome)>,
+    /// Guarded transactions that the client still waits for, by account.
+    guarded: BTreeMap<AccountId, GuardedTransactionState>,
+    /// Outcomes of the guarded transactions that this sync resolved.
+    guarded_outcomes: Vec<(AccountId, GuardedOutcome)>,
 }
 
 impl TransactionUpdateTracker {
     /// Creates a new [`TransactionUpdateTracker`]
     pub fn new(
         transactions: Vec<TransactionRecord>,
-        expected_transactions: Vec<ExpectedTransactionState>,
+        guarded_transactions: Vec<GuardedTransactionState>,
     ) -> Self {
         Self {
             transactions: transactions.into_iter().map(|tx| (tx.id, tx)).collect(),
             external_nullifier_accounts: BTreeMap::new(),
-            expected: expected_transactions
+            guarded: guarded_transactions
                 .into_iter()
-                .map(|expected| (expected.transaction.account_id(), expected))
+                .map(|guarded| (guarded.transaction.account_id(), guarded))
                 .collect(),
-            expected_outcomes: Vec::new(),
+            guarded_outcomes: Vec::new(),
         }
     }
 
     /// Consumes the tracker and returns the transactions that need a store write.
     pub fn into_transaction_updates(self) -> TransactionUpdates {
         TransactionUpdates::new(self.transactions.into_values())
-            .with_expected_outcomes(self.expected_outcomes)
+            .with_guarded_outcomes(self.guarded_outcomes)
     }
 
-    /// Returns the outcomes of the expected transactions that this sync resolved.
-    pub fn expected_outcomes(&self) -> &[(AccountId, ExpectedOutcome)] {
-        &self.expected_outcomes
+    /// Returns the outcomes of the guarded transactions that this sync resolved.
+    pub fn guarded_outcomes(&self) -> &[(AccountId, GuardedOutcome)] {
+        &self.guarded_outcomes
     }
 
     /// Returns a reference to committed transactions.
@@ -96,10 +96,10 @@ impl TransactionUpdateTracker {
     ///
     /// The included transaction is matched to a local transaction by its ID. The node reports the
     /// original transaction ID, so any transaction with an unknown ID is an external transaction of
-    /// a tracked account. The caller must first record the expected transactions that the block
+    /// a tracked account. The caller must first record the guarded transactions that the block
     /// includes.
     ///
-    /// An expected transaction can no longer commit if another transaction changes the account from
+    /// A guarded transaction can no longer commit if another transaction changes the account from
     /// its initial state, so it is discarded.
     pub fn apply_transaction_inclusion(
         &mut self,
@@ -123,7 +123,7 @@ impl TransactionUpdateTracker {
         }
 
         if changes_account {
-            self.discard_expected_transactions(
+            self.discard_guarded_transactions(
                 |details| {
                     details.account_id == account_id
                         && details.init_account_state == header.initial_state_commitment()
@@ -133,45 +133,45 @@ impl TransactionUpdateTracker {
         }
     }
 
-    /// Returns the expected transaction of the account of `header`, if the included transaction
-    /// changes the account from the initial state of the expected transaction and consumes the same
+    /// Returns the guarded transaction of the account of `header`, if the included transaction
+    /// changes the account from the initial state of the guarded transaction and consumes the same
     /// input notes.
     ///
     /// The new state of a public account covers all the synced blocks. So it can contain the
-    /// expected transaction although `header` is an earlier transaction. The input notes tell the
+    /// guarded transaction although `header` is an earlier transaction. The input notes tell the
     /// two apart.
-    pub(super) fn expected_candidate(
+    pub(super) fn guarded_candidate(
         &self,
         header: &TransactionHeader,
-    ) -> Option<&ExpectedTransactionState> {
+    ) -> Option<&GuardedTransactionState> {
         let initial_state = header.initial_state_commitment();
-        self.expected.get(&header.account_id()).filter(|expected| {
-            expected.transaction.details.init_account_state == initial_state
+        self.guarded.get(&header.account_id()).filter(|guarded| {
+            guarded.transaction.details.init_account_state == initial_state
                 && header.final_state_commitment() != initial_state
-                && has_input_notes(&expected.transaction.details, header)
+                && has_input_notes(&guarded.transaction.details, header)
         })
     }
 
-    /// Creates the record of the expected transaction that a block includes with `header`. The
+    /// Creates the record of the guarded transaction that a block includes with `header`. The
     /// header gives the transaction ID, and the final account state with the fee.
-    pub(super) fn record_expected_transaction(&mut self, header: &TransactionHeader) {
+    pub(super) fn record_guarded_transaction(&mut self, header: &TransactionHeader) {
         let account_id = header.account_id();
-        let Some(expected) = self.expected.remove(&account_id) else {
+        let Some(guarded) = self.guarded.remove(&account_id) else {
             return;
         };
         let details = TransactionDetails {
             final_account_state: header.final_state_commitment(),
-            ..expected.transaction.details
+            ..guarded.transaction.details
         };
         let record = TransactionRecord::new(header.id(), details, None, TransactionStatus::Pending);
         self.transactions.insert(record.id, record);
-        self.expected_outcomes.push((account_id, ExpectedOutcome::Committed));
+        self.guarded_outcomes.push((account_id, GuardedOutcome::Committed));
     }
 
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a the sync
     /// height of the client is updated. This may result in stale or expired transactions.
     ///
-    /// An expected transaction does not become stale: the other party can execute it at any block
+    /// A guarded transaction does not become stale: the other party can execute it at any block
     /// before it expires.
     pub fn apply_sync_height_update(
         &mut self,
@@ -200,8 +200,8 @@ impl TransactionUpdateTracker {
     /// nullified. this may result in transactions being discarded because they were processing the
     /// nullified note.
     pub fn apply_input_note_nullified(&mut self, input_note_nullifier: Nullifier) {
-        // Check if the note was being processed by a local or an expected transaction that didn't
-        // end up being committed so it should be discarded
+        // Check if the note was being processed by a local or a guarded transaction that didn't end
+        // up being committed so it should be discarded
         self.discard_transactions(
             |details| details.input_note_nullifiers.contains(&input_note_nullifier.as_word()),
             DiscardCause::InputConsumed,
@@ -224,28 +224,28 @@ impl TransactionUpdateTracker {
         );
     }
 
-    /// Discards the local and the expected transactions that match the predicate.
+    /// Discards the local and the guarded transactions that match the predicate.
     fn discard_transactions(
         &mut self,
         predicate: impl Fn(&TransactionDetails) -> bool,
         discard_cause: DiscardCause,
     ) {
-        self.discard_expected_transactions(&predicate, discard_cause);
+        self.discard_guarded_transactions(&predicate, discard_cause);
         self.discard_local_transactions(predicate, discard_cause);
     }
 
-    /// Discards the expected transactions that match the predicate. No account holds their final
+    /// Discards the guarded transactions that match the predicate. No account holds their final
     /// states, so no other transaction depends on them.
-    fn discard_expected_transactions(
+    fn discard_guarded_transactions(
         &mut self,
         predicate: impl Fn(&TransactionDetails) -> bool,
         discard_cause: DiscardCause,
     ) {
-        self.expected.retain(|account_id, expected| {
-            let is_discarded = predicate(&expected.transaction.details);
+        self.guarded.retain(|account_id, guarded| {
+            let is_discarded = predicate(&guarded.transaction.details);
             if is_discarded {
-                self.expected_outcomes
-                    .push((*account_id, ExpectedOutcome::Discarded(discard_cause)));
+                self.guarded_outcomes
+                    .push((*account_id, GuardedOutcome::Discarded(discard_cause)));
             }
             !is_discarded
         });

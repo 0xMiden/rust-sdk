@@ -6,7 +6,6 @@ use miden_client::block::BlockNumber;
 use miden_client::keystore::Keystore;
 use miden_client::store::{TransactionFilter, TransactionFilterQuery};
 use miden_client::transaction::{
-    ExpectedTransaction,
     ExpirationTransactionScript,
     SendNotesTransactionScript,
     TransactionRecord,
@@ -100,16 +99,6 @@ async fn list_transactions<AUTH: Keystore + Sync + 'static>(
         .await?;
 
     print_transactions_summary(&transactions);
-
-    // An expected transaction has no status of the filter, and the limit applies to the
-    // transactions that the client created.
-    if status.is_none() {
-        let mut expected = client.get_expected_transactions().await?;
-        expected.retain(|tx| account_id.is_none_or(|account_id| tx.account_id() == account_id));
-        if !expected.is_empty() {
-            print_expected_transactions(&expected);
-        }
-    }
     Ok(())
 }
 
@@ -204,30 +193,6 @@ where
             tx.status.to_string(),
             tx.details.account_id.to_string(),
             tx.script.as_ref().map_or(NO_VALUE.to_string(), |x| x.root().to_string()),
-            tx.details.input_note_nullifiers.len().to_string(),
-            tx.details.output_notes.num_notes().to_string(),
-        ]);
-    }
-
-    println!("{table}");
-}
-
-/// Prints the transactions that other parties execute. The client does not know their IDs.
-fn print_expected_transactions(transactions: &[ExpectedTransaction]) {
-    let mut table = create_dynamic_table(&[
-        "Expected Transaction of Account",
-        "Status",
-        "Expiration Block",
-        "Input Notes Count",
-        "Output Notes Count",
-    ]);
-
-    for tx in transactions {
-        table.add_row(vec![
-            tx.account_id().to_string(),
-            tx.discard_cause
-                .map_or("Waiting".to_string(), |cause| format!("Discarded ({cause})")),
-            format_expiration_block(tx.details.expiration_block_num),
             tx.details.input_note_nullifiers.len().to_string(),
             tx.details.output_notes.num_notes().to_string(),
         ]);

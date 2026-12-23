@@ -4,8 +4,8 @@ mod record;
 pub use record::{
     ConsumerTransaction,
     DiscardCause,
-    ExpectedOutcome,
-    ExpectedTransaction,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,

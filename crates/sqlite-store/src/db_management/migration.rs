@@ -15,7 +15,7 @@ use super::schema::SchemaHash;
 /// fingerprint the schema has once it has been applied.
 pub(crate) const CLIENT_MIGRATIONS: [SqliteMigration; 1] = [SqliteMigration::new(
     include_str!("../migrations/0001_init.sql"),
-    "0x628c76b58380290acb86c06aef4e00854ff20bbfe259f47391e2c5d938c048cc",
+    "0x280387b001b9bebdb9c2eb2744e94a4eeae72ff31ea7a7fc85d11dc0c9967603",
 )];
 
 /// The migrations this client ships.

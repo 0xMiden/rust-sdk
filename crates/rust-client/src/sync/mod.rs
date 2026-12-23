@@ -104,7 +104,7 @@ pub use miden_client_core::sync::{
 };
 pub use state_sync::{
     ChainSyncData,
-    ExpectedTransactionState,
+    GuardedTransactionState,
     NoteUpdateAction,
     OnNoteReceived,
     StateSync,
@@ -429,7 +429,7 @@ where
 
         let uncommitted_transactions =
             self.store.get_transactions(TransactionFilter::Uncommitted).await?;
-        let expected_transactions = self.expected_transaction_states().await?;
+        let guarded_transactions = self.guarded_transaction_states().await?;
         let latest_header = self.get_latest_block_header().await?;
         let fee_asset_id = self
             .get_protocol_config(latest_header.protocol_config_commitment())
@@ -442,16 +442,16 @@ where
             input_notes,
             output_notes,
             uncommitted_transactions,
-            expected_transactions,
+            guarded_transactions,
             fee_asset_id,
         })
     }
 
-    /// Returns the expected transactions that the client waits for, with the data to derive the new
+    /// Returns the guarded transactions that the client waits for, with the data to derive the new
     /// state of the private accounts.
-    async fn expected_transaction_states(
+    async fn guarded_transaction_states(
         &self,
-    ) -> Result<Vec<ExpectedTransactionState>, ClientError> {
+    ) -> Result<Vec<GuardedTransactionState>, ClientError> {
         let transactions = self.waiting_transactions().await?;
         let mut states = Vec::new();
         for transaction in transactions {
@@ -464,7 +464,7 @@ where
                     initial_vault = Some(account.vault().clone());
                 }
             }
-            states.push(ExpectedTransactionState { transaction, initial_vault });
+            states.push(GuardedTransactionState { transaction, initial_vault });
         }
         Ok(states)
     }

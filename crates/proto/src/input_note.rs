@@ -400,11 +400,11 @@ impl TryFrom<proto::input_note_state::ConsumedExternal> for ConsumedExternalNote
 
 impl From<&NoteSubmissionData> for proto::NoteSubmissionData {
     fn from(data: &NoteSubmissionData) -> Self {
-        use proto::note_submission_data::{ConsumerTransaction as Consumer, Expected};
+        use proto::note_submission_data::{ConsumerTransaction as Consumer, Guarded};
 
         let consumer_transaction = match data.consumer_transaction {
             ConsumerTransaction::Known(transaction_id) => Consumer::Known(transaction_id.into()),
-            ConsumerTransaction::Expected => Consumer::Expected(Expected {}),
+            ConsumerTransaction::Guarded => Consumer::Guarded(Guarded {}),
         };
         Self {
             submitted_at: data.submitted_at,
@@ -427,7 +427,7 @@ impl TryFrom<proto::NoteSubmissionData> for NoteSubmissionData {
                 Consumer::Known(transaction_id) => {
                     ConsumerTransaction::Known(transaction_id.decode_and_verify()?)
                 },
-                Consumer::Expected(_) => ConsumerTransaction::Expected,
+                Consumer::Guarded(_) => ConsumerTransaction::Guarded,
             };
 
         Ok(NoteSubmissionData {
@@ -514,7 +514,7 @@ mod tests {
                 metadata,
                 after_block_num: after,
                 submission_data: NoteSubmissionData {
-                    consumer_transaction: ConsumerTransaction::Expected,
+                    consumer_transaction: ConsumerTransaction::Guarded,
                     ..submission
                 },
             }

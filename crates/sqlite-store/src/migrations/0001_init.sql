@@ -162,8 +162,8 @@ CREATE TABLE transactions (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX idx_transactions_pending ON transactions(status_variant) WHERE status_variant = 0;
 
--- Transactions that another party executes. Their transaction IDs are not known, so the account identifies them.
-CREATE TABLE expected_transactions (
+-- Transactions that a guardian executes. Their transaction IDs are not known, so the account identifies them.
+CREATE TABLE guarded_transactions (
     account_id BLOB NOT NULL,                        -- ID of the account that the transaction changes
     details BLOB NOT NULL,                           -- Serialized transaction details
     summary_commitment BLOB NOT NULL,                -- Commitment of the transaction summary

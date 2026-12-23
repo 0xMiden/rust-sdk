@@ -599,7 +599,7 @@ impl NoteUpdateTracker {
 /// Returns `true` if the committed `transaction` is the local transaction that was processing
 /// `note`.
 ///
-/// The note of an expected transaction does not have the transaction ID. Its consumer is the
+/// The note of a guarded transaction does not have the transaction ID. Its consumer is the
 /// committed transaction of the same account that consumed the nullifier of the note.
 fn is_processed_by(
     note: &InputNoteRecord,
@@ -608,7 +608,7 @@ fn is_processed_by(
 ) -> bool {
     match note.consumer_transaction() {
         Some(ConsumerTransaction::Known(transaction_id)) => *transaction_id == transaction.id,
-        Some(ConsumerTransaction::Expected) => {
+        Some(ConsumerTransaction::Guarded) => {
             note.consumer_account() == Some(transaction.details.account_id)
                 && transaction.details.input_note_nullifiers.contains(&nullifier.as_word())
         },

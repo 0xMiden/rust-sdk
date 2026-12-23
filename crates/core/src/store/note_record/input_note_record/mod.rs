@@ -171,7 +171,7 @@ impl InputNoteRecord {
     }
 
     /// Returns the ID of the tracked transaction that consumes or consumed the note. Returns `None`
-    /// if there is no such transaction, or if it is an expected transaction.
+    /// if there is no such transaction, or if it is a guarded transaction.
     pub fn consumer_transaction_id(&self) -> Option<&TransactionId> {
         self.consumer_transaction().and_then(ConsumerTransaction::id)
     }

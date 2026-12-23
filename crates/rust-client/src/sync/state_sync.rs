@@ -48,8 +48,8 @@ use crate::store::{InputNoteRecord, OutputNoteRecord, StoreError};
 use crate::sync::{NoteContentFetch, ResolvedSyncNotesBlock, SyncedNote, sync_notes_with_content};
 use crate::transaction::{
     ConsumerTransaction,
-    ExpectedOutcome,
-    ExpectedTransaction,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionRecord,
     derive_account_update,
     has_executed_transaction,
@@ -156,21 +156,21 @@ pub struct StateSyncInput {
     /// Transactions to track for commitment or discard during sync.
     pub uncommitted_transactions: Vec<TransactionRecord>,
     /// Transactions that other parties execute, to find in the synced blocks or to discard.
-    pub expected_transactions: Vec<ExpectedTransactionState>,
+    pub guarded_transactions: Vec<GuardedTransactionState>,
     /// The asset in which accounts pay the transaction fee.
     pub fee_asset_id: AssetId,
 }
 
-/// An expected transaction, with the data that the sync needs to derive the new state of a private
+/// A guarded transaction, with the data that the sync needs to derive the new state of a private
 /// account.
 ///
 /// The node holds only a commitment to the state of a private account. So the sync applies the
 /// account change of the transaction and the fee that the transaction paid to the account, and
 /// accepts the result only if it has the final state commitment of the included transaction.
 #[derive(Debug, Clone)]
-pub struct ExpectedTransactionState {
-    /// The expected transaction.
-    pub transaction: ExpectedTransaction,
+pub struct GuardedTransactionState {
+    /// The guarded transaction.
+    pub transaction: GuardedTransactionRecord,
     /// The vault of a private account at the initial state of the transaction. The sync subtracts
     /// the fee from it to derive the final vault root. `None` for a public account, or if the
     /// account is no longer at that state.
@@ -367,7 +367,7 @@ impl StateSync {
             input_notes,
             output_notes,
             uncommitted_transactions,
-            expected_transactions,
+            guarded_transactions,
             fee_asset_id,
         } = input;
 
@@ -376,7 +376,7 @@ impl StateSync {
 
         let note_updates = NoteUpdateTracker::new(input_notes, output_notes);
         let transaction_updates =
-            TransactionUpdateTracker::new(uncommitted_transactions, expected_transactions);
+            TransactionUpdateTracker::new(uncommitted_transactions, guarded_transactions);
         let mut account_updates = AccountUpdateTracker::default();
 
         let Some(sync_data) =
@@ -468,7 +468,7 @@ impl StateSync {
             )
             .await?;
 
-        self.record_expected_transactions(
+        self.record_guarded_transactions(
             &advance.transactions,
             *fee_asset_id,
             account_updates,
@@ -515,10 +515,10 @@ impl StateSync {
                 ConsumerTransaction::Known(transaction.id),
             )?;
         }
-        for (account_id, outcome) in transaction_updates.expected_outcomes() {
-            if matches!(outcome, ExpectedOutcome::Discarded(_)) {
+        for (account_id, outcome) in transaction_updates.guarded_outcomes() {
+            if matches!(outcome, GuardedOutcome::Discarded(_)) {
                 note_updates
-                    .apply_transaction_discarded(*account_id, ConsumerTransaction::Expected)?;
+                    .apply_transaction_discarded(*account_id, ConsumerTransaction::Guarded)?;
             }
         }
 
@@ -1090,14 +1090,14 @@ impl StateSync {
         Ok(())
     }
 
-    /// Finds the included transactions that are the expected transactions of their accounts, and
-    /// records them with their IDs.
+    /// Finds the guarded transactions among the included transactions, and records them with their
+    /// IDs.
     ///
-    /// An included transaction must start from the initial state of the expected transaction and
+    /// An included transaction must start from the initial state of the guarded transaction and
     /// consume its input notes. The new state of a public account must record that the account
     /// executed the summary. For a private account, the state that the sync derives must be the
     /// final state of the included transaction, and becomes the new state of the account.
-    async fn record_expected_transactions(
+    async fn record_guarded_transactions(
         &self,
         transactions: &[RpcTransactionRecord],
         fee_asset_id: AssetId,
@@ -1107,7 +1107,7 @@ impl StateSync {
         for record in transactions {
             let header = &record.transaction_header;
             let account_id = header.account_id();
-            let Some(expected) = transaction_updates.expected_candidate(header) else {
+            let Some(guarded) = transaction_updates.guarded_candidate(header) else {
                 continue;
             };
 
@@ -1118,7 +1118,7 @@ impl StateSync {
                     .await?
                     .map_or_default(|info| info.logs);
                 let account_update = derive_account_update(
-                    expected,
+                    guarded,
                     header.final_state_commitment(),
                     fee_asset_id,
                     &logs,
@@ -1129,13 +1129,13 @@ impl StateSync {
                 }
                 is_derived
             } else {
-                let summary_commitment = expected.transaction.summary_commitment;
+                let summary_commitment = guarded.transaction.summary_commitment;
                 account_updates
                     .public_updates_of(account_id)
                     .any(|update| has_executed_transaction(update, summary_commitment))
             };
             if is_executed {
-                transaction_updates.record_expected_transaction(header);
+                transaction_updates.record_guarded_transaction(header);
             }
         }
 
@@ -1935,7 +1935,7 @@ mod tests {
             input_notes: vec![],
             output_notes: vec![],
             uncommitted_transactions: vec![],
-            expected_transactions: vec![],
+            guarded_transactions: vec![],
             fee_asset_id: AssetId::new_fungible(
                 ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap(),
             ),
@@ -2758,7 +2758,7 @@ mod tests {
             input_notes,
             output_notes: vec![],
             uncommitted_transactions: vec![],
-            expected_transactions: vec![],
+            guarded_transactions: vec![],
             fee_asset_id: mock_rpc.protocol_config().fee_asset_id(),
         };
 
@@ -3239,7 +3239,7 @@ mod tests {
             input_notes: vec![],
             output_notes: vec![output_note],
             uncommitted_transactions: vec![],
-            expected_transactions: vec![],
+            guarded_transactions: vec![],
             fee_asset_id: mock_rpc.protocol_config().fee_asset_id(),
         };
 

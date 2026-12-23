@@ -10,8 +10,8 @@ use miden_client_core::sync::NoteTagRecord;
 use miden_client_core::transaction::{
     BatchStoreUpdate,
     DiscardCause,
-    ExpectedOutcome,
-    ExpectedTransaction,
+    GuardedOutcome,
+    GuardedTransactionRecord,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -375,11 +375,11 @@ pub(crate) fn upsert_transaction_record(
     Ok(())
 }
 
-// EXPECTED TRANSACTIONS
+// GUARDED TRANSACTIONS
 // ================================================================================================
 
-const INSERT_EXPECTED_TRANSACTION_QUERY: &str = insert_sql!(
-    expected_transactions {
+const INSERT_GUARDED_TRANSACTION_QUERY: &str = insert_sql!(
+    guarded_transactions {
         account_id,
         details,
         summary_commitment,
@@ -390,16 +390,16 @@ const INSERT_EXPECTED_TRANSACTION_QUERY: &str = insert_sql!(
 );
 
 impl SqliteStore {
-    /// Saves the expected transaction of an account. The account does not change.
-    pub(crate) fn insert_expected_transaction(
+    /// Saves the guarded transaction of an account. The account does not change.
+    pub(crate) fn insert_guarded_transaction(
         conn: &mut Connection,
-        transaction: &ExpectedTransaction,
+        transaction: &GuardedTransactionRecord,
         note_updates: &NoteUpdates,
         new_tags: &[NoteTagRecord],
     ) -> Result<(), StoreError> {
         with_write_tx(conn, |tx| {
             tx.execute(
-                INSERT_EXPECTED_TRANSACTION_QUERY,
+                INSERT_GUARDED_TRANSACTION_QUERY,
                 params![
                     transaction.account_id().to_bytes(),
                     proto::encode(&transaction.details),
@@ -420,12 +420,12 @@ impl SqliteStore {
         })
     }
 
-    /// Retrieves the expected transactions, with the discarded ones.
-    pub(crate) fn get_expected_transactions(
+    /// Retrieves the guarded transactions, with the discarded ones.
+    pub(crate) fn get_guarded_transactions(
         conn: &mut Connection,
-    ) -> Result<Vec<ExpectedTransaction>, StoreError> {
+    ) -> Result<Vec<GuardedTransactionRecord>, StoreError> {
         const QUERY: &str = "SELECT details, summary_commitment, account_header, account_patch, \
-             discard_cause FROM expected_transactions";
+             discard_cause FROM guarded_transactions";
 
         conn.prepare_cached(QUERY)
             .into_store_error()?
@@ -442,7 +442,7 @@ impl SqliteStore {
             .map(|result| {
                 let (details, summary_commitment, account_header, account_patch, discard_cause) =
                     result.into_store_error()?;
-                Ok(ExpectedTransaction {
+                Ok(GuardedTransactionRecord {
                     details: proto::decode_unchecked(&details)?,
                     summary_commitment: word_from_blob(&summary_commitment)?,
                     final_account_header: proto::decode_unchecked(&account_header)?,
@@ -454,21 +454,21 @@ impl SqliteStore {
     }
 }
 
-/// Removes the expected transactions that a sync committed, and sets the cause of the ones that it
+/// Removes the guarded transactions that a sync committed, and sets the cause of the ones that it
 /// discarded.
-pub(crate) fn apply_expected_outcomes(
+pub(crate) fn apply_guarded_outcomes(
     tx: &Transaction<'_>,
-    outcomes: &[(AccountId, ExpectedOutcome)],
+    outcomes: &[(AccountId, GuardedOutcome)],
 ) -> Result<(), StoreError> {
     for (account_id, outcome) in outcomes {
         let account_id = account_id.to_bytes();
         match outcome {
-            ExpectedOutcome::Committed => tx.execute(
-                "DELETE FROM expected_transactions WHERE account_id = ?",
+            GuardedOutcome::Committed => tx.execute(
+                "DELETE FROM guarded_transactions WHERE account_id = ?",
                 params![account_id],
             ),
-            ExpectedOutcome::Discarded(cause) => tx.execute(
-                "UPDATE expected_transactions SET discard_cause = ? WHERE account_id = ?",
+            GuardedOutcome::Discarded(cause) => tx.execute(
+                "UPDATE guarded_transactions SET discard_cause = ? WHERE account_id = ?",
                 params![discard_cause_to_sql(*cause), account_id],
             ),
         }

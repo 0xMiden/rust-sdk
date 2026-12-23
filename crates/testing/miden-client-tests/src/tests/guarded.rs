@@ -1,6 +1,6 @@
 //! Tests for transactions that a guardian executes from their signed summary.
 //!
-//! The client gets the summary of a multisig transaction, saves it as an expected transaction, and
+//! The client gets the summary of a multisig transaction, saves it as a guarded transaction, and
 //! then plays the role of the guardian: it signs the summary, executes and proves the transaction,
 //! and submits it without a local store update. The sync must find the transaction and record it
 //! with its ID.
@@ -167,7 +167,7 @@ fn empty_request(auth_args: &MultisigAuthArgs) -> TransactionRequest {
 /// Gets the summary of `request`, signs it, and executes, proves and submits the transaction as the
 /// guardian. The local store does not change, and the transaction waits for the next block.
 ///
-/// The client of the test is also the guardian. So it submits the transaction before an expected
+/// The client of the test is also the guardian. So it submits the transaction before a guarded
 /// transaction reserves the account and the input notes.
 async fn submit_as_guardian(
     client: &mut TestClient,
@@ -200,28 +200,28 @@ async fn note_consumer(client: &TestClient, note: &Note) -> Option<TransactionId
     note.consumer_transaction_id().copied()
 }
 
-/// Checks that the client waits for the expected transaction of `account_id`.
+/// Checks that the client waits for the guarded transaction of `account_id`.
 async fn assert_waiting(client: &TestClient, account_id: AccountId) {
-    let transactions = client.get_expected_transactions().await.unwrap();
+    let transactions = client.get_guarded_transactions().await.unwrap();
     assert_eq!(transactions.len(), 1);
     assert_eq!(transactions[0].account_id(), account_id);
     assert!(transactions[0].is_waiting());
 }
 
-/// Returns the discard cause of the expected transaction of `account_id`.
+/// Returns the discard cause of the guarded transaction of `account_id`.
 async fn discard_cause(client: &TestClient, account_id: AccountId) -> Option<DiscardCause> {
-    let transactions = client.get_expected_transactions().await.unwrap();
+    let transactions = client.get_guarded_transactions().await.unwrap();
     let transaction = transactions.iter().find(|tx| tx.account_id() == account_id).unwrap();
     transaction.discard_cause
 }
 
-/// Checks that the expected transaction of `account_id` reserves `note`. The client does not know
+/// Checks that the guarded transaction of `account_id` reserves `note`. The client does not know
 /// the ID of the consumer transaction.
 async fn assert_note_reserved(client: &TestClient, note: &Note, account_id: AccountId) {
     let note = client.get_input_note(note.id()).await.unwrap().unwrap();
     assert!(note.is_processing());
     assert_eq!(note.consumer_account(), Some(account_id));
-    assert_eq!(note.consumer_transaction(), Some(&ConsumerTransaction::Expected));
+    assert_eq!(note.consumer_transaction(), Some(&ConsumerTransaction::Guarded));
 }
 
 async fn assert_note_available(client: &TestClient, note: &Note) {
@@ -236,7 +236,7 @@ async fn is_locked(client: &TestClient, account_id: AccountId) -> bool {
 // TESTS
 // ================================================================================================
 
-/// The sync finds the transaction that executed the summary of an expected transaction. It records
+/// The sync finds the transaction that executed the summary of a guarded transaction. It records
 /// the committed transaction with its ID, the account gets the network state, the input note is
 /// consumed by the transaction, and the output note is tracked. For a private account, the client
 /// derives the new state from the summary.
@@ -244,7 +244,7 @@ async fn is_locked(client: &TestClient, account_id: AccountId) -> bool {
 #[case::private_account(AccountType::Private)]
 #[case::public_account(AccountType::Public)]
 #[tokio::test]
-async fn expected_transaction_commits_with_its_id(#[case] account_type: AccountType) {
+async fn guarded_transaction_commits_with_its_id(#[case] account_type: AccountType) {
     let (mut client, rpc, account_id, faucet_id, note) = multisig_client(account_type).await;
     let request =
         consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
@@ -260,7 +260,7 @@ async fn expected_transaction_commits_with_its_id(#[case] account_type: AccountT
 
     prove_block_and_sync(&mut client, &rpc).await;
 
-    assert!(client.get_expected_transactions().await.unwrap().is_empty());
+    assert!(client.get_guarded_transactions().await.unwrap().is_empty());
     let record = transaction(&client, result.id()).await.unwrap();
     assert!(matches!(record.status, TransactionStatus::Committed { .. }));
     assert_eq!(record.details.final_account_state, final_commitment);
@@ -278,10 +278,10 @@ async fn expected_transaction_commits_with_its_id(#[case] account_type: AccountT
 }
 
 /// On a chain that charges a fee, the executed transaction creates the fee note, which is not in
-/// the summary. The sync still finds the transaction of the expected transaction and records it
-/// with its ID. The public account gets the network state.
+/// the summary. The sync still finds the guarded transaction and records it with its ID. The public
+/// account gets the network state.
 #[tokio::test]
-async fn expected_transaction_matches_a_transaction_that_pays_a_fee() {
+async fn guarded_transaction_matches_a_transaction_that_pays_a_fee() {
     let (mut client, rpc, account) = Box::pin(multisig_client_with_fee_balance(1_000_000)).await;
     let fee_faucet_id: AccountId = ACCOUNT_ID_FEE_FAUCET.try_into().unwrap();
     let payment = P2idNote::builder()
@@ -306,7 +306,7 @@ async fn expected_transaction_matches_a_transaction_that_pays_a_fee() {
     Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
     prove_block_and_sync(&mut client, &rpc).await;
 
-    assert!(client.get_expected_transactions().await.unwrap().is_empty());
+    assert!(client.get_guarded_transactions().await.unwrap().is_empty());
     assert!(matches!(
         status(&client, result.id()).await,
         Some(TransactionStatus::Committed { .. })
@@ -412,15 +412,15 @@ async fn private_account_derives_its_state_from_the_paid_fee(
     );
 }
 
-/// Another transaction changes the account from the initial state of the expected transaction. The
-/// sync discards the expected transaction and releases its input note. The client cannot know the
+/// Another transaction changes the account from the initial state of the guarded transaction. The
+/// sync discards the guarded transaction and releases its input note. The client cannot know the
 /// new state of a private account, so it locks the account. A public account takes the network
 /// state, and the client can save the summary again, because it can still execute from that state.
 #[rstest]
 #[case::private_account(AccountType::Private)]
 #[case::public_account(AccountType::Public)]
 #[tokio::test]
-async fn expected_transaction_is_superseded_by_another_transaction(
+async fn guarded_transaction_is_superseded_by_another_transaction(
     #[case] account_type: AccountType,
 ) {
     let (mut client, rpc, account_id, faucet_id, note) = multisig_client(account_type).await;
@@ -451,9 +451,9 @@ async fn expected_transaction_is_superseded_by_another_transaction(
 
 /// Another transaction changes a public account first, and then the guardian executes the saved
 /// summary from the new state. One sync covers both blocks. The account state records the summary
-/// as executed, but the sync must not take the first transaction for the expected one.
+/// as executed, but the sync must not take the first transaction for the guarded one.
 #[tokio::test]
-async fn expected_transaction_does_not_match_an_earlier_transaction_of_the_same_sync() {
+async fn guarded_transaction_does_not_match_an_earlier_transaction_of_the_same_sync() {
     let (mut guardian, rpc, account_id, faucet_id, note) =
         multisig_client(AccountType::Public).await;
     let mut client =
@@ -486,10 +486,10 @@ async fn expected_transaction_does_not_match_an_earlier_transaction_of_the_same_
 }
 
 /// Two summaries with the same notes start from the same account state. The sync commits the
-/// expected transaction only if the included transaction executed its summary.
+/// guarded transaction only if the included transaction executed its summary.
 #[rstest]
 #[tokio::test]
-async fn expected_transaction_matches_only_its_summary(
+async fn guarded_transaction_matches_only_its_summary(
     #[values(AccountType::Private, AccountType::Public)] account_type: AccountType,
     #[values(true, false)] executes_the_summary: bool,
 ) {
@@ -523,7 +523,7 @@ async fn expected_transaction_matches_only_its_summary(
 /// The first transaction of a new private account is executed by a guardian. It starts from the
 /// empty state, and the sync derives the state of the deployed account.
 #[tokio::test]
-async fn expected_transaction_deploys_a_new_account() {
+async fn guarded_transaction_deploys_a_new_account() {
     let (account, keys) = guarded_account(AccountType::Private);
     let rpc = Arc::new(MockRpcApi::new(MockChainBuilder::new().build().unwrap()));
     let mut client =
@@ -551,11 +551,11 @@ async fn expected_transaction_deploys_a_new_account() {
     );
 }
 
-/// An expected transaction keeps the account and its input note after the stale delta, because the
+/// A guarded transaction keeps the account and its input note after the stale delta, because the
 /// guardian can still execute it. When it expires, the sync discards it and releases the note. The
 /// account state does not change.
 #[tokio::test]
-async fn expected_transaction_that_never_lands_waits_and_expires() {
+async fn guarded_transaction_that_never_lands_waits_and_expires() {
     let (mut client, rpc, account_id, faucet_id, note) =
         multisig_client(AccountType::Private).await;
     let commitment_before = client.account_reader(account_id).commitment().await.unwrap();
@@ -593,13 +593,13 @@ async fn expired_guarded_transaction_is_rejected() {
 
     let err = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap_err();
     assert!(matches!(err, ClientError::TransactionExpired { .. }), "got: {err:?}");
-    assert!(client.get_expected_transactions().await.unwrap().is_empty());
+    assert!(client.get_guarded_transactions().await.unwrap().is_empty());
 }
 
-/// While an expected transaction is open, the account cannot start another transaction: a local
+/// While a guarded transaction is open, the account cannot start another transaction: a local
 /// submission and the registration of a summary fail.
 #[tokio::test]
-async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
+async fn open_guarded_transaction_blocks_other_transactions_of_the_account() {
     let (mut client, _, account_id, faucet_id, note) = multisig_client(AccountType::Private).await;
     let request =
         consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
@@ -617,7 +617,7 @@ async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
     assert!(matches!(
         err,
         ClientError::AccountAwaitsTransaction {
-            transaction: ConsumerTransaction::Expected,
+            transaction: ConsumerTransaction::Guarded,
             ..
         }
     ));

@@ -6,8 +6,8 @@
 //! is part of what determines it.
 //!
 //! [`Client::save_guarded_transaction`](crate::Client::save_guarded_transaction) saves the
-//! transaction as the expected transaction of the account. The sync looks for the included
-//! transaction that executed the summary, and then records it with its ID.
+//! transaction, and the client waits for it. The sync looks for the included transaction that
+//! executed the summary, and then records it with its ID.
 
 use miden_protocol::account::delta::AssetDeltaOperation;
 use miden_protocol::account::{
@@ -29,7 +29,7 @@ use miden_protocol::transaction::{TransactionLogs, TransactionSummary};
 use miden_protocol::{Felt, Word, ZERO};
 use miden_standards::account::auth::{AuthMultisig, AuthMultisigSmart};
 
-use crate::sync::{ExpectedTransactionState, PublicAccountUpdate};
+use crate::sync::{GuardedTransactionState, PublicAccountUpdate};
 
 /// The value that the multisig auth procedure stores for an executed transaction.
 const MULTISIG_EXECUTED_FLAG: Word = Word::new([Felt::ONE, ZERO, ZERO, ZERO]);
@@ -168,19 +168,19 @@ pub fn multisig_approval_expiration(summary: &TransactionSummary) -> Option<Bloc
 // FEE AND ACCOUNT DERIVATION
 // ================================================================================================
 
-/// Returns the account update of an expected transaction of a private account that emitted `logs`.
+/// Returns the account update of a guarded transaction of a private account that emitted `logs`.
 /// Returns `None` if the client cannot derive the state `final_account_state`.
 pub(crate) fn derive_account_update(
-    expected: &ExpectedTransactionState,
+    guarded: &GuardedTransactionState,
     final_account_state: Word,
     fee_asset_id: AssetId,
     logs: &TransactionLogs,
 ) -> Option<(AccountHeader, AccountPatch)> {
-    let transaction = &expected.transaction;
+    let transaction = &guarded.transaction;
     apply_fee(
         &transaction.final_account_header,
         &transaction.account_patch,
-        expected.initial_vault.as_ref()?,
+        guarded.initial_vault.as_ref()?,
         fee_asset_id,
         paid_fee(transaction.account_id(), logs),
     )

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+* [FIX][rust] The sync sets `commit_timestamp` of a committed transaction to the timestamp of its inclusion block, not to the timestamp of the chain tip. When the sync has no header for an inclusion block, it fetches the header from the node ([#2868](https://github.com/0xMiden/rust-sdk/pull/2868)).
+
 ## 1.0.0-rc.1 (2026-12-18)
 
 ### Breaking Changes

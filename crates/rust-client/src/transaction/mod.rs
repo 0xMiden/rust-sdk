@@ -369,16 +369,20 @@ where
     ///
     /// Call this before the summary goes to the party that executes the transaction. The store
     /// reserves the input notes of the transaction and does not change the account. When a block
-    /// includes a transaction that starts from the same account state, the sync checks that it
-    /// executed the summary, and records it as a committed transaction with its ID. For a private
-    /// account, the sync derives the new account state from the summary and the fee that the
-    /// transaction paid. If the result is not the state in the network, the sync discards the
-    /// expected transaction and locks the account.
+    /// includes a transaction that starts from the same account state and consumes the same input
+    /// notes, the sync checks that it executed the summary, and records it as a committed
+    /// transaction with its ID. For a private account, the sync derives the new account state from
+    /// the summary and the fee that the transaction paid. If the result is not the state in the
+    /// network, the sync discards the expected transaction and locks the account.
     ///
     /// The account cannot submit another transaction until this one commits or is discarded. The
     /// sync discards it when it expires, or when another transaction changes the account or
     /// consumes one of its input notes. [`Self::get_expected_transactions`] returns the transaction
     /// until it commits or until the account saves another one.
+    ///
+    /// If you submit a transaction of the account in separate steps, call
+    /// [`Self::apply_transaction`] before this method. The client does not know the submitted
+    /// transaction until then.
     ///
     /// If another transaction changes the account first, the guardian can still execute the summary
     /// from the new account state. Save the summary again to track it.
@@ -393,7 +397,7 @@ where
     ///   sync height of the client.
     /// - Returns [`ClientError::AccountError`] if the summary does not apply to the account.
     pub async fn save_guarded_transaction(
-        &self,
+        &mut self,
         transaction: &GuardedTransaction,
     ) -> Result<(), ClientError> {
         let summary = transaction.summary();

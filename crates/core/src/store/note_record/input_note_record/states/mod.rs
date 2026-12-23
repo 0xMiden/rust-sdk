@@ -33,6 +33,9 @@ use crate::transaction::ConsumerTransaction;
 #[derive(Clone, Debug, PartialEq)]
 
 /// The possible states of a tracked note.
+///
+/// A note is consumed locally if the client tracks the transaction that consumes it, even if
+/// another party submits the transaction.
 pub enum InputNoteState {
     /// Tracked by the client but without a network inclusion proof.
     Expected(ExpectedNoteState),
@@ -42,17 +45,13 @@ pub enum InputNoteState {
     Committed(CommittedNoteState),
     /// The store holds the note's inclusion proof, which is invalid.
     Invalid(InvalidNoteState),
-    /// Authenticated note being consumed by a transaction that this client tracks, awaiting network
-    /// confirmation.
+    /// Authenticated note being consumed locally by the client, awaiting network confirmation.
     ProcessingAuthenticated(ProcessingAuthenticatedNoteState),
-    /// Unauthenticated note being consumed by a transaction that this client tracks, awaiting
-    /// network confirmation.
+    /// Unauthenticated note being consumed locally by the client, awaiting network confirmation.
     ProcessingUnauthenticated(ProcessingUnauthenticatedNoteState),
-    /// Authenticated note consumed by a transaction that this client tracks, and confirmed by the
-    /// network. The client or another party submitted the transaction.
+    /// Authenticated note consumed locally by the client and confirmed by the network.
     ConsumedAuthenticatedLocal(ConsumedAuthenticatedLocalNoteState),
-    /// Unauthenticated note consumed by a transaction that this client tracks, and confirmed by the
-    /// network. The client or another party submitted the transaction.
+    /// Unauthenticated note consumed locally by the client and confirmed by the network.
     ConsumedUnauthenticatedLocal(ConsumedUnauthenticatedLocalNoteState),
     /// Note consumed by a transaction that this client did not track, and confirmed by the network.
     ConsumedExternal(ConsumedExternalNoteState),

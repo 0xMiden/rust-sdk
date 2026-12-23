@@ -449,6 +449,42 @@ async fn expected_transaction_is_superseded_by_another_transaction(
     }
 }
 
+/// Another transaction changes a public account first, and then the guardian executes the saved
+/// summary from the new state. One sync covers both blocks. The account state records the summary
+/// as executed, but the sync must not take the first transaction for the expected one.
+#[tokio::test]
+async fn expected_transaction_does_not_match_an_earlier_transaction_of_the_same_sync() {
+    let (mut guardian, rpc, account_id, faucet_id, note) =
+        multisig_client(AccountType::Public).await;
+    let mut client =
+        TestClient::from(mock_client_builder(rpc.clone()).await.build().await.unwrap());
+    client.sync_state().await.unwrap();
+    client.import_account_by_id(account_id).await.unwrap();
+
+    let request =
+        consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&guardian, 1).await);
+    let summary = Box::pin(guardian.execute_for_summary(account_id, request.clone()))
+        .await
+        .unwrap();
+    let guarded = GuardedTransaction::from_multisig_summary(summary.clone()).unwrap();
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
+
+    let other_request = empty_request(&auth_args(&guardian, 2).await);
+    let (_, other_result) = submit_as_guardian(&mut guardian, account_id, other_request).await;
+    prove_block_and_sync(&mut guardian, &rpc).await;
+    let (executed_summary, result) = submit_as_guardian(&mut guardian, account_id, request).await;
+    assert_eq!(executed_summary.to_commitment(), summary.to_commitment());
+    prove_block_and_sync(&mut client, &rpc).await;
+
+    assert!(transaction(&client, other_result.id()).await.is_none());
+    assert_eq!(discard_cause(&client, account_id).await, Some(DiscardCause::Superseded));
+    assert_eq!(
+        client.account_reader(account_id).commitment().await.unwrap(),
+        result.executed_transaction().final_account().to_commitment()
+    );
+    assert!(client.get_input_note(note.id()).await.unwrap().unwrap().is_consumed());
+}
+
 /// Two summaries with the same notes start from the same account state. The sync commits the
 /// expected transaction only if the included transaction executed its summary.
 #[rstest]

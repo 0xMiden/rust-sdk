@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
@@ -134,8 +134,13 @@ impl TransactionUpdateTracker {
     }
 
     /// Returns the expected transaction of the account of `header`, if the included transaction
-    /// changes the account from the initial state of the expected transaction.
-    pub(super) fn expected_from_initial_state(
+    /// changes the account from the initial state of the expected transaction and consumes the same
+    /// input notes.
+    ///
+    /// The new state of a public account covers all the synced blocks. So it can contain the
+    /// expected transaction although `header` is an earlier transaction. The input notes tell the
+    /// two apart.
+    pub(super) fn expected_candidate(
         &self,
         header: &TransactionHeader,
     ) -> Option<&ExpectedTransactionState> {
@@ -143,6 +148,7 @@ impl TransactionUpdateTracker {
         self.expected.get(&header.account_id()).filter(|expected| {
             expected.transaction.details.init_account_state == initial_state
                 && header.final_state_commitment() != initial_state
+                && has_input_notes(&expected.transaction.details, header)
         })
     }
 
@@ -269,6 +275,14 @@ impl TransactionUpdateTracker {
             self.apply_invalid_initial_account_state(state);
         }
     }
+}
+
+/// Returns `true` if the included transaction of `header` consumes the input notes of `transaction`
+/// and no others.
+fn has_input_notes(transaction: &TransactionDetails, header: &TransactionHeader) -> bool {
+    let included: BTreeSet<Word> =
+        header.input_notes().iter().map(|note| note.nullifier().as_word()).collect();
+    included == transaction.input_note_nullifiers.iter().copied().collect()
 }
 
 // TESTS

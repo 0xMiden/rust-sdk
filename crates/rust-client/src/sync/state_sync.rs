@@ -1093,10 +1093,10 @@ impl StateSync {
     /// Finds the included transactions that are the expected transactions of their accounts, and
     /// records them with their IDs.
     ///
-    /// An included transaction must start from the initial state of the expected transaction. The
-    /// new state of a public account must record that the account executed the summary. For a
-    /// private account, the state that the sync derives must be the final state of the included
-    /// transaction, and becomes the new state of the account.
+    /// An included transaction must start from the initial state of the expected transaction and
+    /// consume its input notes. The new state of a public account must record that the account
+    /// executed the summary. For a private account, the state that the sync derives must be the
+    /// final state of the included transaction, and becomes the new state of the account.
     async fn record_expected_transactions(
         &self,
         transactions: &[RpcTransactionRecord],
@@ -1107,7 +1107,7 @@ impl StateSync {
         for record in transactions {
             let header = &record.transaction_header;
             let account_id = header.account_id();
-            let Some(expected) = transaction_updates.expected_from_initial_state(header) else {
+            let Some(expected) = transaction_updates.expected_candidate(header) else {
                 continue;
             };
 

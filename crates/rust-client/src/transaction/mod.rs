@@ -367,7 +367,8 @@ where
         Ok(tx_id)
     }
 
-    /// Saves the guarded transaction of an account: a transaction that a guardian executes.
+    /// Saves the guarded transaction of a multisig account: a transaction that a guardian executes
+    /// from its signed summary. The account must have one of the standard multisig auth components.
     ///
     /// Call this before the summary goes to the party that executes the transaction. The store
     /// reserves the input notes of the transaction and does not change the account. When a block
@@ -398,7 +399,9 @@ where
     ///   or a guarded transaction.
     /// - Returns [`ClientError::TransactionExpired`] if the transaction expired at or before the
     ///   sync height of the client.
-    /// - Returns [`ClientError::AccountError`] if the summary does not apply to the account.
+    /// - Returns [`ClientError::AccountError`] if the account does not have a multisig auth
+    ///   component, if it is private and has the smart multisig auth component, or if the summary
+    ///   does not apply to it.
     pub async fn save_guarded_transaction(
         &mut self,
         transaction: &GuardedTransaction,

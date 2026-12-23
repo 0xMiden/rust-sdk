@@ -13,7 +13,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_protocol::{Felt, Word};
 
 use crate::store::NoteUpdates;
-use crate::transaction::{DiscardCause, TransactionRecord, TransactionStatus};
+use crate::transaction::{ExpectedOutcome, TransactionRecord, TransactionStatus};
 
 // STATE SYNC UPDATE
 // ================================================================================================
@@ -247,8 +247,7 @@ impl PartialBlockchainUpdates {
 pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
-    committed_expected: Vec<AccountId>,
-    discarded_expected: Vec<(AccountId, DiscardCause)>,
+    expected_outcomes: Vec<(AccountId, ExpectedOutcome)>,
 }
 
 impl TransactionUpdates {
@@ -265,29 +264,17 @@ impl TransactionUpdates {
         updates
     }
 
-    /// Sets the accounts whose expected transaction committed, and the accounts whose expected
-    /// transaction was discarded.
+    /// Sets the outcome of the expected transaction of each account.
     #[must_use]
-    pub fn with_expected_transactions(
-        mut self,
-        committed: Vec<AccountId>,
-        discarded: Vec<(AccountId, DiscardCause)>,
-    ) -> Self {
-        self.committed_expected = committed;
-        self.discarded_expected = discarded;
+    pub fn with_expected_outcomes(mut self, outcomes: Vec<(AccountId, ExpectedOutcome)>) -> Self {
+        self.expected_outcomes = outcomes;
         self
     }
 
-    /// Returns the accounts whose expected transaction committed in this sync. The store must
-    /// remove these expected transactions, because the committed transactions contain their
-    /// records.
-    pub fn committed_expected_transactions(&self) -> &[AccountId] {
-        &self.committed_expected
-    }
-
-    /// Returns the accounts whose expected transaction was discarded in this sync, with the cause.
-    pub fn discarded_expected_transactions(&self) -> &[(AccountId, DiscardCause)] {
-        &self.discarded_expected
+    /// Returns the outcome of the expected transaction of each account. The store must remove an
+    /// expected transaction that committed, and must set the cause of a discarded one.
+    pub fn expected_outcomes(&self) -> &[(AccountId, ExpectedOutcome)] {
+        &self.expected_outcomes
     }
 
     /// Returns the transactions committed in this sync.

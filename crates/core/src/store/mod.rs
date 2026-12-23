@@ -51,7 +51,6 @@ use crate::sync::{NoteTagRecord, StateSyncUpdate};
 use crate::transaction::{
     BatchStoreUpdate,
     ExpectedTransaction,
-    ExpectedTransactionStoreUpdate,
     TransactionRecord,
     TransactionStoreUpdate,
 };
@@ -183,7 +182,9 @@ pub trait Store: Send + Sync {
     /// part of the update.
     async fn insert_expected_transaction(
         &self,
-        update: ExpectedTransactionStoreUpdate,
+        transaction: ExpectedTransaction,
+        note_updates: NoteUpdates,
+        new_tags: Vec<NoteTagRecord>,
     ) -> Result<(), StoreError>;
 
     /// Returns the expected transactions: at most one for each account. The result includes the

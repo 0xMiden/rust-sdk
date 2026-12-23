@@ -4,6 +4,7 @@ mod record;
 pub use record::{
     ConsumerTransaction,
     DiscardCause,
+    ExpectedOutcome,
     ExpectedTransaction,
     TransactionDetails,
     TransactionRecord,
@@ -12,7 +13,7 @@ pub use record::{
 };
 
 mod store_update;
-pub use store_update::{BatchStoreUpdate, ExpectedTransactionStoreUpdate, TransactionStoreUpdate};
+pub use store_update::{BatchStoreUpdate, TransactionStoreUpdate};
 
 mod request;
 pub use request::{

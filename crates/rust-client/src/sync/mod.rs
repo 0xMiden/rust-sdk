@@ -81,7 +81,6 @@ use crate::pswap::PswapChainObserver;
 use crate::rpc::AccountStateAt;
 use crate::rpc::domain::account::GetAccountRequest;
 use crate::store::{NoteFilter, StaleUpdate, StoreError, TransactionFilter};
-use crate::transaction::ExpectedTransaction;
 use crate::{Client, ClientError};
 mod block_header;
 pub use miden_client_core::sync::{NoteTagRecord, NoteTagSource};
@@ -430,9 +429,12 @@ where
 
         let uncommitted_transactions =
             self.store.get_transactions(TransactionFilter::Uncommitted).await?;
-        let expected_transactions = self.waiting_transactions().await?;
-        let expected_transaction_states =
-            self.expected_transaction_states(&expected_transactions).await?;
+        let expected_transactions = self.expected_transaction_states().await?;
+        let latest_header = self.get_latest_block_header().await?;
+        let fee_asset_id = self
+            .get_protocol_config(latest_header.protocol_config_commitment())
+            .await?
+            .fee_asset_id();
 
         Ok(StateSyncInput {
             accounts,
@@ -441,48 +443,28 @@ where
             output_notes,
             uncommitted_transactions,
             expected_transactions,
-            expected_transaction_states,
+            fee_asset_id,
         })
     }
 
-    /// Returns the data to derive the account state of the expected transactions of private
-    /// accounts.
-    ///
-    /// A transaction is left out if the account is no longer at the initial state of the
-    /// transaction. The sync cannot derive the state of such a transaction, so the store locks the
-    /// account if it commits.
+    /// Returns the expected transactions that the client waits for, with the data to derive the new
+    /// state of the private accounts.
     async fn expected_transaction_states(
         &self,
-        transactions: &[ExpectedTransaction],
     ) -> Result<Vec<ExpectedTransactionState>, ClientError> {
-        let mut private = transactions.iter().filter(|tx| tx.account_id().is_private()).peekable();
-        if private.peek().is_none() {
-            return Ok(Vec::new());
-        }
-
-        let latest_header = self.get_latest_block_header().await?;
-        let fee_asset_id = self
-            .get_protocol_config(latest_header.protocol_config_commitment())
-            .await?
-            .fee_asset_id();
-
+        let transactions = self.waiting_transactions().await?;
         let mut states = Vec::new();
-        for transaction in private {
-            let Some(account_record) = self.store.get_account(transaction.account_id()).await?
-            else {
-                continue;
-            };
-            let account = Account::try_from(account_record)?;
-            if account.initial_commitment() != transaction.details.init_account_state {
-                continue;
+        for transaction in transactions {
+            let mut initial_vault = None;
+            if transaction.account_id().is_private()
+                && let Some(record) = self.store.get_account(transaction.account_id()).await?
+            {
+                let account = Account::try_from(record)?;
+                if account.initial_commitment() == transaction.details.init_account_state {
+                    initial_vault = Some(account.vault().clone());
+                }
             }
-
-            states.push(ExpectedTransactionState {
-                final_account_header: transaction.final_account_header.clone(),
-                account_patch: transaction.account_patch.clone(),
-                initial_vault: account.vault().clone(),
-                fee_asset_id,
-            });
+            states.push(ExpectedTransactionState { transaction, initial_vault });
         }
         Ok(states)
     }

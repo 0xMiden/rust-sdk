@@ -1,16 +1,16 @@
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::note::{NoteHeader, NoteId, Nullifier};
+use miden_protocol::note::Nullifier;
 use miden_protocol::transaction::{TransactionHeader, TransactionId};
 
-use super::TransactionUpdates;
+use super::{ExpectedTransactionState, TransactionUpdates};
 use crate::transaction::{
     DiscardCause,
-    ExpectedTransaction,
+    ExpectedOutcome,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -23,53 +23,38 @@ pub struct TransactionUpdateTracker {
     transactions: BTreeMap<TransactionId, TransactionRecord>,
     /// Nullifier-to-account mappings from external transactions by tracked accounts.
     external_nullifier_accounts: BTreeMap<Nullifier, AccountId>,
-    /// Expected transactions that the sync did not find in a block, by account.
-    expected: BTreeMap<AccountId, ExpectedTransaction>,
-    /// IDs of the expected transactions that the sync found in a block. `transactions` holds their
-    /// records.
-    committed_expected: Vec<TransactionId>,
-    /// Accounts whose expected transaction an included transaction must not match.
-    unmatchable: BTreeSet<AccountId>,
+    /// Expected transactions that the client still waits for, by account.
+    expected: BTreeMap<AccountId, ExpectedTransactionState>,
+    /// Outcomes of the expected transactions that this sync resolved.
+    expected_outcomes: Vec<(AccountId, ExpectedOutcome)>,
 }
 
 impl TransactionUpdateTracker {
     /// Creates a new [`TransactionUpdateTracker`]
     pub fn new(
         transactions: Vec<TransactionRecord>,
-        expected_transactions: Vec<ExpectedTransaction>,
+        expected_transactions: Vec<ExpectedTransactionState>,
     ) -> Self {
         Self {
             transactions: transactions.into_iter().map(|tx| (tx.id, tx)).collect(),
             external_nullifier_accounts: BTreeMap::new(),
-            expected: expected_transactions.into_iter().map(|tx| (tx.account_id(), tx)).collect(),
-            committed_expected: Vec::new(),
-            unmatchable: BTreeSet::new(),
+            expected: expected_transactions
+                .into_iter()
+                .map(|expected| (expected.transaction.account_id(), expected))
+                .collect(),
+            expected_outcomes: Vec::new(),
         }
     }
 
     /// Consumes the tracker and returns the transactions that need a store write.
     pub fn into_transaction_updates(self) -> TransactionUpdates {
-        let committed_expected = self
-            .committed_expected_transactions()
-            .map(|transaction| transaction.details.account_id)
-            .collect();
-        let discarded_expected = self.discarded_expected_transactions().collect();
         TransactionUpdates::new(self.transactions.into_values())
-            .with_expected_transactions(committed_expected, discarded_expected)
+            .with_expected_outcomes(self.expected_outcomes)
     }
 
-    /// Returns the records of the expected transactions that the sync found in a block.
-    pub fn committed_expected_transactions(&self) -> impl Iterator<Item = &TransactionRecord> {
-        self.committed_expected.iter().filter_map(|id| self.transactions.get(id))
-    }
-
-    /// Returns the accounts whose expected transaction was discarded, with the cause.
-    pub fn discarded_expected_transactions(
-        &self,
-    ) -> impl Iterator<Item = (AccountId, DiscardCause)> + '_ {
-        self.expected
-            .iter()
-            .filter_map(|(account_id, transaction)| Some((*account_id, transaction.discard_cause?)))
+    /// Returns the outcomes of the expected transactions that this sync resolved.
+    pub fn expected_outcomes(&self) -> &[(AccountId, ExpectedOutcome)] {
+        &self.expected_outcomes
     }
 
     /// Returns a reference to committed transactions.
@@ -110,11 +95,9 @@ impl TransactionUpdateTracker {
     /// transaction is included in a block.
     ///
     /// The included transaction is matched to a local transaction by its ID. The node reports the
-    /// original transaction ID. A transaction with an unknown ID matches an expected transaction if
-    /// it has the account, the initial account state and the notes of that transaction. The
-    /// expected transaction then becomes a local transaction with the ID and the final account
-    /// state of the included transaction. Any other transaction with an unknown ID is an external
-    /// transaction of a tracked account.
+    /// original transaction ID, so any transaction with an unknown ID is an external transaction of
+    /// a tracked account. The caller must first record the expected transactions that the block
+    /// includes.
     ///
     /// An expected transaction can no longer commit if another transaction changes the account from
     /// its initial state, so it is discarded.
@@ -127,8 +110,6 @@ impl TransactionUpdateTracker {
         let account_id = header.account_id();
 
         let changes_account = header.initial_state_commitment() != header.final_state_commitment();
-
-        self.record_expected_transaction(header);
 
         if let Some(transaction) = self.transactions.get_mut(&header.id()) {
             transaction.commit_transaction(block_num, timestamp);
@@ -152,64 +133,33 @@ impl TransactionUpdateTracker {
         }
     }
 
-    /// Returns the expected transaction that `header` matches, if the transaction has no notes.
-    ///
-    /// Notes are unique, so they identify a transaction. Without them, the caller must check that
-    /// the included transaction is the expected one.
-    pub(super) fn match_without_notes(
+    /// Returns the expected transaction of the account of `header`, if the included transaction
+    /// changes the account from the initial state of the expected transaction.
+    pub(super) fn expected_from_initial_state(
         &self,
         header: &TransactionHeader,
-    ) -> Option<&ExpectedTransaction> {
-        self.find_expected_transaction(header).filter(|transaction| {
-            transaction.details.input_note_nullifiers.is_empty()
-                && transaction.details.output_notes.is_empty()
+    ) -> Option<&ExpectedTransactionState> {
+        let initial_state = header.initial_state_commitment();
+        self.expected.get(&header.account_id()).filter(|expected| {
+            expected.transaction.details.init_account_state == initial_state
+                && header.final_state_commitment() != initial_state
         })
     }
 
-    /// Prevents that an included transaction matches the expected transaction of `account_id`.
-    pub(super) fn reject_match(&mut self, account_id: AccountId) {
-        self.unmatchable.insert(account_id);
-    }
-
-    /// Returns the expected transaction that has the account, the initial account state and the
-    /// notes of `header`. An expected transaction always changes the account state.
-    fn find_expected_transaction(
-        &self,
-        header: &TransactionHeader,
-    ) -> Option<&ExpectedTransaction> {
+    /// Creates the record of the expected transaction that a block includes with `header`. The
+    /// header gives the transaction ID, and the final account state with the fee.
+    pub(super) fn record_expected_transaction(&mut self, header: &TransactionHeader) {
         let account_id = header.account_id();
-        if header.initial_state_commitment() == header.final_state_commitment()
-            || self.transactions.contains_key(&header.id())
-            || self.unmatchable.contains(&account_id)
-        {
-            return None;
-        }
-        self.expected.get(&account_id).filter(|transaction| {
-            transaction.is_waiting()
-                && transaction.details.init_account_state == header.initial_state_commitment()
-                && has_notes_of(&transaction.details, header)
-        })
-    }
-
-    /// Creates the record of the expected transaction that `header` matches. The record gets the
-    /// transaction ID and the final account state from `header`, because the client does not know
-    /// the ID and knows the final account state only without the fee.
-    fn record_expected_transaction(&mut self, header: &TransactionHeader) {
-        if self.find_expected_transaction(header).is_none() {
+        let Some(expected) = self.expected.remove(&account_id) else {
             return;
-        }
-        let expected = self
-            .expected
-            .remove(&header.account_id())
-            .expect("the transaction was just found");
+        };
         let details = TransactionDetails {
             final_account_state: header.final_state_commitment(),
-            ..expected.details
+            ..expected.transaction.details
         };
-
         let record = TransactionRecord::new(header.id(), details, None, TransactionStatus::Pending);
         self.transactions.insert(record.id, record);
-        self.committed_expected.push(header.id());
+        self.expected_outcomes.push((account_id, ExpectedOutcome::Committed));
     }
 
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a the sync
@@ -285,11 +235,14 @@ impl TransactionUpdateTracker {
         predicate: impl Fn(&TransactionDetails) -> bool,
         discard_cause: DiscardCause,
     ) {
-        for transaction in self.expected.values_mut() {
-            if transaction.is_waiting() && predicate(&transaction.details) {
-                transaction.discard_cause = Some(discard_cause);
+        self.expected.retain(|account_id, expected| {
+            let is_discarded = predicate(&expected.transaction.details);
+            if is_discarded {
+                self.expected_outcomes
+                    .push((*account_id, ExpectedOutcome::Discarded(discard_cause)));
             }
-        }
+            !is_discarded
+        });
     }
 
     /// Discards the local transactions that match the predicate and also applies the new invalid
@@ -316,24 +269,6 @@ impl TransactionUpdateTracker {
             self.apply_invalid_initial_account_state(state);
         }
     }
-}
-
-/// Returns `true` if the included transaction of `header` consumes the input notes of `transaction`
-/// and creates all of its output notes.
-///
-/// The included transaction can create more output notes than the record, such as the fee note and
-/// the fee sponsorship notes that the auth procedure creates after it computes the summary.
-fn has_notes_of(transaction: &TransactionDetails, header: &TransactionHeader) -> bool {
-    let included_nullifiers: BTreeSet<Word> =
-        header.input_notes().iter().map(|note| note.nullifier().as_word()).collect();
-    let nullifiers: BTreeSet<Word> = transaction.input_note_nullifiers.iter().copied().collect();
-    if included_nullifiers != nullifiers {
-        return false;
-    }
-
-    let included_notes: BTreeSet<NoteId> =
-        header.output_notes().iter().map(NoteHeader::id).collect();
-    transaction.output_notes.iter().all(|note| included_notes.contains(&note.id()))
 }
 
 // TESTS

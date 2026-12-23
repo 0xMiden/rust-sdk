@@ -236,10 +236,10 @@ async fn is_locked(client: &TestClient, account_id: AccountId) -> bool {
 // TESTS
 // ================================================================================================
 
-/// The sync finds the executed transaction of an expected transaction by its account, its initial
-/// state and its notes. It records the committed transaction with its ID, the account gets the
-/// network state, the input note is consumed by the transaction, and the output note is tracked.
-/// For a private account, the client derives the new state from the summary.
+/// The sync finds the transaction that executed the summary of an expected transaction. It records
+/// the committed transaction with its ID, the account gets the network state, the input note is
+/// consumed by the transaction, and the output note is tracked. For a private account, the client
+/// derives the new state from the summary.
 #[rstest]
 #[case::private_account(AccountType::Private)]
 #[case::public_account(AccountType::Public)]
@@ -412,34 +412,6 @@ async fn private_account_derives_its_state_from_the_paid_fee(
     );
 }
 
-/// The network includes a transaction with the notes of the expected transaction but with another
-/// account change: here, the replay record of another summary. The sync finds the transaction by
-/// its notes and records it with its ID. The derived state does not match the network, so the sync
-/// locks the private account.
-#[tokio::test]
-async fn expected_transaction_with_other_account_changes_commits_and_locks_the_account() {
-    let (mut client, rpc, account_id, faucet_id, note) =
-        multisig_client(AccountType::Private).await;
-    let request =
-        consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
-    let summary = Box::pin(client.execute_for_summary(account_id, request)).await.unwrap();
-    let other_request =
-        consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 2).await);
-    let (_, result) = submit_as_guardian(&mut client, account_id, other_request).await;
-
-    let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
-    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
-    prove_block_and_sync(&mut client, &rpc).await;
-
-    assert!(client.get_expected_transactions().await.unwrap().is_empty());
-    assert!(matches!(
-        status(&client, result.id()).await,
-        Some(TransactionStatus::Committed { .. })
-    ));
-    assert_eq!(note_consumer(&client, &note).await, Some(result.id()));
-    assert!(is_locked(&client, account_id).await);
-}
-
 /// Another transaction changes the account from the initial state of the expected transaction. The
 /// sync discards the expected transaction and releases its input note. The client cannot know the
 /// new state of a private account, so it locks the account. A public account takes the network
@@ -477,19 +449,21 @@ async fn expected_transaction_is_superseded_by_another_transaction(
     }
 }
 
-/// Two summaries without notes start from the same account state. The sync commits the expected
-/// transaction only if the included transaction executed its summary.
+/// Two summaries with the same notes start from the same account state. The sync commits the
+/// expected transaction only if the included transaction executed its summary.
 #[rstest]
 #[tokio::test]
-async fn expected_transaction_without_notes_matches_only_its_summary(
+async fn expected_transaction_matches_only_its_summary(
     #[values(AccountType::Private, AccountType::Public)] account_type: AccountType,
     #[values(true, false)] executes_the_summary: bool,
 ) {
-    let (mut client, rpc, account_id, ..) = multisig_client(account_type).await;
-    let other_request = empty_request(&auth_args(&client, 2).await);
+    let (mut client, rpc, account_id, faucet_id, note) = multisig_client(account_type).await;
+    let other_request =
+        consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 2).await);
     let other_summary =
         Box::pin(client.execute_for_summary(account_id, other_request)).await.unwrap();
-    let request = empty_request(&auth_args(&client, 1).await);
+    let request =
+        consume_and_pay_request(account_id, faucet_id, &note, &auth_args(&client, 1).await);
     let (summary, result) = submit_as_guardian(&mut client, account_id, request).await;
 
     let saved_summary = if executes_the_summary { summary } else { other_summary };
@@ -505,7 +479,9 @@ async fn expected_transaction_without_notes_matches_only_its_summary(
     } else {
         assert!(transaction(&client, result.id()).await.is_none());
         assert_eq!(discard_cause(&client, account_id).await, Some(DiscardCause::Superseded));
+        assert_eq!(is_locked(&client, account_id).await, account_type == AccountType::Private);
     }
+    assert!(client.get_input_note(note.id()).await.unwrap().unwrap().is_consumed());
 }
 
 /// The first transaction of a new private account is executed by a guardian. It starts from the
@@ -585,8 +561,7 @@ async fn expired_guarded_transaction_is_rejected() {
 }
 
 /// While an expected transaction is open, the account cannot start another transaction: a local
-/// submission and the registration of another summary fail. Saving the same summary again replaces
-/// the expected transaction.
+/// submission and the registration of a summary fail.
 #[tokio::test]
 async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
     let (mut client, _, account_id, faucet_id, note) = multisig_client(AccountType::Private).await;
@@ -595,9 +570,6 @@ async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
     let summary = Box::pin(client.execute_for_summary(account_id, request)).await.unwrap();
     let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
     Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
-
-    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
-    assert_waiting(&client, account_id).await;
 
     let other_summary = Box::pin(
         client.execute_for_summary(account_id, empty_request(&auth_args(&client, 2).await)),

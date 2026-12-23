@@ -5,13 +5,13 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
-use miden_client_core::store::{TransactionFilter, TransactionFilterQuery};
-use miden_client_core::sync::TransactionUpdates;
+use miden_client_core::store::{NoteUpdates, TransactionFilter, TransactionFilterQuery};
+use miden_client_core::sync::NoteTagRecord;
 use miden_client_core::transaction::{
     BatchStoreUpdate,
     DiscardCause,
+    ExpectedOutcome,
     ExpectedTransaction,
-    ExpectedTransactionStoreUpdate,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -393,10 +393,11 @@ impl SqliteStore {
     /// Saves the expected transaction of an account. The account does not change.
     pub(crate) fn insert_expected_transaction(
         conn: &mut Connection,
-        update: &ExpectedTransactionStoreUpdate,
+        transaction: &ExpectedTransaction,
+        note_updates: &NoteUpdates,
+        new_tags: &[NoteTagRecord],
     ) -> Result<(), StoreError> {
         with_write_tx(conn, |tx| {
-            let transaction = update.transaction();
             tx.execute(
                 INSERT_EXPECTED_TRANSACTION_QUERY,
                 params![
@@ -410,8 +411,8 @@ impl SqliteStore {
             )
             .into_store_error()?;
 
-            apply_note_updates_tx(tx, update.note_updates())?;
-            for tag_record in update.new_tags() {
+            apply_note_updates_tx(tx, note_updates)?;
+            for tag_record in new_tags {
                 add_note_tag_tx(tx, tag_record)?;
             }
 
@@ -455,22 +456,22 @@ impl SqliteStore {
 
 /// Removes the expected transactions that a sync committed, and sets the cause of the ones that it
 /// discarded.
-pub(crate) fn update_expected_transactions(
+pub(crate) fn apply_expected_outcomes(
     tx: &Transaction<'_>,
-    updates: &TransactionUpdates,
+    outcomes: &[(AccountId, ExpectedOutcome)],
 ) -> Result<(), StoreError> {
-    for account_id in updates.committed_expected_transactions() {
-        tx.execute(
-            "DELETE FROM expected_transactions WHERE account_id = ?",
-            params![account_id.to_bytes()],
-        )
-        .into_store_error()?;
-    }
-    for (account_id, cause) in updates.discarded_expected_transactions() {
-        tx.execute(
-            "UPDATE expected_transactions SET discard_cause = ? WHERE account_id = ?",
-            params![discard_cause_to_sql(*cause), account_id.to_bytes()],
-        )
+    for (account_id, outcome) in outcomes {
+        let account_id = account_id.to_bytes();
+        match outcome {
+            ExpectedOutcome::Committed => tx.execute(
+                "DELETE FROM expected_transactions WHERE account_id = ?",
+                params![account_id],
+            ),
+            ExpectedOutcome::Discarded(cause) => tx.execute(
+                "UPDATE expected_transactions SET discard_cause = ? WHERE account_id = ?",
+                params![discard_cause_to_sql(*cause), account_id],
+            ),
+        }
         .into_store_error()?;
     }
 

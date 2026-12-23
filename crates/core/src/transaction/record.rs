@@ -245,3 +245,12 @@ impl ExpectedTransaction {
         self.discard_cause.is_none()
     }
 }
+
+/// What a sync found out about an [`ExpectedTransaction`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExpectedOutcome {
+    /// A block includes the transaction, and a [`TransactionRecord`] replaces it.
+    Committed,
+    /// The transaction can no longer commit.
+    Discarded(DiscardCause),
+}

@@ -4,49 +4,8 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{NoteDetails, NoteTag};
 use miden_protocol::transaction::ExecutedTransaction;
 
-use super::ExpectedTransaction;
 use crate::store::NoteUpdates;
 use crate::sync::NoteTagRecord;
-
-// EXPECTED TRANSACTION STORE UPDATE
-// ================================================================================================
-
-/// The data that the store writes to save an expected transaction.
-#[derive(Debug, Clone)]
-pub struct ExpectedTransactionStoreUpdate {
-    /// The transaction to save.
-    transaction: ExpectedTransaction,
-    /// Note changes of the transaction.
-    note_updates: NoteUpdates,
-    /// New note tags to track.
-    new_tags: Vec<NoteTagRecord>,
-}
-
-impl ExpectedTransactionStoreUpdate {
-    /// Creates a new [`ExpectedTransactionStoreUpdate`].
-    pub fn new(
-        transaction: ExpectedTransaction,
-        note_updates: NoteUpdates,
-        new_tags: Vec<NoteTagRecord>,
-    ) -> Self {
-        Self { transaction, note_updates, new_tags }
-    }
-
-    /// Returns the transaction to save.
-    pub fn transaction(&self) -> &ExpectedTransaction {
-        &self.transaction
-    }
-
-    /// Returns the note changes of the transaction.
-    pub fn note_updates(&self) -> &NoteUpdates {
-        &self.note_updates
-    }
-
-    /// Returns the new note tags to track.
-    pub fn new_tags(&self) -> &[NoteTagRecord] {
-        &self.new_tags
-    }
-}
 
 // TRANSACTION STORE UPDATE
 // ================================================================================================

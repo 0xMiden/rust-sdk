@@ -152,8 +152,8 @@ pub use miden_client_core::transaction::{
     BatchStoreUpdate,
     ConsumerTransaction,
     DiscardCause,
+    ExpectedOutcome,
     ExpectedTransaction,
-    ExpectedTransactionStoreUpdate,
     TransactionDetails,
     TransactionRecord,
     TransactionStatus,
@@ -368,11 +368,12 @@ where
     /// Saves a transaction that a guardian executes as the expected transaction of its account.
     ///
     /// Call this before the summary goes to the party that executes the transaction. The store
-    /// reserves the input notes of the transaction and does not change the account. The sync finds
-    /// the transaction in a block by its account, its initial account state and its notes, and
-    /// records it as a committed transaction with its ID. For a private account, the sync derives
-    /// the new account state from the summary and the fee that the transaction paid. If it cannot,
-    /// it locks the account.
+    /// reserves the input notes of the transaction and does not change the account. When a block
+    /// includes a transaction that starts from the same account state, the sync checks that it
+    /// executed the summary, and records it as a committed transaction with its ID. For a private
+    /// account, the sync derives the new account state from the summary and the fee that the
+    /// transaction paid. If the result is not the state in the network, the sync discards the
+    /// expected transaction and locks the account.
     ///
     /// The account cannot submit another transaction until this one commits or is discarded. The
     /// sync discards it when it expires, or when another transaction changes the account or
@@ -387,7 +388,7 @@ where
     /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account.
     /// - Returns [`ClientError::AccountLocked`] if the account is locked.
     /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account has a pending transaction
-    ///   or waits for another expected transaction.
+    ///   or an expected transaction.
     /// - Returns [`ClientError::TransactionExpired`] if the transaction expired at or before the
     ///   sync height of the client.
     /// - Returns [`ClientError::AccountError`] if the summary does not apply to the account.
@@ -396,7 +397,6 @@ where
         transaction: &GuardedTransaction,
     ) -> Result<(), ClientError> {
         let summary = transaction.summary();
-        let summary_commitment = summary.to_commitment();
         let account_id = summary.account_delta().id();
 
         let account_record = self
@@ -416,16 +416,7 @@ where
                 transaction: ConsumerTransaction::Known(pending.id),
             });
         }
-        // The same summary replaces the expected transaction.
-        let awaits_other_summary = self.waiting_transactions().await?.iter().any(|expected| {
-            expected.account_id() == account_id && expected.summary_commitment != summary_commitment
-        });
-        if awaits_other_summary {
-            return Err(ClientError::AccountAwaitsTransaction {
-                account_id,
-                transaction: ConsumerTransaction::Expected,
-            });
-        }
+        self.ensure_no_expected_transaction(&[account_id]).await?;
 
         let sync_height = self.store.get_sync_height().await?;
         let expiration_block_num = transaction.expiration_block_num();
@@ -454,7 +445,7 @@ where
         };
         let expected_transaction = ExpectedTransaction {
             details,
-            summary_commitment,
+            summary_commitment: summary.to_commitment(),
             final_account_header: AccountHeader::from(&final_account),
             account_patch,
             discard_cause: None,
@@ -473,11 +464,7 @@ where
         let new_tags = expected_note_tags(&note_updates);
 
         self.store
-            .insert_expected_transaction(ExpectedTransactionStoreUpdate::new(
-                expected_transaction,
-                note_updates,
-                new_tags,
-            ))
+            .insert_expected_transaction(expected_transaction, note_updates, new_tags)
             .await?;
         Ok(())
     }
@@ -1668,13 +1655,6 @@ where
         let mut updated_input_notes = vec![];
 
         for mut input_note_record in consumed_notes {
-            // An earlier save of the same expected transaction already reserved the note.
-            if transaction == ConsumerTransaction::Expected
-                && input_note_record.consumer_transaction() == Some(&transaction)
-                && input_note_record.consumer_account() == Some(account_id)
-            {
-                continue;
-            }
             if input_note_record.consumed_locally(account_id, transaction, current_timestamp)? {
                 updated_input_notes.push(input_note_record);
             }

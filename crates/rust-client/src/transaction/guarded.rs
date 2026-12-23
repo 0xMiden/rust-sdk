@@ -6,8 +6,8 @@
 //! is part of what determines it.
 //!
 //! [`Client::save_guarded_transaction`](crate::Client::save_guarded_transaction) saves the
-//! transaction as the expected transaction of the account. The sync finds the transaction in a
-//! block by its account, its initial account state and its notes, and then records it with its ID.
+//! transaction as the expected transaction of the account. The sync looks for the included
+//! transaction that executed the summary, and then records it with its ID.
 
 use miden_protocol::account::delta::AssetDeltaOperation;
 use miden_protocol::account::{
@@ -168,22 +168,21 @@ pub fn multisig_approval_expiration(summary: &TransactionSummary) -> Option<Bloc
 // FEE AND ACCOUNT DERIVATION
 // ================================================================================================
 
-/// Returns the account update of an expected transaction whose real final state is
-/// `final_account_state`. Returns `None` if the client cannot derive this state.
-///
-/// Without `logs`, the function assumes that the transaction paid no fee.
+/// Returns the account update of an expected transaction of a private account that emitted `logs`.
+/// Returns `None` if the client cannot derive the state `final_account_state`.
 pub(crate) fn derive_account_update(
-    transaction: &ExpectedTransactionState,
+    expected: &ExpectedTransactionState,
     final_account_state: Word,
-    logs: Option<&TransactionLogs>,
+    fee_asset_id: AssetId,
+    logs: &TransactionLogs,
 ) -> Option<(AccountHeader, AccountPatch)> {
-    let fee = logs.map_or(0, |logs| paid_fee(transaction.final_account_header.id(), logs));
+    let transaction = &expected.transaction;
     apply_fee(
         &transaction.final_account_header,
         &transaction.account_patch,
-        &transaction.initial_vault,
-        transaction.fee_asset_id,
-        fee,
+        expected.initial_vault.as_ref()?,
+        fee_asset_id,
+        paid_fee(transaction.account_id(), logs),
     )
     .filter(|(header, _)| header.to_commitment() == final_account_state)
 }

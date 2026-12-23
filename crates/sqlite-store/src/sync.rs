@@ -18,7 +18,7 @@ use crate::forest::{ScopedAccountForest, SqliteForestBackend};
 use crate::note::apply_note_updates_tx;
 use crate::settings::protocol_config_key;
 use crate::sql_error::SqlResultExt;
-use crate::transaction::{update_expected_transactions, upsert_transaction_record};
+use crate::transaction::{apply_expected_outcomes, upsert_transaction_record};
 use crate::{insert_sql, proto, subst, with_write_tx};
 
 impl SqliteStore {
@@ -171,7 +171,7 @@ impl SqliteStore {
             {
                 upsert_transaction_record(db_tx, transaction_record)?;
             }
-            update_expected_transactions(db_tx, &transaction_updates)?;
+            apply_expected_outcomes(db_tx, transaction_updates.expected_outcomes())?;
 
             // Remove the accounts that are originated from the discarded transactions
             let discarded_states: Vec<(AccountId, Word)> = transaction_updates

@@ -31,6 +31,7 @@ use miden_client_core::store::{
     InputNoteCursor,
     InputNoteRecord,
     NoteFilter,
+    NoteUpdates,
     OutputNoteRecord,
     PartialBlockchainFilter,
     Store,
@@ -40,7 +41,6 @@ use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
 use miden_client_core::transaction::{
     BatchStoreUpdate,
     ExpectedTransaction,
-    ExpectedTransactionStoreUpdate,
     TransactionRecord,
     TransactionStoreUpdate,
 };
@@ -286,10 +286,12 @@ impl Store for SqliteStore {
 
     async fn insert_expected_transaction(
         &self,
-        update: ExpectedTransactionStoreUpdate,
+        transaction: ExpectedTransaction,
+        note_updates: NoteUpdates,
+        new_tags: Vec<NoteTagRecord>,
     ) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| {
-            SqliteStore::insert_expected_transaction(conn, &update)
+            SqliteStore::insert_expected_transaction(conn, &transaction, &note_updates, &new_tags)
         })
         .await
     }

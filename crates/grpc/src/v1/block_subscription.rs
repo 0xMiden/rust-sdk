@@ -34,6 +34,30 @@ impl BlockSubscription {
     pub fn new(block_from: BlockNumber) -> Self {
         Self { block_from, previous: None }
     }
+
+    /// Returns the first block of the stream.
+    pub(crate) fn block_from(&self) -> BlockNumber {
+        self.block_from
+    }
+
+    /// Decodes one item of the `BlockSubscription` stream.
+    pub(crate) fn decode(
+        response: proto::node::v1::BlockSubscriptionResponse,
+    ) -> Result<SubscribedBlock, RpcError> {
+        let block: SignedBlock = response
+            .block
+            .ok_or(RpcError::ExpectedDataMissing("BlockSubscriptionResponse.block".to_string()))?
+            .decode_and_build_unchecked()?;
+
+        let protocol_config: Option<ProtocolConfig> =
+            response.protocol_config.map(DecodeMessageExt::decode_and_verify).transpose()?;
+
+        Ok(SubscribedBlock {
+            block,
+            committed_chain_tip: BlockNumber::from(response.committed_chain_tip),
+            protocol_config,
+        })
+    }
 }
 
 impl RpcStreamMethod for BlockSubscription {
@@ -47,7 +71,7 @@ impl RpcStreamMethod for BlockSubscription {
             .open_stream(
                 RpcEndpoint::BlockSubscription,
                 move |mut rpc_api| async move { rpc_api.block_subscription(request).await },
-                decode_subscribed_block,
+                Self::decode,
             )
             .await
     }
@@ -113,23 +137,4 @@ impl RpcStreamMethod for BlockSubscription {
 
         Ok(())
     }
-}
-
-/// Decodes one item of the `BlockSubscription` stream.
-fn decode_subscribed_block(
-    response: proto::node::v1::BlockSubscriptionResponse,
-) -> Result<SubscribedBlock, RpcError> {
-    let block: SignedBlock = response
-        .block
-        .ok_or(RpcError::ExpectedDataMissing("BlockSubscriptionResponse.block".to_string()))?
-        .decode_and_build_unchecked()?;
-
-    let protocol_config: Option<ProtocolConfig> =
-        response.protocol_config.map(DecodeMessageExt::decode_and_verify).transpose()?;
-
-    Ok(SubscribedBlock {
-        block,
-        committed_chain_tip: BlockNumber::from(response.committed_chain_tip),
-        protocol_config,
-    })
 }

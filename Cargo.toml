@@ -33,7 +33,7 @@ edition      = "2024"
 license      = "MIT"
 repository   = "https://github.com/0xMiden/rust-sdk"
 rust-version = "1.100.1"
-version      = "0.19.0"
+version      = "1.0.0-rc.1"
 
 [profile.dev]
 codegen-units = 16
@@ -44,32 +44,32 @@ opt-level = 1
 
 [workspace.dependencies]
 # Workspace crates
-miden-client                   = { default-features = false, path = "crates/rust-client", version = "0.19" }
-miden-client-core              = { default-features = false, path = "crates/core", version = "0.19" }
-miden-client-grpc              = { default-features = false, path = "crates/grpc", version = "0.19" }
-miden-client-integration-tests = { default-features = false, path = "bin/integration-tests", version = "0.19" }
-miden-client-proto             = { default-features = false, path = "crates/proto", version = "0.19" }
-miden-client-sqlite-store      = { default-features = false, path = "crates/sqlite-store", version = "0.19" }
+miden-client                   = { default-features = false, path = "crates/rust-client", version = "=1.0.0-rc.1" }
+miden-client-core              = { default-features = false, path = "crates/core", version = "=1.0.0-rc.1" }
+miden-client-grpc              = { default-features = false, path = "crates/grpc", version = "=1.0.0-rc.1" }
+miden-client-integration-tests = { default-features = false, path = "bin/integration-tests", version = "=1.0.0-rc.1" }
+miden-client-proto             = { default-features = false, path = "crates/proto", version = "=1.0.0-rc.1" }
+miden-client-sqlite-store      = { default-features = false, path = "crates/sqlite-store", version = "=1.0.0-rc.1" }
 
 # Miden protocol dependencies
-miden-agglayer  = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-objects   = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-protocol  = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-standards = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-testing   = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-tx        = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-tx-batch  = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
-miden-usdcx     = { default-features = false, git = "https://github.com/0xMiden/protocol", rev = "f852ae6e195218a3e6ff49133feee81b93b34aa1" }
+miden-agglayer  = { default-features = false, version = "=1.0.0-rc.1" }
+miden-objects   = { default-features = false, version = "=1.0.0-rc.1" }
+miden-protocol  = { default-features = false, version = "=1.0.0-rc.1" }
+miden-standards = { default-features = false, version = "=1.0.0-rc.1" }
+miden-testing   = { default-features = false, version = "=1.0.0-rc.1" }
+miden-tx        = { default-features = false, version = "=1.0.0-rc.1" }
+miden-tx-batch  = { default-features = false, version = "=1.0.0-rc.1" }
+miden-usdcx     = { default-features = false, version = "=1.0.0-rc.1" }
 
 # Miden node dependencies
-miden-node-proto-build = { default-features = false, git = "https://github.com/0xMiden/node", rev = "cb483a65e9ad45cdfe5a1297fb2c8b779ede3053" }
+miden-node-proto-build = { default-features = false, version = "=1.0.0-alpha.3" }
 
 # Miden VM dependencies
-miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.1" }
-miden-debug           = { default-features = false, features = ["dap", "std"], version = "=1.0.0-rc.1" }
-miden-debug-engine    = { default-features = false, features = ["std"], version = "=1.0.0-rc.1" }
-miden-mast-package    = { default-features = false, version = "=1.0.0-rc.1" }
-miden-processor       = { default-features = false, version = "=1.0.0-rc.1" }
+miden-assembly-syntax = { default-features = false, version = "=1.0.0-rc.2" }
+miden-debug           = { default-features = false, features = ["dap", "std"], version = "=1.0.0-rc.2" }
+miden-debug-engine    = { default-features = false, features = ["std"], version = "=1.0.0-rc.2" }
+miden-mast-package    = { default-features = false, version = "=1.0.0-rc.2" }
+miden-processor       = { default-features = false, version = "=1.0.0-rc.2" }
 
 # External dependencies
 anyhow                = { default-features = false, version = "1.0" }
@@ -102,6 +102,7 @@ tonic                 = { default-features = false, version = "0.14" }
 tonic-health          = { version = "0.14" }
 tonic-prost           = { version = "0.14" }
 tonic-prost-build     = { version = "0.14" }
+tonic-types           = { version = "0.14" }
 tonic-web-wasm-client = { default-features = false, version = "0.9" }
 tracing               = { version = "0.1" }
 tracing-subscriber    = { default-features = false, version = "0.3" }

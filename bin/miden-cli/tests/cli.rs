@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
+use miden_assembly_syntax::ast::types::{CallConv, FunctionType, StructRef, StructType, Type};
 use miden_client::account::component::{
     AccountComponentMetadata,
     FeltSchema,
@@ -56,7 +57,6 @@ use miden_client_cli::MIDEN_DIR;
 use miden_client_cli::config::{KEYSTORE_DIRECTORY, Network};
 use miden_client_integration_tests::funding;
 use miden_client_sqlite_store::SqliteStore;
-use midenc_hir_type::{CallConv, FunctionType, StructRef, StructType, Type};
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use rand::RngExt;

@@ -23,6 +23,26 @@ impl ProofSubscription {
     pub fn new(block_from: BlockNumber) -> Self {
         Self { block_from, previous_block_num: None }
     }
+
+    /// Returns the first block of the stream.
+    pub(crate) fn block_from(&self) -> BlockNumber {
+        self.block_from
+    }
+
+    /// Decodes one item of the `ProofSubscription` stream.
+    pub(crate) fn decode(
+        response: proto::node::v1::ProofSubscriptionResponse,
+    ) -> Result<SubscribedProof, RpcError> {
+        let proof = ExecutionProof::try_from(response.proof.ok_or(
+            RpcError::ExpectedDataMissing("ProofSubscriptionResponse.proof".to_string()),
+        )?)?;
+
+        Ok(SubscribedProof {
+            block_num: BlockNumber::from(response.block_num),
+            proof,
+            proven_chain_tip: BlockNumber::from(response.proven_chain_tip),
+        })
+    }
 }
 
 impl RpcStreamMethod for ProofSubscription {
@@ -36,7 +56,7 @@ impl RpcStreamMethod for ProofSubscription {
             .open_stream(
                 RpcEndpoint::ProofSubscription,
                 move |mut rpc_api| async move { rpc_api.proof_subscription(request).await },
-                decode_subscribed_proof,
+                Self::decode,
             )
             .await
     }
@@ -64,29 +84,13 @@ impl RpcStreamMethod for ProofSubscription {
     }
 }
 
-/// Decodes one item of the `ProofSubscription` stream.
-fn decode_subscribed_proof(
-    response: proto::node::v1::ProofSubscriptionResponse,
-) -> Result<SubscribedProof, RpcError> {
-    let proof =
-        ExecutionProof::try_from(response.proof.ok_or(RpcError::ExpectedDataMissing(
-            "ProofSubscriptionResponse.proof".to_string(),
-        ))?)?;
-
-    Ok(SubscribedProof {
-        block_num: BlockNumber::from(response.block_num),
-        proof,
-        proven_chain_tip: BlockNumber::from(response.proven_chain_tip),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use miden_client_core::errors::RpcError;
     use miden_protocol::block::BlockNumber;
     use miden_testing::MockChain;
 
-    use super::{decode_subscribed_proof, proto};
+    use super::{ProofSubscription, proto};
 
     fn genesis_proof_message() -> proto::primitives::ExecutionProof {
         let chain = MockChain::new();
@@ -97,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_subscribed_proof_reads_a_valid_response() {
+    fn decode_reads_a_valid_response() {
         let proof_message = genesis_proof_message();
         let response = proto::node::v1::ProofSubscriptionResponse {
             block_num: 1,
@@ -105,7 +109,7 @@ mod tests {
             proven_chain_tip: 3,
         };
 
-        let item = decode_subscribed_proof(response).unwrap();
+        let item = ProofSubscription::decode(response).unwrap();
 
         assert_eq!(item.block_num, BlockNumber::from(1u32));
         assert_eq!(item.proven_chain_tip, BlockNumber::from(3u32));
@@ -113,27 +117,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_subscribed_proof_rejects_an_absent_proof() {
+    fn decode_rejects_an_absent_proof() {
         let response = proto::node::v1::ProofSubscriptionResponse {
             block_num: 1,
             proof: None,
             proven_chain_tip: 1,
         };
 
-        let res = decode_subscribed_proof(response);
+        let res = ProofSubscription::decode(response);
 
         assert!(matches!(res, Err(RpcError::ExpectedDataMissing(_))));
     }
 
     #[test]
-    fn decode_subscribed_proof_rejects_malformed_proof_bytes() {
+    fn decode_rejects_malformed_proof_bytes() {
         let response = proto::node::v1::ProofSubscriptionResponse {
             block_num: 1,
             proof: Some(proto::primitives::ExecutionProof { encoded: vec![0xff; 32] }),
             proven_chain_tip: 1,
         };
 
-        let res = decode_subscribed_proof(response);
+        let res = ProofSubscription::decode(response);
 
         assert!(matches!(res, Err(RpcError::DeserializationError(_))));
     }

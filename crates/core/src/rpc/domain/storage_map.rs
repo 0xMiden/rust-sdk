@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use miden_protocol::account::{StorageMapPatchEntries, StorageSlotName};
 use miden_protocol::block::BlockNumber;
@@ -18,4 +18,7 @@ pub struct StorageMapInfo {
     pub block_number: BlockNumber,
     /// The absolute changed entries per storage map slot, merged from the per-block updates.
     pub map_entries: BTreeMap<StorageSlotName, StorageMapPatchEntries>,
+    /// The storage map slots that the account removed in the block range. For each of these slots,
+    /// `map_entries` holds only the entries that the account set after the last removal.
+    pub removed_maps: BTreeSet<StorageSlotName>,
 }

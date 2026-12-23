@@ -105,6 +105,9 @@ pub enum SyncAccountVaultError {
     /// Account is not public
     #[error("account is not public")]
     AccountNotPublic,
+    /// Account history is no longer retained at the requested target block.
+    #[error("account history is unavailable at the requested target block")]
+    HistoryUnavailable,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]
@@ -147,6 +150,9 @@ pub enum SyncAccountStorageMapsError {
     /// Account is not public
     #[error("account is not public")]
     AccountNotPublic,
+    /// Account history is no longer retained at the requested target block.
+    #[error("account history is unavailable at the requested target block")]
+    HistoryUnavailable,
     /// Error code not recognized by this client version. This can happen if the node is newer than
     /// the client and has added new error variants.
     #[error("unknown error code {code}: {message}")]

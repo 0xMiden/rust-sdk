@@ -129,7 +129,9 @@ async fn fee_conversion_info_pays_the_transaction_fee() {
 async fn transaction_without_fee_conversion_info_is_rejected() {
     let (chain, account, _) = fee_charging_chain(FEE_ASSET_BALANCE);
 
-    let result = Box::pin(chain.build_transaction(account.id()).build().unwrap().execute()).await;
+    // The code registry of the chain has no debug information. Pass the account so that its code
+    // provides the error message.
+    let result = Box::pin(chain.build_transaction(account).build().unwrap().execute()).await;
 
     let Err(err) = result else {
         panic!("a fee-charging chain should reject an empty auth arg");
@@ -192,9 +194,11 @@ async fn fee_payment_fails_without_fee_asset_balance() {
     let (auth_arg, preimage) =
         commit_fee_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id), salt);
 
+    // The code registry of the chain has no debug information. Pass the account so that its code
+    // provides the error message.
     let result = Box::pin(
         chain
-            .build_transaction(account.id())
+            .build_transaction(account)
             .auth_args(auth_arg)
             .add_advice_map_entry(auth_arg, preimage)
             .build()

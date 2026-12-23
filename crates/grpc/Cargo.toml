@@ -34,6 +34,7 @@ thiserror    = { workspace = true }
 tonic        = { features = ["codegen"], workspace = true }
 tonic-health = { workspace = true }
 tonic-prost  = { workspace = true }
+tonic-types  = { workspace = true }
 tracing      = { workspace = true }
 
 # The clients pick their transport by target, so the native transport is enabled by target too.

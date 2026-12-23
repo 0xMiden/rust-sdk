@@ -66,12 +66,8 @@ impl RpcError {
     /// against an encryption key the validator does not hold.
     pub fn is_stale_transaction_encryption_key(&self) -> bool {
         matches!(
-            self,
-            Self::RequestError {
-                endpoint: RpcEndpoint::SubmitProvenTx | RpcEndpoint::SubmitProvenBatch,
-                error_kind: GrpcError::FailedPrecondition,
-                ..
-            }
+            self.endpoint_error(),
+            Some(EndpointError::AddTransaction(AddTransactionError::EncryptionKeyUnavailable))
         )
     }
 
@@ -85,11 +81,18 @@ impl RpcError {
         let Self::RequestError {
             endpoint: RpcEndpoint::SubmitProvenTx | RpcEndpoint::SubmitProvenBatch,
             error_kind,
+            endpoint_error,
             ..
         } = self
         else {
             return false;
         };
+
+        // The node rejects a state conflict with `Aborted`, and the transport reports a broken
+        // connection with the same code. Only a rejection from the node has a typed error.
+        if matches!(error_kind, GrpcError::Aborted) {
+            return endpoint_error.is_none();
+        }
 
         !matches!(
             error_kind,
@@ -278,7 +281,7 @@ impl AcceptHeaderError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GrpcError, RpcEndpoint, RpcError};
+    use super::{AddTransactionError, GrpcError, RpcEndpoint, RpcError};
 
     fn submission_failure(error_kind: GrpcError) -> RpcError {
         RpcError::RequestError {
@@ -329,6 +332,41 @@ mod tests {
                 "{label} is a rejection, not an unknown outcome"
             );
         }
+    }
+
+    /// The node sends a typed error with `Aborted` when it rejects a state conflict, so the
+    /// transaction did not land.
+    #[test]
+    fn an_aborted_submission_with_a_node_error_is_definite() {
+        let err = RpcError::RequestError {
+            endpoint: RpcEndpoint::SubmitProvenTx,
+            error_kind: GrpcError::Aborted,
+            endpoint_error: Some(AddTransactionError::AlreadyPending.into()),
+            source: None,
+        };
+
+        assert!(!err.is_indeterminate_submission());
+    }
+
+    /// Only the typed error identifies a stale key. `FailedPrecondition` alone can be another
+    /// rejection.
+    #[test]
+    fn only_the_typed_error_reports_a_stale_encryption_key() {
+        let rejection = |endpoint_error: Option<AddTransactionError>| RpcError::RequestError {
+            endpoint: RpcEndpoint::SubmitProvenTx,
+            error_kind: GrpcError::FailedPrecondition,
+            endpoint_error: endpoint_error.map(Into::into),
+            source: None,
+        };
+
+        assert!(
+            rejection(Some(AddTransactionError::EncryptionKeyUnavailable))
+                .is_stale_transaction_encryption_key()
+        );
+        assert!(
+            !rejection(Some(AddTransactionError::Expired)).is_stale_transaction_encryption_key()
+        );
+        assert!(!rejection(None).is_stale_transaction_encryption_key());
     }
 
     /// A read that fails leaves nothing behind to recover, so it never qualifies.

@@ -10,8 +10,8 @@
 ## Adding as a dependency
 
 ```toml
-miden-client                   = { version = "0.19", features = ["tonic"] }
-miden-web3signer-authenticator = { version = "0.19" }
+miden-client                   = { version = "1.0.0-rc.1", features = ["tonic"] }
+miden-web3signer-authenticator = { version = "1.0.0-rc.1" }
 ```
 
 ## Quick Start

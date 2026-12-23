@@ -94,6 +94,7 @@ use miden_protocol::transaction::{
     TransactionId,
     TransactionInputs,
     TransactionVerifier,
+    TransactionWitness,
 };
 use miden_tx::auth::TransactionAuthenticator;
 use miden_tx_batch::{BatchExecutor, LocalBatchProver};
@@ -415,11 +416,11 @@ where
         // 2. Execute against in-batch state, then prove. Both run before any batch state is
         //    advanced, so a failure in either leaves the batch untouched. Execution holds a large
         //    future, boxed here so callers don't have to.
-        let tx_result =
+        let (tx_result, witness) =
             Box::pin(execute_transaction_for_batch(self, &batch.data_store, account_id, req))
                 .await?;
 
-        let proven_tx = self.prove_transaction(&tx_result).await?;
+        let proven_tx = Self::prove_witness(witness, self.tx_prover.clone()).await?;
 
         // 3. The transaction is final: fold it into the in-batch account state, record its consumed
         //    notes, and append it to the batch.
@@ -493,7 +494,7 @@ async fn execute_transaction_for_batch<AUTH>(
     data_store: &InMemoryBatchDataStore,
     account_id: AccountId,
     transaction_request: TransactionRequest,
-) -> Result<TransactionResult, ClientError>
+) -> Result<(TransactionResult, TransactionWitness), ClientError>
 where
     AUTH: TransactionAuthenticator + Sync + 'static,
 {
@@ -509,7 +510,6 @@ where
 
     let prep = client.prepare_transaction_for_batch(&account, transaction_request).await?;
 
-    data_store.register_note_scripts(prep.output_note_scripts());
     data_store.register_block_numbers(prep.block_numbers.iter().copied());
     for fpi_account in &prep.foreign_account_inputs {
         data_store.account_code().load_account_code(fpi_account.code());
@@ -531,13 +531,17 @@ where
             .await?;
     }
 
-    let executed_transaction = client
+    let transaction = client
         .build_executor(data_store)?
-        .execute_transaction(account_id, prep.block_num, notes, prep.tx_args)
+        .execute_provable_transaction(account_id, prep.block_num, notes, prep.tx_args)
         .await?;
 
-    validate_executed_transaction(&executed_transaction, &prep.output_recipients)?;
-    Ok(TransactionResult::new(executed_transaction, prep.future_notes))
+    validate_executed_transaction(transaction.executed_transaction(), &prep.output_recipients)?;
+    // The batch proves each transaction once. Pass the witness directly to the prover so the batch
+    // does not retain it.
+    let result =
+        TransactionResult::new(transaction.executed_transaction().clone(), prep.future_notes);
+    Ok((result, transaction.into()))
 }
 
 /// Promotes a batch submission failure whose outcome is unknown, attaching everything a retry

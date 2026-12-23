@@ -5,7 +5,7 @@ mod sync;
 mod transaction;
 
 pub use account::{GetAccountError, RegisterAccountError};
-pub use block::{GetBlockByNumberError, GetBlockHeaderError};
+pub use block::{GetBlockByNumberError, GetBlockHeaderError, GetCodeWitnessesError};
 pub use note::{GetNoteScriptByRootError, GetNotesByIdError};
 pub use sync::{
     NoteSyncError,
@@ -16,12 +16,11 @@ pub use sync::{
     SyncTransactionsError,
 };
 use thiserror::Error;
-pub use transaction::{AddTransactionError, GetTransactionLogsError};
+pub use transaction::{AddTransactionError, GetTransactionLogsError, GetTransactionsByIdError};
 
 /// Application-level error returned by the node for a specific RPC endpoint.
 ///
-/// Each variant wraps a typed error decoded from the error code byte in the details of the node's
-/// gRPC status.
+/// The node sends an error code in v1 and a structured error reason in v2.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EndpointError {
     /// Error from the `SubmitProvenTransaction` or `SubmitProvenBatch` endpoint
@@ -66,4 +65,10 @@ pub enum EndpointError {
     /// Error from the `GetTransactionLogs` endpoint
     #[error(transparent)]
     GetTransactionLogs(#[from] GetTransactionLogsError),
+    /// Error from the `GetTransactionsById` endpoint
+    #[error(transparent)]
+    GetTransactionsById(#[from] GetTransactionsByIdError),
+    /// Error from the `GetCodeWitnesses` endpoint
+    #[error(transparent)]
+    GetCodeWitnesses(#[from] GetCodeWitnessesError),
 }

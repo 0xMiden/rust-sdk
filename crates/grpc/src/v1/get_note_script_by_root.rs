@@ -26,13 +26,7 @@ impl RpcMethod for GetNoteScriptByRoot {
             })
             .await?;
 
-        // The node returns an empty payload when it has no script registered for the root.
-        let Some(script) = response.into_inner().script else {
-            return Ok(None);
-        };
-        let note_script: NoteScript = script.decode_and_verify()?;
-
-        Ok(Some(note_script))
+        Self::decode(response.into_inner().script)
     }
 
     fn validate(&self, output: &Self::Output) -> Result<(), RpcError> {
@@ -46,5 +40,16 @@ impl RpcMethod for GetNoteScriptByRoot {
             }
         }
         Ok(())
+    }
+}
+
+impl GetNoteScriptByRoot {
+    /// Decodes the script of a `GetNoteScriptByRoot` response.
+    ///
+    /// The node returns no script when it has no script registered for the root.
+    pub(crate) fn decode(
+        script: Option<proto::note::NoteScript>,
+    ) -> Result<Option<NoteScript>, RpcError> {
+        Ok(script.map(DecodeMessageExt::decode_and_verify).transpose()?)
     }
 }

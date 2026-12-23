@@ -1,8 +1,11 @@
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use miden_protocol::account::{Account, AccountHeader, AccountId, AccountPatch};
+use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::block::account_tree::AccountWitness;
+use miden_protocol::block::code_tree::CodeTreeRoot;
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrPeaks};
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -36,6 +39,9 @@ pub struct StateSyncUpdate {
     /// The protocol configuration active at `block_num`. The node sends it when the sync starts at
     /// genesis, or when the starting block and `block_num` commit to different configurations.
     protocol_config: Option<ProtocolConfig>,
+    /// The code that the code registry of the store needs to reach the code tree root of
+    /// `block_num`. It is `None` if the code registry is already at this root.
+    code_registry_update: Option<CodeRegistryUpdate>,
 }
 
 impl StateSyncUpdate {
@@ -61,7 +67,15 @@ impl StateSyncUpdate {
             transaction_updates,
             account_updates,
             protocol_config,
+            code_registry_update: None,
         }
+    }
+
+    /// Sets the code that the store adds to its code registry with this update.
+    #[must_use]
+    pub fn with_code_registry_update(mut self, code_registry_update: CodeRegistryUpdate) -> Self {
+        self.code_registry_update = Some(code_registry_update);
+        self
     }
 
     /// Returns the sync height of the client state that the update was built from.
@@ -101,6 +115,11 @@ impl StateSyncUpdate {
         self.protocol_config.as_ref()
     }
 
+    /// Returns the code that the store adds to its code registry with this update, if any.
+    pub fn code_registry_update(&self) -> Option<&CodeRegistryUpdate> {
+        self.code_registry_update.as_ref()
+    }
+
     /// Decomposes this update into the parts that a store writes.
     ///
     /// The result does not include [`Self::block_from`].
@@ -113,6 +132,7 @@ impl StateSyncUpdate {
         TransactionUpdates,
         AccountUpdates,
         Option<ProtocolConfig>,
+        Option<CodeRegistryUpdate>,
     ) {
         (
             self.block_num,
@@ -121,7 +141,38 @@ impl StateSyncUpdate {
             self.transaction_updates,
             self.account_updates,
             self.protocol_config,
+            self.code_registry_update,
         )
+    }
+}
+
+/// The code that a sync adds to the code registry of the store.
+///
+/// The code must be committed on-chain. A procedure that the code registry already holds keeps the
+/// MAST forest that first registered it.
+#[derive(Debug, Clone)]
+pub struct CodeRegistryUpdate {
+    /// The code to add. The code registry can already hold a part of it.
+    code: Vec<Arc<MastForest>>,
+    /// The code tree root of the code registry after the update.
+    code_tree_root: CodeTreeRoot,
+}
+
+impl CodeRegistryUpdate {
+    /// Creates an update that adds `code` to the code registry. `code_tree_root` is the code tree
+    /// root of the block that the sync advances to.
+    pub fn new(code: Vec<Arc<MastForest>>, code_tree_root: CodeTreeRoot) -> Self {
+        Self { code, code_tree_root }
+    }
+
+    /// Returns the code to add to the code registry.
+    pub fn code(&self) -> &[Arc<MastForest>] {
+        &self.code
+    }
+
+    /// Returns the code tree root that the code registry must have after the update.
+    pub fn code_tree_root(&self) -> CodeTreeRoot {
+        self.code_tree_root
     }
 }
 

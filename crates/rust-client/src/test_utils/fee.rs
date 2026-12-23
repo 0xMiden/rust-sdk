@@ -1,7 +1,6 @@
 //! Funding support for running the test helpers against a fee-charging chain.
 
 use alloc::boxed::Box;
-use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -18,6 +17,7 @@ use miden_protocol::transaction::ProvenTransaction;
 use super::common::TestClient;
 use crate::ClientError;
 use crate::note::Note;
+use crate::rpc::{AddTransactionError, EndpointError, RpcError};
 use crate::transaction::{TransactionId, TransactionRequestBuilder, TransactionResult};
 
 /// Makes accounts able to pay their own transaction fees.
@@ -200,10 +200,16 @@ impl TestClient {
         proven_transaction: ProvenTransaction,
         tx_result: &TransactionResult,
     ) -> Result<BlockNumber, ClientError> {
+        // Only a transaction that consumes an unauthenticated note can have this cause.
+        let has_unauthenticated_notes = proven_transaction.unauthenticated_notes().next().is_some();
         let deadline = Instant::now() + UNKNOWN_NOTE_RETRY_DEADLINE;
         loop {
             match self.submit_proven_transaction(proven_transaction.clone(), tx_result).await {
-                Err(err) if is_unknown_unauthenticated_note(&err) && Instant::now() < deadline => {
+                Err(err)
+                    if has_unauthenticated_notes
+                        && is_state_conflict(&err)
+                        && Instant::now() < deadline =>
+                {
                     tokio::time::sleep(UNKNOWN_NOTE_RETRY_INTERVAL).await;
                 },
                 result => return result,
@@ -215,10 +221,6 @@ impl TestClient {
 // UNKNOWN FUNDING NOTES
 // ================================================================================================
 
-/// The message with which the node rejects a submission that consumes an unknown unauthenticated
-/// note.
-const UNKNOWN_UNAUTHENTICATED_NOTES: &str = "unauthenticated input notes are unknown";
-
 /// How long to wait for the node to know a funding note.
 ///
 /// It covers a funder which still proves the funding transaction.
@@ -227,12 +229,19 @@ const UNKNOWN_NOTE_RETRY_DEADLINE: Duration = Duration::from_secs(120);
 /// How long to wait before a rejected transaction is submitted again.
 const UNKNOWN_NOTE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Returns whether the node rejected a submission because it consumes an unauthenticated note that
-/// the node does not know.
-fn is_unknown_unauthenticated_note(err: &ClientError) -> bool {
+/// Returns whether the node rejected a submission because it conflicts with the state of the node.
+///
+/// The node reports this error for a submission that consumes an unauthenticated note that it does
+/// not know. The error does not tell this cause from the other conflicts.
+fn is_state_conflict(err: &ClientError) -> bool {
     let mut source: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(err) = source {
-        if err.to_string().contains(UNKNOWN_UNAUTHENTICATED_NOTES) {
+        if let Some(rpc_error) = err.downcast_ref::<RpcError>()
+            && matches!(
+                rpc_error.endpoint_error(),
+                Some(EndpointError::AddTransaction(AddTransactionError::StateConflict { .. }))
+            )
+        {
             return true;
         }
         source = err.source();

@@ -12,6 +12,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -38,14 +39,16 @@ use miden_protocol::account::{Account, AccountId};
 use miden_protocol::address::NetworkId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::account_tree::AccountWitness;
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::mmr::MmrProof;
 use miden_protocol::note::{NoteId, NoteScript, NoteTag, Nullifier};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 use miden_protocol::vm::ExecutionProof;
 
-use crate::errors::RpcError;
+use crate::errors::{GrpcError, RpcError};
 use crate::rpc::domain::account_vault::AccountVaultInfo;
 use crate::rpc::domain::storage_map::StorageMapInfo;
 use crate::rpc::domain::transaction::{TransactionLogsInfo, TransactionRecord};
@@ -77,13 +80,20 @@ pub enum RpcEndpoint {
     Status,
     SyncNullifiers,
     GetAccount,
+    GetAccountInfos,
+    GetAccountStorageWitnesses,
+    GetAccountVaultWitnesses,
+    GetAccountWitnesses,
+    SyncAccount,
     RegisterAccount,
     IsAccountAllowed,
     IsInvitationCodeValid,
     GetBlockByNumber,
     GetBlockHeaderByNumber,
+    GetCodeWitnesses,
     GetNotesById,
     SyncChainMmr,
+    SyncCodeRegistry,
     SubmitProvenTx,
     SubmitProvenBatch,
     SyncNotes,
@@ -95,6 +105,7 @@ pub enum RpcEndpoint {
     GetNetworkNoteStatus,
     GetTransactionEncryptionKey,
     GetTransactionLogs,
+    GetTransactionsById,
     BlockSubscription,
     ProofSubscription,
 }
@@ -106,13 +117,20 @@ impl RpcEndpoint {
             RpcEndpoint::Status => "Status",
             RpcEndpoint::SyncNullifiers => "SyncNullifiers",
             RpcEndpoint::GetAccount => "GetAccount",
+            RpcEndpoint::GetAccountInfos => "GetAccountInfos",
+            RpcEndpoint::GetAccountStorageWitnesses => "GetAccountStorageWitnesses",
+            RpcEndpoint::GetAccountVaultWitnesses => "GetAccountVaultWitnesses",
+            RpcEndpoint::GetAccountWitnesses => "GetAccountWitnesses",
+            RpcEndpoint::SyncAccount => "SyncAccount",
             RpcEndpoint::RegisterAccount => "RegisterAccount",
             RpcEndpoint::IsAccountAllowed => "IsAccountAllowed",
             RpcEndpoint::IsInvitationCodeValid => "IsInvitationCodeValid",
             RpcEndpoint::GetBlockByNumber => "GetBlockByNumber",
             RpcEndpoint::GetBlockHeaderByNumber => "GetBlockHeaderByNumber",
+            RpcEndpoint::GetCodeWitnesses => "GetCodeWitnesses",
             RpcEndpoint::GetNotesById => "GetNotesById",
             RpcEndpoint::SyncChainMmr => "SyncChainMmr",
+            RpcEndpoint::SyncCodeRegistry => "SyncCodeRegistry",
             RpcEndpoint::GetTransactionEncryptionKey => "GetTransactionEncryptionKey",
             RpcEndpoint::SubmitProvenTx => "SubmitProvenTransaction",
             RpcEndpoint::SubmitProvenBatch => "SubmitProvenBatch",
@@ -124,6 +142,7 @@ impl RpcEndpoint {
             RpcEndpoint::GetLimits => "GetLimits",
             RpcEndpoint::GetNetworkNoteStatus => "GetNetworkNoteStatus",
             RpcEndpoint::GetTransactionLogs => "GetTransactionLogs",
+            RpcEndpoint::GetTransactionsById => "GetTransactionsById",
             RpcEndpoint::BlockSubscription => "BlockSubscription",
             RpcEndpoint::ProofSubscription => "ProofSubscription",
         }
@@ -146,12 +165,19 @@ impl RpcEndpoint {
             RpcEndpoint::Status
             | RpcEndpoint::SyncNullifiers
             | RpcEndpoint::GetAccount
+            | RpcEndpoint::GetAccountInfos
+            | RpcEndpoint::GetAccountStorageWitnesses
+            | RpcEndpoint::GetAccountVaultWitnesses
+            | RpcEndpoint::GetAccountWitnesses
+            | RpcEndpoint::SyncAccount
             | RpcEndpoint::IsAccountAllowed
             | RpcEndpoint::IsInvitationCodeValid
             | RpcEndpoint::GetBlockByNumber
             | RpcEndpoint::GetBlockHeaderByNumber
+            | RpcEndpoint::GetCodeWitnesses
             | RpcEndpoint::GetNotesById
             | RpcEndpoint::SyncChainMmr
+            | RpcEndpoint::SyncCodeRegistry
             | RpcEndpoint::SyncNotes
             | RpcEndpoint::GetNoteScriptByRoot
             | RpcEndpoint::SyncStorageMaps
@@ -161,6 +187,7 @@ impl RpcEndpoint {
             | RpcEndpoint::GetNetworkNoteStatus
             | RpcEndpoint::GetTransactionEncryptionKey
             | RpcEndpoint::GetTransactionLogs
+            | RpcEndpoint::GetTransactionsById
             | RpcEndpoint::BlockSubscription
             | RpcEndpoint::ProofSubscription => true,
         }
@@ -175,6 +202,13 @@ impl fmt::Display for RpcEndpoint {
                 write!(f, "sync_nullifiers")
             },
             RpcEndpoint::GetAccount => write!(f, "get_account"),
+            RpcEndpoint::GetAccountInfos => write!(f, "get_account_infos"),
+            RpcEndpoint::GetAccountStorageWitnesses => {
+                write!(f, "get_account_storage_witnesses")
+            },
+            RpcEndpoint::GetAccountVaultWitnesses => write!(f, "get_account_vault_witnesses"),
+            RpcEndpoint::GetAccountWitnesses => write!(f, "get_account_witnesses"),
+            RpcEndpoint::SyncAccount => write!(f, "sync_account"),
             RpcEndpoint::RegisterAccount => write!(f, "register_account"),
             RpcEndpoint::IsAccountAllowed => write!(f, "is_account_allowed"),
             RpcEndpoint::IsInvitationCodeValid => write!(f, "is_invitation_code_valid"),
@@ -182,8 +216,10 @@ impl fmt::Display for RpcEndpoint {
             RpcEndpoint::GetBlockHeaderByNumber => {
                 write!(f, "get_block_header_by_number")
             },
+            RpcEndpoint::GetCodeWitnesses => write!(f, "get_code_witnesses"),
             RpcEndpoint::GetNotesById => write!(f, "get_notes_by_id"),
             RpcEndpoint::SyncChainMmr => write!(f, "sync_chain_mmr"),
+            RpcEndpoint::SyncCodeRegistry => write!(f, "sync_code_registry"),
             RpcEndpoint::GetTransactionEncryptionKey => {
                 write!(f, "get_transaction_encryption_key")
             },
@@ -197,6 +233,7 @@ impl fmt::Display for RpcEndpoint {
             RpcEndpoint::GetLimits => write!(f, "get_limits"),
             RpcEndpoint::GetNetworkNoteStatus => write!(f, "get_network_note_status"),
             RpcEndpoint::GetTransactionLogs => write!(f, "get_transaction_logs"),
+            RpcEndpoint::GetTransactionsById => write!(f, "get_transactions_by_id"),
             RpcEndpoint::BlockSubscription => write!(f, "block_subscription"),
             RpcEndpoint::ProofSubscription => write!(f, "proof_subscription"),
         }
@@ -234,6 +271,70 @@ pub trait NodeRpcClient: Send + Sync {
     /// commitment in the request headers. If the genesis commitment is already set, this method
     /// does nothing.
     async fn set_genesis_commitment(&self, commitment: Word) -> Result<(), RpcError>;
+
+    /// Returns one proof of presence or absence for each procedure root, in request order. The
+    /// proofs must match the code tree root of the reference block.
+    async fn get_code_witnesses(
+        &self,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, RpcError>;
+
+    /// Returns the code that the blocks in `(block_from, block_to]` registered, as one merged
+    /// patch. `None` as `block_from` includes the genesis block.
+    ///
+    /// The node does not prove the patch. The caller must check the code tree root that the patch
+    /// produces against the header of `block_to`.
+    ///
+    /// The node fails the request if the merged patch exceeds the limits of a block patch. See
+    /// [`NodeRpcClient::sync_code_registry_in_block_ranges`].
+    async fn sync_code_registry(
+        &self,
+        block_from: Option<BlockNumber>,
+        block_to: BlockNumber,
+    ) -> Result<BlockCodePatch, RpcError>;
+
+    /// Returns the code that the blocks in `(block_from, block_to]` registered, as one patch for
+    /// each block range that this method requests. `None` as `block_from` includes the genesis
+    /// block.
+    ///
+    /// The default implementation of this method uses [`NodeRpcClient::sync_code_registry`]. If the
+    /// node fails the request with an internal error, this method requests the two halves of the
+    /// range. The code of one block is always in the limits of a block patch.
+    ///
+    /// The node does not prove the patches. The caller must check the code tree root that the
+    /// patches produce against the header of `block_to`.
+    async fn sync_code_registry_in_block_ranges(
+        &self,
+        block_from: Option<BlockNumber>,
+        block_to: BlockNumber,
+    ) -> Result<Vec<BlockCodePatch>, RpcError> {
+        let mut patches = Vec::new();
+        let mut ranges = vec![(block_from, block_to)];
+        while let Some((block_from, block_to)) = ranges.pop() {
+            match self.sync_code_registry(block_from, block_to).await {
+                Ok(patch) => patches.push(patch),
+                Err(err) => {
+                    // TODO: split the range only on the error that reports a patch over the limits.
+                    // The node reports an internal error for such a patch, and it has no error that
+                    // identifies the cause.
+                    let is_internal_error = matches!(
+                        err,
+                        RpcError::RequestError { error_kind: GrpcError::Internal, .. }
+                    );
+                    let Some(middle) =
+                        bisect_block_range(block_from, block_to).filter(|_| is_internal_error)
+                    else {
+                        return Err(err);
+                    };
+                    ranges.push((Some(middle), block_to));
+                    ranges.push((block_from, middle));
+                },
+            }
+        }
+
+        Ok(patches)
+    }
 
     /// Fetches the validator set's transaction encryption key using the
     /// `/GetTransactionEncryptionKey` endpoint.
@@ -735,4 +836,43 @@ pub trait NodeRpcClient: Send + Sync {
         &self,
         note_id: NoteId,
     ) -> Result<NetworkNoteStatusInfo, RpcError>;
+}
+
+/// Returns the middle block of `(block_from, block_to]`. It splits the range into two halves that
+/// each hold a block. Returns `None` if the range holds less than two blocks. `None` as
+/// `block_from` includes the genesis block.
+fn bisect_block_range(
+    block_from: Option<BlockNumber>,
+    block_to: BlockNumber,
+) -> Option<BlockNumber> {
+    let first_block = block_from.map_or(0, |block_from| block_from.as_u32().saturating_add(1));
+    let last_block = block_to.as_u32();
+
+    (first_block < last_block)
+        .then(|| BlockNumber::from(first_block + (last_block - first_block) / 2))
+}
+
+// TESTS
+// ================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use miden_protocol::block::BlockNumber;
+
+    use super::bisect_block_range;
+
+    #[test]
+    fn bisect_block_range_returns_two_ranges_that_each_hold_a_block() {
+        let block = |num: u32| BlockNumber::from(num);
+
+        // The range holds one block.
+        assert_eq!(bisect_block_range(None, block(0)), None);
+        assert_eq!(bisect_block_range(Some(block(4)), block(5)), None);
+
+        // The range holds two blocks.
+        assert_eq!(bisect_block_range(None, block(1)), Some(block(0)));
+        assert_eq!(bisect_block_range(Some(block(4)), block(6)), Some(block(5)));
+
+        assert_eq!(bisect_block_range(Some(block(0)), block(9)), Some(block(5)));
+    }
 }

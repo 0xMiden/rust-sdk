@@ -209,7 +209,7 @@ impl TreeRenderer<'_> {
             // the only open frame without an open child, is where execution stopped.
             let cycles = match frame.cycles() {
                 Some(cycles) => format!("{cycles} cycles"),
-                None if frame.children.iter().any(|child| child.exit_clk.is_none()) => {
+                None if frame.children.iter().any(|child| child.cycles().is_none()) => {
                     "did not return".to_string()
                 },
                 None => "stopped here".to_string(),
@@ -335,7 +335,13 @@ fn format_results(results: Option<&[u64]>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use midenc_hir_type::{CallConv, FunctionType, Type};
+    use std::sync::Arc;
+
+    use miden_assembly_syntax::ast::types::{CallConv, FunctionType, Type};
+    use miden_client::assembly::{Assembler, DefaultSourceManager};
+    use miden_client::transaction::trace::{ReplaySnapshot, replay_call_trace};
+    use miden_client::vm::AdviceInputs;
+    use miden_processor::{ExecutionOptions, StackInputs};
 
     use super::*;
 
@@ -355,24 +361,40 @@ mod tests {
         shorten(path, &counter_scope()).expect("an absolute path has a name")
     }
 
-    /// A finished frame that took one cycle and has no arguments and no result.
     fn frame(callee: &str, children: Vec<CallFrameRecord>) -> CallFrameRecord {
-        CallFrameRecord {
-            callee: Some(callee.to_string()),
-            ..unnamed_frame(children)
-        }
+        let mut frame = unnamed_frame(children);
+        frame.callee = Some(callee.to_string());
+        frame
     }
 
-    /// A finished frame that the debug engine could not name.
+    /// The debug engine sets the cycle count when it replays the frame markers.
     fn unnamed_frame(children: Vec<CallFrameRecord>) -> CallFrameRecord {
-        CallFrameRecord {
-            callee: None,
-            enter_clk: 0,
-            exit_clk: Some(1),
-            args: Vec::new(),
-            results: Some(Vec::new()),
-            children,
-        }
+        let package = Assembler::new(Arc::new(DefaultSourceManager::default()))
+            .assemble_program(
+                "frame",
+                r#"
+                begin
+                    emit.event("readonly::miden_debug::frame_start")
+                    nop
+                    emit.event("readonly::miden_debug::frame_end")
+                end
+            "#,
+            )
+            .unwrap();
+        let mut replay = replay_call_trace(ReplaySnapshot {
+            package: Arc::from(package),
+            stack_inputs: StackInputs::default(),
+            advice_inputs: AdviceInputs::default(),
+            options: ExecutionOptions::default(),
+            event_log: Vec::new(),
+            mast_forests: Vec::new(),
+        });
+        assert!(replay.error.is_none());
+        let mut frame = replay.trace.roots.pop().unwrap();
+        frame.callee = None;
+        frame.results = Some(Vec::new());
+        frame.children = children;
+        frame
     }
 
     /// The lines a renderer writes for `roots` at the default level, with `entry` as the call.
@@ -490,13 +512,19 @@ mod tests {
         ])];
 
         // Their children take their place, and they are not counted as hidden.
+        let cycles = roots[0].cycles().unwrap();
         assert_eq!(
             rendered_at(&roots, None, FrameKind::Internal),
-            ("  intrinsics::mem::load_sw()  1 cycles\n  level2()  1 cycles\n".to_string(), 0)
+            (
+                format!(
+                    "  intrinsics::mem::load_sw()  {cycles} cycles\n  level2()  {cycles} cycles\n"
+                ),
+                0
+            )
         );
         assert_eq!(
             rendered_at(&roots, None, FrameKind::User),
-            ("  level2()  1 cycles\n".to_string(), 1)
+            (format!("  level2()  {cycles} cycles\n"), 1)
         );
     }
 
@@ -510,7 +538,11 @@ mod tests {
             )],
         )];
 
-        assert_eq!(rendered(&roots, None), "  level1()  1 cycles\n    level2()  1 cycles\n");
+        let cycles = roots[0].cycles().unwrap();
+        assert_eq!(
+            rendered(&roots, None),
+            format!("  level1()  {cycles} cycles\n    level2()  {cycles} cycles\n")
+        );
     }
 
     #[test]
@@ -526,11 +558,12 @@ mod tests {
 
         // The export body runs under its plain name, which no symbol of the own crate has, so only
         // the entry tells it from library code.
+        let cycles = roots[0].cycles().unwrap();
         assert_eq!(
             rendered(&roots, Some(&entry)),
-            "  depth_probe(3, 7) -> 10  1 cycles\n    level1()  1 cycles\n"
+            format!("  depth_probe(3, 7) -> 10  {cycles} cycles\n    level1()  {cycles} cycles\n")
         );
-        assert_eq!(rendered(&roots, None), "  level1()  1 cycles\n");
+        assert_eq!(rendered(&roots, None), format!("  level1()  {cycles} cycles\n"));
     }
 
     #[test]

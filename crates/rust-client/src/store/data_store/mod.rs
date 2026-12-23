@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -20,7 +21,6 @@ use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::MerklePath;
 use miden_protocol::crypto::merkle::mmr::{InOrderIndex, MmrPeaks, PartialMmr};
-use miden_protocol::note::{NoteScript, NoteScriptRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
@@ -42,9 +42,10 @@ use crate::rpc::domain::account::{
     StorageMapFetch,
     VaultFetch,
 };
+use crate::rpc::node::{EndpointError, GetCodeWitnessesError};
 use crate::rpc::{AccountStateAt, NodeRpcClient};
 use crate::store::StoreError;
-use crate::transaction::fetch_public_account_inputs;
+use crate::transaction::{fetch_public_account_inputs, with_account_procedure_code};
 use crate::utils::LazyLock;
 
 mod account_code_store;
@@ -57,6 +58,12 @@ use cache::DataStoreCache;
 /// The data stores serve this code from memory. The store does not need to hold it.
 static KNOWN_CODE: LazyLock<TransactionMastStore> = LazyLock::new(TransactionMastStore::new);
 
+/// Returns `true` if the transaction kernel or a library that the client is built with holds the
+/// procedure.
+pub(crate) fn is_known_code(procedure_root: Word) -> bool {
+    KNOWN_CODE.get(&procedure_root).is_some()
+}
+
 // DATA STORE
 // ================================================================================================
 
@@ -68,6 +75,9 @@ pub struct ClientDataStore {
     cache: DataStoreCache,
     /// RPC client used to lazy-load foreign account data on cache miss.
     rpc_api: Arc<dyn NodeRpcClient>,
+    /// Code that the chain registered and that the code registry of `store` does not hold, keyed by
+    /// the roots of its local procedures.
+    registered_code: BTreeMap<Word, LoadedMastForest>,
 }
 
 impl ClientDataStore {
@@ -78,7 +88,21 @@ impl ClientDataStore {
             store,
             cache: DataStoreCache::new(),
             rpc_api,
+            registered_code: BTreeMap::new(),
         }
+    }
+
+    /// Serves `code` to the executor. Use this for code that the chain registered and that the code
+    /// registry of the store does not hold.
+    #[must_use]
+    pub(crate) fn with_registered_code(mut self, code: &[Arc<MastForest>]) -> Self {
+        for forest in code {
+            let loaded_forest = LoadedMastForest::new(forest.clone());
+            for procedure_root in forest.local_procedure_digests() {
+                self.registered_code.insert(procedure_root, loaded_forest.clone());
+            }
+        }
+        self
     }
 
     /// Enables memoization of `get_transaction_inputs` and `get_vault_asset_witnesses` for the
@@ -114,15 +138,6 @@ impl ClientDataStore {
         block_numbers: impl IntoIterator<Item = BlockNumber>,
     ) {
         self.cache.replace_block_numbers(block_numbers);
-    }
-
-    /// Registers note scripts so they can be served to the executor upon request.
-    ///
-    /// Scripts accumulate across calls (they are not cleared) so that a data store reused for
-    /// several executions — e.g. by [`crate::transaction::BatchBuilder`] — keeps serving the
-    /// scripts registered for earlier transactions.
-    pub fn register_note_scripts(&self, note_scripts: impl IntoIterator<Item = NoteScript>) {
-        self.cache.insert_note_scripts(note_scripts);
     }
 
     /// Attempts to resolve a storage map witness from the local store.
@@ -361,41 +376,49 @@ impl DataStore for ClientDataStore {
         // Cache the reference block so lazy-loading methods can use it
         self.cache.set_ref_block(ref_block);
 
-        let partial_account =
-            if let Some(partial_account) = self.cache.get_partial_account(account_id) {
-                partial_account
-            } else {
-                let partial_account_record = self
+        let partial_account = if let Some(partial_account) =
+            self.cache.get_partial_account(account_id)
+        {
+            partial_account
+        } else {
+            let partial_account_record = self
+                .store
+                .get_minimal_partial_account(account_id)
+                .await
+                .map_err(store_to_data_store_error)?
+                .ok_or(DataStoreError::AccountNotFound(account_id))?;
+
+            // New accounts (nonce == 0) need full storage maps as advice inputs for the kernel to
+            // validate during account creation. For these, fetch the full account and convert to
+            // PartialAccount (which includes full storage for new accounts). Existing accounts use
+            // the minimal partial record directly.
+            let partial_account: PartialAccount = if partial_account_record.nonce() == ZERO {
+                let full_record = self
                     .store
-                    .get_minimal_partial_account(account_id)
+                    .get_account(account_id)
                     .await
                     .map_err(store_to_data_store_error)?
                     .ok_or(DataStoreError::AccountNotFound(account_id))?;
-
-                // New accounts (nonce == 0) need full storage maps as advice inputs for the kernel
-                // to validate during account creation. For these, fetch the full account and
-                // convert to PartialAccount (which includes full storage for new accounts).
-                // Existing accounts use the minimal partial record directly.
-                let partial_account: PartialAccount = if partial_account_record.nonce() == ZERO {
-                    let full_record = self
-                        .store
-                        .get_account(account_id)
-                        .await
-                        .map_err(store_to_data_store_error)?
-                        .ok_or(DataStoreError::AccountNotFound(account_id))?;
-                    let account: Account = full_record
-                        .try_into()
-                        .map_err(|_| DataStoreError::AccountNotFound(account_id))?;
-                    PartialAccount::from(&account)
-                } else {
-                    partial_account_record
-                        .try_into()
-                        .map_err(|_| DataStoreError::AccountNotFound(account_id))?
-                };
-
-                self.cache.insert_partial_account(&partial_account);
-                partial_account
+                let account: Account = full_record
+                    .try_into()
+                    .map_err(|_| DataStoreError::AccountNotFound(account_id))?;
+                PartialAccount::from(&account)
+            } else {
+                partial_account_record
+                    .try_into()
+                    .map_err(|_| DataStoreError::AccountNotFound(account_id))?
             };
+
+            let partial_account =
+                Box::pin(with_account_procedure_code(&self.store, partial_account))
+                    .await
+                    .map_err(|err| {
+                        DataStoreError::other_with_source("failed to load the account code", err)
+                    })?;
+
+            self.cache.insert_partial_account(&partial_account);
+            partial_account
+        };
 
         let (block_header, partial_blockchain) = if let Some((block_header, partial_blockchain)) =
             self.cache.get_blockchain(&block_refs)
@@ -555,75 +578,51 @@ impl DataStore for ClientDataStore {
             .await
     }
 
-    /// The transaction executor does not call this method yet.
-    fn get_code_witnesses(
+    async fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
-    ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { unreachable!("the transaction executor does not request code witnesses") }
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
+    ) -> Result<Vec<CodeWitness>, DataStoreError> {
+        // The store holds the code tree of the last synced block. The node provides the witnesses
+        // against any other code tree.
+        let local_code_tree_root = self.store.get_code_tree_root().await.map_err(|err| {
+            DataStoreError::other_with_source("failed to read the code tree root", err)
+        })?;
+        if local_code_tree_root == code_tree_root {
+            return self.store.get_code_witnesses(code_tree_root, procedure_roots).await.map_err(
+                |err| DataStoreError::other_with_source("failed to open code witnesses", err),
+            );
+        }
+
+        self.rpc_api
+            .get_code_witnesses(code_tree_root, &procedure_roots)
+            .await
+            .map_err(|err| {
+                let message = match err.endpoint_error() {
+                    Some(EndpointError::GetCodeWitnesses(
+                        GetCodeWitnessesError::CodeTreeRootUnavailable,
+                    )) => {
+                        "the node does not retain the code tree root of the reference block; sync \
+                         the client and execute the transaction again"
+                    },
+                    _ => "failed to fetch code witnesses",
+                };
+                DataStoreError::other_with_source(message, err)
+            })
     }
 
-    /// The transaction executor does not call this method. The client has no code designated for
-    /// publication in the code registry.
+    /// The executor includes new public account code and expected public note scripts. Do not
+    /// publish other code from the execution cache.
     fn get_code_to_register(
         &self,
         _procedure_roots: BTreeSet<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<Arc<MastForest>>, DataStoreError>> {
-        async move { unreachable!("the transaction executor does not request code to register") }
-    }
-
-    /// Returns the [`NoteScript`] for the given script root from the registered session scripts,
-    /// the store, or alternatively fetching it from the RPC if not available locally.
-    fn get_note_script(
-        &self,
-        script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        let registered_script = self.cache.get_note_script(script_root.into());
-        let store = self.store.clone();
-        let rpc_api = self.rpc_api.clone();
-
-        async move {
-            // Fastest path: scripts registered for the in-flight transaction request.
-            if let Some(note_script) = registered_script {
-                return Ok(Some(note_script));
-            }
-
-            // Fast path: check the local store first.
-            match store.get_note_script(script_root.into()).await {
-                Ok(note_script) => return Ok(Some(note_script)),
-                Err(StoreError::NoteScriptNotFound(_)) => {},
-                Err(err) => {
-                    return Err(DataStoreError::other_with_source(
-                        format!("failed to get note script {script_root} from store"),
-                        err,
-                    ));
-                },
-            }
-
-            // Store miss, fetch from the network via RPC.
-            let Some(note_script) =
-                rpc_api.get_note_script_by_root(script_root.into()).await.map_err(|err| {
-                    DataStoreError::other_with_source("failed to fetch note script via RPC", err)
-                })?
-            else {
-                return Ok(None);
-            };
-
-            // Persist for future lookups.
-            if let Err(err) = store.upsert_note_scripts(core::slice::from_ref(&note_script)).await {
-                tracing::warn!(
-                    %err,
-                    "Failed to persist fetched note script to store"
-                );
-            }
-
-            Ok(Some(note_script))
-        }
+        core::future::ready(Ok(Vec::new()))
     }
 
     /// Returns the MAST forest from the account code of this data store, from the transaction
-    /// kernel and the libraries, or else from the code registry of the store.
+    /// kernel and the libraries, from the registered code of this data store, or else from the code
+    /// registry of the store.
     fn get_mast_forest(
         &self,
         procedure_root: ProcedureRoot,
@@ -632,7 +631,8 @@ impl DataStore for ClientDataStore {
             .cache
             .account_code
             .get(&procedure_root.as_word())
-            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()));
+            .or_else(|| KNOWN_CODE.get(&procedure_root.as_word()))
+            .or_else(|| self.registered_code.get(&procedure_root.as_word()).cloned());
         let store = self.store.clone();
 
         async move {

@@ -51,3 +51,16 @@ impl GetBlockByNumberError {
         }
     }
 }
+
+// GET CODE WITNESSES ERROR
+// ================================================================================================
+
+/// Errors from the `GetCodeWitnesses` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GetCodeWitnessesError {
+    #[error("internal server error")]
+    Internal,
+    /// The node keeps the code tree roots of a limited number of recent blocks.
+    #[error("the node does not retain the requested code tree root")]
+    CodeTreeRootUnavailable,
+}

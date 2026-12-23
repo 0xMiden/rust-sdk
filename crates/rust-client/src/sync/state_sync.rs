@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountHeader, AccountId, StorageSlotType};
+use miden_protocol::assembly::mast::MastForest;
 use miden_protocol::block::account_tree::{AccountIdKey, AccountWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::MerklePath;
@@ -19,6 +20,7 @@ use tracing::info;
 use super::account_update_tracker::AccountUpdateTracker;
 use super::state_sync_update::build_account_patch;
 use super::{
+    CodeRegistryUpdate,
     NoteObserver,
     PartialBlockchainUpdates,
     PublicAccountUpdate,
@@ -359,6 +361,7 @@ impl StateSync {
                 note_updates,
                 transaction_updates,
                 account_updates,
+                code_registry_update: None,
             });
         };
 
@@ -405,6 +408,7 @@ impl StateSync {
             note_updates,
             transaction_updates,
             account_updates,
+            code_registry_update: None,
         })
     }
 
@@ -469,6 +473,7 @@ impl StateSync {
             mut note_updates,
             transaction_updates,
             account_updates,
+            code_registry_update,
             ..
         } = chain_sync_data;
 
@@ -490,7 +495,7 @@ impl StateSync {
         }) = advance
         else {
             // No progress — already at the tip.
-            return Ok(StateSyncUpdate::from_parts(
+            let update = StateSyncUpdate::from_parts(
                 block_from,
                 block_from,
                 partial_blockchain_updates,
@@ -498,7 +503,8 @@ impl StateSync {
                 transaction_updates.into_transaction_updates(),
                 account_updates.into_account_updates(),
                 None,
-            ));
+            );
+            return Ok(with_code_registry_update(update, code_registry_update));
         };
         // Check the note blocks have been screened before building the update
         if !note_blocks_awaiting_screening.is_empty() {
@@ -524,7 +530,7 @@ impl StateSync {
             &mut partial_blockchain_updates,
         )?;
 
-        Ok(StateSyncUpdate::from_parts(
+        let update = StateSyncUpdate::from_parts(
             block_from,
             chain_tip,
             partial_blockchain_updates,
@@ -532,7 +538,8 @@ impl StateSync {
             transaction_updates.into_transaction_updates(),
             account_updates.into_account_updates(),
             protocol_config,
-        ))
+        );
+        Ok(with_code_registry_update(update, code_registry_update))
     }
 
     /// Checks the node for nullifiers of every note `chain_sync_data` could have consumed.
@@ -1452,10 +1459,26 @@ impl StateSync {
             .await
             .map_err(ClientError::RpcError)?;
 
+        // The updates of a removed map do not tell an empty map from a slot that is not in the
+        // storage. The storage header of the account does.
+        let mut map_entries = map_info.map_entries;
+        for slot_name in &map_info.removed_maps {
+            let is_map =
+                details.storage_details.header.slots().any(|slot| {
+                    slot.name() == slot_name && slot.slot_type() == StorageSlotType::Map
+                });
+            if is_map {
+                map_entries.entry(slot_name.clone()).or_default();
+            } else {
+                map_entries.remove(slot_name);
+            }
+        }
+
         let patch = build_account_patch(
             &details.header,
             value_slot_updates,
-            map_info.map_entries,
+            map_entries,
+            &map_info.removed_maps,
             vault_info.vault_patch,
             details.code.clone(),
             local_header.code_commitment(),
@@ -1624,6 +1647,9 @@ pub struct ChainSyncData {
     /// Account updates as the sync derived them. The client adds the witnesses of the accounts it
     /// keeps fresh, which the sync only queries when their state changed.
     pub(super) account_updates: AccountUpdateTracker,
+    /// The code that the code registry of the store needs to reach the code tree root of the chain
+    /// tip. The client adds it, because the sync does not read the code registry of the store.
+    pub(super) code_registry_update: Option<CodeRegistryUpdate>,
 }
 
 impl ChainSyncData {
@@ -1631,6 +1657,24 @@ impl ChainSyncData {
     /// already at the tip.
     pub(crate) fn chain_tip_header(&self) -> Option<&BlockHeader> {
         self.advance.as_ref().map(|advance| &advance.chain_tip_header)
+    }
+
+    /// Returns the code that this sync adds to the code registry of the store.
+    pub(crate) fn registered_code(&self) -> Vec<Arc<MastForest>> {
+        self.code_registry_update
+            .as_ref()
+            .map_or_default(|update| update.code().to_vec())
+    }
+}
+
+/// Adds `code_registry_update` to `update`, if present.
+fn with_code_registry_update(
+    update: StateSyncUpdate,
+    code_registry_update: Option<CodeRegistryUpdate>,
+) -> StateSyncUpdate {
+    match code_registry_update {
+        Some(code_registry_update) => update.with_code_registry_update(code_registry_update),
+        None => update,
     }
 }
 
@@ -1760,7 +1804,6 @@ mod tests {
     };
     use miden_protocol::assembly::DefaultSourceManager;
     use miden_protocol::asset::{Asset, FungibleAsset};
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::block::{BlockNumber, BlockSignatures};
     use miden_protocol::crypto::merkle::MerklePath;
     use miden_protocol::crypto::merkle::mmr::{Forest, InOrderIndex, PartialMmr};
@@ -1784,7 +1827,12 @@ mod tests {
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
         ACCOUNT_ID_SENDER,
     };
-    use miden_protocol::transaction::{InputNotes, RawOutputNote, TransactionHeader};
+    use miden_protocol::transaction::{
+        InputNotes,
+        RawOutputNote,
+        TransactionCodePatch,
+        TransactionHeader,
+    };
     use miden_protocol::{EMPTY_WORD, Felt, Word, ZERO};
     use miden_standards::code_builder::CodeBuilder;
     use miden_standards::note::{NetworkAccountTarget, NoteExecutionHint};
@@ -2007,7 +2055,7 @@ mod tests {
                 InputNotes::new_unchecked(vec![]),
                 vec![],
                 Word::empty(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap(),
             vec![],
@@ -2422,13 +2470,17 @@ mod tests {
         use miden_protocol::Word;
         use miden_protocol::account::AccountId;
         use miden_protocol::block::BlockNumber;
-        use miden_protocol::block::code_tree::CodePatch;
         use miden_protocol::note::Nullifier;
         use miden_protocol::testing::account_id::{
             ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
             ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
         };
-        use miden_protocol::transaction::{InputNoteCommitment, InputNotes, TransactionHeader};
+        use miden_protocol::transaction::{
+            InputNoteCommitment,
+            InputNotes,
+            TransactionCodePatch,
+            TransactionHeader,
+        };
 
         use super::word;
         use crate::rpc::domain::transaction::TransactionRecord as RpcTransactionRecord;
@@ -2456,7 +2508,7 @@ mod tests {
                     input_notes,
                     vec![],
                     Word::empty(),
-                    CodePatch::default().commitment(),
+                    TransactionCodePatch::default().commitment(),
                 )
                 .unwrap(),
                 vec![],
@@ -2533,7 +2585,7 @@ mod tests {
                     InputNotes::new_unchecked(vec![]),
                     vec![],
                     Word::empty(),
-                    CodePatch::default().commitment(),
+                    TransactionCodePatch::default().commitment(),
                 )
                 .unwrap(),
                 vec![],
@@ -3343,7 +3395,7 @@ mod tests {
                 InputNotes::new_unchecked(vec![]),
                 vec![],
                 Word::empty(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap(),
             vec![],

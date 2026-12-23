@@ -4,14 +4,13 @@ mod record;
 pub use record::{
     DiscardCause,
     TransactionDetails,
-    TransactionOrigin,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,
 };
 
 mod store_update;
-pub use store_update::{BatchStoreUpdate, GuardedTransactionStoreUpdate, TransactionStoreUpdate};
+pub use store_update::{BatchStoreUpdate, ExpectedTransactionStoreUpdate, TransactionStoreUpdate};
 
 mod request;
 pub use request::{

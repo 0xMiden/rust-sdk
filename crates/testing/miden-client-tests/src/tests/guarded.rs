@@ -25,7 +25,6 @@ use miden_client::transaction::{
     ForeignAccount,
     GuardedTransaction,
     TransactionId,
-    TransactionOrigin,
     TransactionRecord,
     TransactionRequest,
     TransactionRequestBuilder,
@@ -235,7 +234,6 @@ async fn expected_transaction_commits_under_the_real_id(#[case] account_type: Ac
     assert!(transaction(&client, provisional_id).await.is_none());
     let record = transaction(&client, result.id()).await.unwrap();
     assert!(matches!(record.status, TransactionStatus::Committed { .. }));
-    assert_eq!(record.details.origin, TransactionOrigin::Guarded);
     assert_eq!(record.details.final_account_state, final_commitment);
 
     assert!(!is_locked(&client, account_id).await);
@@ -611,4 +609,27 @@ async fn open_expected_transaction_blocks_other_transactions_of_the_account() {
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::AccountAwaitsTransaction { .. }));
+}
+
+/// The client cannot save a guarded transaction while the account has a pending transaction,
+/// because the pending transaction can still be discarded.
+#[tokio::test]
+async fn pending_transaction_blocks_a_guarded_transaction() {
+    let (mut client, rpc, account_id, ..) = multisig_client(AccountType::Private).await;
+    let mut request = empty_request(&auth_args(&client, 1).await);
+    let summary = Box::pin(client.execute_for_summary(account_id, request.clone())).await.unwrap();
+    sign_summary(&client, account_id, &mut request, &summary).await;
+    let pending_id = Box::pin((*client).submit_new_transaction(account_id, request)).await.unwrap();
+
+    let request = empty_request(&auth_args(&client, 2).await);
+    let summary = Box::pin(client.execute_for_summary(account_id, request)).await.unwrap();
+    let guarded = GuardedTransaction::from_multisig_summary(summary).unwrap();
+    let err = Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::AccountAwaitsTransaction { transaction_id, .. } if transaction_id == pending_id
+    ));
+
+    prove_block_and_sync(&mut client, &rpc).await;
+    Box::pin(client.save_guarded_transaction(&guarded)).await.unwrap();
 }

@@ -9,17 +9,18 @@ use super::TransactionRecord;
 use crate::store::NoteUpdates;
 use crate::sync::NoteTagRecord;
 
-// GUARDED TRANSACTION STORE UPDATE
+// EXPECTED TRANSACTION STORE UPDATE
 // ================================================================================================
 
-/// The data that the store writes to save a transaction that a guardian executes.
+/// The data that the store writes to save an expected transaction.
 #[derive(Debug, Clone)]
-pub struct GuardedTransactionStoreUpdate {
+pub struct ExpectedTransactionStoreUpdate {
     /// Record of the transaction, under its provisional ID.
     record: TransactionRecord,
-    /// Final account header of the transaction, without the fee.
+    /// Final account header of the transaction, as far as the client knows it before the
+    /// transaction commits.
     final_account_state: AccountHeader,
-    /// Account change of the transaction, without the fee.
+    /// Account change that leads to `final_account_state`.
     account_patch: AccountPatch,
     /// Note changes of the transaction.
     note_updates: NoteUpdates,
@@ -27,8 +28,8 @@ pub struct GuardedTransactionStoreUpdate {
     new_tags: Vec<NoteTagRecord>,
 }
 
-impl GuardedTransactionStoreUpdate {
-    /// Creates a new [`GuardedTransactionStoreUpdate`].
+impl ExpectedTransactionStoreUpdate {
+    /// Creates a new [`ExpectedTransactionStoreUpdate`].
     pub fn new(
         record: TransactionRecord,
         final_account_state: AccountHeader,
@@ -50,12 +51,13 @@ impl GuardedTransactionStoreUpdate {
         &self.record
     }
 
-    /// Returns the final account header of the transaction, without the fee.
+    /// Returns the final account header of the transaction, as far as the client knows it before
+    /// the transaction commits.
     pub fn final_account_state(&self) -> &AccountHeader {
         &self.final_account_state
     }
 
-    /// Returns the account change of the transaction, without the fee.
+    /// Returns the account change that leads to [`Self::final_account_state`].
     pub fn account_patch(&self) -> &AccountPatch {
         &self.account_patch
     }

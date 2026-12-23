@@ -8,9 +8,8 @@ use miden_client_core::errors::StoreError;
 use miden_client_core::store::{TransactionFilter, TransactionFilterQuery};
 use miden_client_core::transaction::{
     BatchStoreUpdate,
-    GuardedTransactionStoreUpdate,
+    ExpectedTransactionStoreUpdate,
     TransactionDetails,
-    TransactionOrigin,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,
@@ -265,10 +264,10 @@ impl SqliteStore {
         })
     }
 
-    /// Saves a transaction that a guardian executes as expected. The account does not change.
-    pub(crate) fn insert_guarded_transaction(
+    /// Saves an expected transaction. The account does not change.
+    pub(crate) fn insert_expected_transaction(
         conn: &mut Connection,
-        update: &GuardedTransactionStoreUpdate,
+        update: &ExpectedTransactionStoreUpdate,
     ) -> Result<(), StoreError> {
         with_write_tx(conn, |tx| {
             let record = update.record();
@@ -354,7 +353,6 @@ impl SqliteStore {
             submission_height,
             expiration_block_num: executed_transaction.expiration_block_num(),
             creation_timestamp: super::current_timestamp_u64(),
-            origin: TransactionOrigin::Local,
         };
 
         let transaction_record = TransactionRecord::new(
@@ -574,7 +572,6 @@ mod tests {
     use miden_client_core::transaction::{
         DiscardCause,
         TransactionDetails,
-        TransactionOrigin,
         TransactionRecord,
         TransactionStatus,
         TransactionStatusVariant,
@@ -622,7 +619,6 @@ mod tests {
             submission_height: BlockNumber::from(BLOCK_NUM),
             expiration_block_num: BlockNumber::from(BLOCK_NUM + 1),
             creation_timestamp,
-            origin: TransactionOrigin::Local,
         };
 
         let id = TransactionId::from_raw([Felt::new_unchecked(index), ZERO, ZERO, ZERO].into());

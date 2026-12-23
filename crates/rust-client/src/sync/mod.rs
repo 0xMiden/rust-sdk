@@ -105,7 +105,7 @@ pub use miden_client_core::sync::{
 };
 pub use state_sync::{
     ChainSyncData,
-    GuardedTransactionState,
+    ExpectedTransactionState,
     NoteUpdateAction,
     OnNoteReceived,
     StateSync,
@@ -430,8 +430,8 @@ where
 
         let uncommitted_transactions =
             self.store.get_transactions(TransactionFilter::Uncommitted).await?;
-        let guarded_transactions =
-            self.guarded_transaction_states(&uncommitted_transactions).await?;
+        let expected_transactions =
+            self.expected_transaction_states(&uncommitted_transactions).await?;
 
         Ok(StateSyncInput {
             accounts,
@@ -439,7 +439,7 @@ where
             input_notes,
             output_notes,
             uncommitted_transactions,
-            guarded_transactions,
+            expected_transactions,
         })
     }
 
@@ -449,10 +449,10 @@ where
     /// A transaction is left out if the account is no longer at the initial state of the
     /// transaction. The sync cannot derive the state of such a transaction, so the store locks the
     /// account if it commits.
-    async fn guarded_transaction_states(
+    async fn expected_transaction_states(
         &self,
         transactions: &[TransactionRecord],
-    ) -> Result<Vec<GuardedTransactionState>, ClientError> {
+    ) -> Result<Vec<ExpectedTransactionState>, ClientError> {
         let expected: Vec<&TransactionRecord> = transactions
             .iter()
             .filter(|transaction| {
@@ -486,7 +486,7 @@ where
                 continue;
             };
 
-            states.push(GuardedTransactionState {
+            states.push(ExpectedTransactionState {
                 transaction_id: transaction.id,
                 final_account_state,
                 account_patch,

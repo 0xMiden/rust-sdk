@@ -39,7 +39,7 @@ use miden_client_core::store::{
 use miden_client_core::sync::{NoteTagRecord, StateSyncUpdate};
 use miden_client_core::transaction::{
     BatchStoreUpdate,
-    GuardedTransactionStoreUpdate,
+    ExpectedTransactionStoreUpdate,
     TransactionRecord,
     TransactionStoreUpdate,
 };
@@ -284,12 +284,12 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn insert_guarded_transaction(
+    async fn insert_expected_transaction(
         &self,
-        update: GuardedTransactionStoreUpdate,
+        update: ExpectedTransactionStoreUpdate,
     ) -> Result<(), StoreError> {
         self.interact_with_connection(move |conn| {
-            SqliteStore::insert_guarded_transaction(conn, &update)
+            SqliteStore::insert_expected_transaction(conn, &update)
         })
         .await
     }

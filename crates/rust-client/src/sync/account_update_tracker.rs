@@ -2,15 +2,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use miden_protocol::Word;
-use miden_protocol::account::{
-    AccountHeader,
-    AccountId,
-    AccountPatch,
-    StorageMapKey,
-    StorageSlotPatch,
-};
+use miden_protocol::account::{AccountHeader, AccountId, AccountPatch};
 use miden_protocol::block::account_tree::AccountWitness;
-use miden_standards::account::auth::AuthMultisig;
 
 use super::{AccountUpdates, PublicAccountUpdate};
 
@@ -44,25 +37,12 @@ impl AccountUpdateTracker {
         self.private_updates.push((new_header, patch));
     }
 
-    /// Returns `true` if the new state of the public multisig account `id` records the transaction
-    /// with `summary_commitment` as executed.
-    pub(super) fn has_executed_summary(&self, id: AccountId, summary_commitment: Word) -> bool {
-        let slot = AuthMultisig::executed_transactions_slot();
-        let key = StorageMapKey::new(summary_commitment);
-        self.public_updates.iter().filter(|update| update.id() == id).any(|update| {
-            let flag = match update {
-                PublicAccountUpdate::Full(account) => {
-                    account.storage().get_map_item(slot, key).ok()
-                },
-                PublicAccountUpdate::Patch { patch, .. } => match patch.storage().get(slot) {
-                    Some(StorageSlotPatch::Map(map)) => {
-                        map.entries().and_then(|entries| entries.as_map().get(&key).copied())
-                    },
-                    _ => None,
-                },
-            };
-            flag.is_some_and(|flag| flag != Word::empty())
-        })
+    /// Returns the updates of the public account `id`.
+    pub(super) fn public_updates_of(
+        &self,
+        id: AccountId,
+    ) -> impl Iterator<Item = &PublicAccountUpdate> {
+        self.public_updates.iter().filter(move |update| update.id() == id)
     }
 
     pub(super) fn has_account_witness(&self, id: AccountId) -> bool {

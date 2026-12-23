@@ -5,7 +5,6 @@ use std::vec::Vec;
 
 use miden_client_core::errors::StoreError;
 use miden_client_core::sync::{NoteTagRecord, NoteTagSource, PublicAccountUpdate, StateSyncUpdate};
-use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::address::Address;
 use miden_protocol::block::BlockNumber;
@@ -181,11 +180,12 @@ impl SqliteStore {
             )?;
             remove_transaction_records(db_tx, transaction_updates.replaced_transactions())?;
 
-            // Remove the accounts that are originated from the discarded transactions
-            let discarded_states: Vec<(AccountId, Word)> =
-                transaction_updates.discarded_account_states().collect();
-
-            Self::undo_account_state(db_tx, &mut smt_forest, &discarded_states)?;
+            // Remove the account states that the discarded transactions made.
+            Self::undo_account_state(
+                db_tx,
+                &mut smt_forest,
+                transaction_updates.undone_account_states(),
+            )?;
 
             // Update public accounts on the db that have been updated onchain
             for update in account_updates.updated_public_accounts() {

@@ -51,7 +51,7 @@ use crate::rpc::encryption::TransactionEncryptionKey;
 use crate::sync::{NoteTagRecord, StateSyncUpdate};
 use crate::transaction::{
     BatchStoreUpdate,
-    GuardedTransactionStoreUpdate,
+    ExpectedTransactionStoreUpdate,
     TransactionRecord,
     TransactionStoreUpdate,
 };
@@ -171,7 +171,7 @@ pub trait Store: Send + Sync {
         batch_update: BatchStoreUpdate,
     ) -> Result<(), StoreError>;
 
-    /// Saves a transaction that a guardian executes as expected, atomically.
+    /// Saves an expected transaction, atomically.
     ///
     /// The store writes the record, the account change of the transaction and the note updates. It
     /// does not change the account.
@@ -181,9 +181,9 @@ pub trait Store: Send + Sync {
     /// Returns [`StoreError::AccountNoteTagNotStorable`] if a new tag has a
     /// [`NoteTagSource::Account`](crate::sync::NoteTagSource::Account) source. The store applies no
     /// part of the update.
-    async fn insert_guarded_transaction(
+    async fn insert_expected_transaction(
         &self,
-        update: GuardedTransactionStoreUpdate,
+        update: ExpectedTransactionStoreUpdate,
     ) -> Result<(), StoreError>;
 
     /// Returns the saved final account header and account patch of an expected transaction, or
@@ -649,7 +649,7 @@ pub trait Store: Send + Sync {
     ///     locked.
     ///   - Removing the records of the replaced transactions, and the saved account changes of the
     ///     replaced, committed and discarded transactions.
-    /// - Applying the new states of the private accounts whose guarded transactions committed.
+    /// - Applying the new states of the private accounts whose expected transactions committed.
     /// - Storing new MMR authentication nodes.
     /// - Updating the tracked public accounts.
     /// - Adding the code that the update carries to the code registry. The implementation must

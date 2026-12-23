@@ -142,7 +142,7 @@ pub use batch::{BatchBuilder, BatchBuilderError, ProvenBatchSubmission};
 mod dap_executor;
 mod guarded;
 pub use guarded::{GuardedTransaction, multisig_approval_expiration};
-pub(crate) use guarded::{derive_account_update, paid_fee};
+pub(crate) use guarded::{derive_account_update, has_executed_transaction};
 #[cfg(any(feature = "dap", feature = "trace"))]
 mod package;
 mod prover;
@@ -151,9 +151,8 @@ pub mod trace;
 pub use miden_client_core::transaction::{
     BatchStoreUpdate,
     DiscardCause,
-    GuardedTransactionStoreUpdate,
+    ExpectedTransactionStoreUpdate,
     TransactionDetails,
-    TransactionOrigin,
     TransactionRecord,
     TransactionStatus,
     TransactionStatusVariant,
@@ -375,7 +374,8 @@ where
     ///
     /// - Returns [`ClientError::AccountDataNotFound`] if the client does not track the account.
     /// - Returns [`ClientError::AccountLocked`] if the account is locked.
-    /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account waits for another transaction.
+    /// - Returns [`ClientError::AccountAwaitsTransaction`] if the account has another pending or
+    ///   expected transaction.
     /// - Returns [`ClientError::TransactionExpired`] if the transaction expired at or before the
     ///   sync height of the client.
     /// - Returns [`ClientError::AccountError`] if the summary does not apply to the account.
@@ -398,10 +398,9 @@ where
         let account = Account::try_from(account_record)?;
 
         // The same summary replaces its record.
-        if let Some(expected) = self.expected_transaction(&[account_id]).await?
-            && expected.id != transaction_id
-        {
-            return Err(awaits_transaction(&expected));
+        let uncommitted = self.uncommitted_transactions(&[account_id]).await?;
+        if let Some(other) = uncommitted.iter().find(|other| other.id != transaction_id) {
+            return Err(awaits_transaction(other));
         }
 
         let sync_height = self.store.get_sync_height().await?;
@@ -428,7 +427,6 @@ where
             submission_height: sync_height,
             expiration_block_num,
             creation_timestamp: self.store.get_current_timestamp().unwrap_or_default(),
-            origin: TransactionOrigin::Guarded,
         };
         let record =
             TransactionRecord::new(transaction_id, details, None, TransactionStatus::Expected);
@@ -446,7 +444,7 @@ where
         let new_tags = expected_note_tags(&note_updates);
 
         self.store
-            .insert_guarded_transaction(GuardedTransactionStoreUpdate::new(
+            .insert_expected_transaction(ExpectedTransactionStoreUpdate::new(
                 record,
                 AccountHeader::from(&final_account),
                 account_patch,
@@ -465,22 +463,21 @@ where
         &self,
         account_ids: &[AccountId],
     ) -> Result<(), ClientError> {
-        match self.expected_transaction(account_ids).await? {
-            Some(transaction) => Err(awaits_transaction(&transaction)),
+        let uncommitted = self.uncommitted_transactions(account_ids).await?;
+        match uncommitted.iter().find(|tx| tx.status == TransactionStatus::Expected) {
+            Some(transaction) => Err(awaits_transaction(transaction)),
             None => Ok(()),
         }
     }
 
-    /// Returns an expected transaction of one of the accounts, if any.
-    async fn expected_transaction(
+    /// Returns the pending and the expected transactions of the accounts.
+    async fn uncommitted_transactions(
         &self,
         account_ids: &[AccountId],
-    ) -> Result<Option<TransactionRecord>, ClientError> {
-        let uncommitted = self.store.get_transactions(TransactionFilter::Uncommitted).await?;
-        Ok(uncommitted.into_iter().find(|transaction| {
-            transaction.status == TransactionStatus::Expected
-                && account_ids.contains(&transaction.details.account_id)
-        }))
+    ) -> Result<Vec<TransactionRecord>, ClientError> {
+        let mut uncommitted = self.store.get_transactions(TransactionFilter::Uncommitted).await?;
+        uncommitted.retain(|transaction| account_ids.contains(&transaction.details.account_id));
+        Ok(uncommitted)
     }
 
     /// Creates and executes a transaction specified by the request against the specified account,

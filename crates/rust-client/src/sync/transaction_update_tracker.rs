@@ -17,8 +17,11 @@ pub struct TransactionUpdateTracker {
     transactions: BTreeMap<TransactionId, TransactionRecord>,
     /// Nullifier-to-account mappings from external transactions by tracked accounts.
     external_nullifier_accounts: BTreeMap<Nullifier, AccountId>,
-    /// Guarded transactions that the sync found in a block. Each item is the provisional ID and the
-    /// real ID of the transaction.
+    /// IDs of the transactions that were expected before this sync. The accounts do not hold their
+    /// changes.
+    initially_expected: BTreeSet<TransactionId>,
+    /// Expected transactions that the sync found in a block. Each item is the provisional ID and
+    /// the real ID of the transaction.
     replaced: Vec<(TransactionId, TransactionId)>,
     /// Expected transactions that an included transaction must not match.
     unmatchable: BTreeSet<TransactionId>,
@@ -27,11 +30,17 @@ pub struct TransactionUpdateTracker {
 impl TransactionUpdateTracker {
     /// Creates a new [`TransactionUpdateTracker`]
     pub fn new(transactions: Vec<TransactionRecord>) -> Self {
+        let initially_expected = transactions
+            .iter()
+            .filter(|tx| tx.status == TransactionStatus::Expected)
+            .map(|tx| tx.id)
+            .collect();
         let transactions =
             transactions.into_iter().map(|tx| (tx.id, tx)).collect::<BTreeMap<_, _>>();
 
         Self {
             transactions,
+            initially_expected,
             external_nullifier_accounts: BTreeMap::new(),
             replaced: Vec::new(),
             unmatchable: BTreeSet::new(),
@@ -40,13 +49,19 @@ impl TransactionUpdateTracker {
 
     /// Consumes the tracker and returns the transactions that need a store write.
     pub fn into_transaction_updates(self) -> TransactionUpdates {
+        let undone_account_states = self
+            .discarded_transactions()
+            .filter(|tx| !self.initially_expected.contains(&tx.id))
+            .map(|tx| (tx.details.account_id, tx.details.final_account_state))
+            .collect();
         let replaced =
             self.replaced.into_iter().map(|(provisional_id, _)| provisional_id).collect();
         TransactionUpdates::new(self.transactions.into_values())
             .with_replaced_transactions(replaced)
+            .with_undone_account_states(undone_account_states)
     }
 
-    /// Returns the guarded transactions that the sync found in a block. Each item is the
+    /// Returns the expected transactions that the sync found in a block. Each item is the
     /// provisional ID and the committed record of the transaction.
     pub fn replaced_transactions(
         &self,
@@ -112,7 +127,7 @@ impl TransactionUpdateTracker {
 
         let changes_account = header.initial_state_commitment() != header.final_state_commitment();
 
-        self.replace_guarded_transaction(header);
+        self.replace_expected_transaction(header);
 
         if let Some(transaction) = self.transactions.get_mut(&header.id()) {
             transaction.commit_transaction(block_num, timestamp);
@@ -142,7 +157,7 @@ impl TransactionUpdateTracker {
     /// notes.
     ///
     /// Notes are unique, so they identify a transaction. Without them, the caller must check that
-    /// the included transaction executed the same summary.
+    /// the included transaction is the expected one.
     pub(super) fn match_without_notes(&self, header: &TransactionHeader) -> Option<TransactionId> {
         self.find_expected_transaction(header)
             .filter(|transaction| {
@@ -158,7 +173,7 @@ impl TransactionUpdateTracker {
     }
 
     /// Returns the expected transaction that has the account, the initial account state and the
-    /// notes of `header`. A guarded transaction always changes the account state.
+    /// notes of `header`. An expected transaction always changes the account state.
     fn find_expected_transaction(&self, header: &TransactionHeader) -> Option<&TransactionRecord> {
         if header.initial_state_commitment() == header.final_state_commitment()
             || self.transactions.contains_key(&header.id())
@@ -177,9 +192,9 @@ impl TransactionUpdateTracker {
     /// Moves the expected transaction that `header` matches to the real ID of the transaction, and
     /// sets its final account state from `header`.
     ///
-    /// An expected transaction has a final account state without the fee, so only the header gives
-    /// the real one.
-    fn replace_guarded_transaction(&mut self, header: &TransactionHeader) {
+    /// The client knows the final account state of an expected transaction only without the fee, so
+    /// the header gives the real one.
+    fn replace_expected_transaction(&mut self, header: &TransactionHeader) {
         let Some(provisional_id) =
             self.find_expected_transaction(header).map(|transaction| transaction.id)
         else {
@@ -197,7 +212,7 @@ impl TransactionUpdateTracker {
     /// Applies the necessary state transitions to the [`TransactionUpdateTracker`] when a the sync
     /// height of the client is updated. This may result in stale or expired transactions.
     ///
-    /// An expected transaction does not become stale: the guardian can execute it at any block
+    /// An expected transaction does not become stale: the other party can execute it at any block
     /// before it expires.
     pub fn apply_sync_height_update(
         &mut self,
@@ -319,7 +334,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::transaction::{TransactionDetails, TransactionOrigin};
+    use crate::transaction::TransactionDetails;
 
     fn account_id() -> AccountId {
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap()
@@ -366,7 +381,6 @@ mod tests {
             submission_height: BlockNumber::from(1u32),
             expiration_block_num: BlockNumber::from(100u32),
             creation_timestamp: 0,
-            origin: TransactionOrigin::Local,
         };
 
         TransactionRecord::new(id, details, None, TransactionStatus::Pending)

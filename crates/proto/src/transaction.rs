@@ -25,7 +25,6 @@ use miden_client_core::transaction::{
     RequestInputNote,
     RequestTransactionScript,
     TransactionDetails,
-    TransactionOrigin,
     TransactionRequest,
     TransactionRequestBuilder,
     TransactionStatus,
@@ -75,7 +74,6 @@ impl ProtobufValue for TransactionDetails {
             submission_height: Some(self.submission_height.into()),
             expiration_block_num: Some(self.expiration_block_num.into()),
             creation_timestamp: self.creation_timestamp,
-            origin: proto::TransactionOrigin::from(self.origin).into(),
         }
     }
 
@@ -115,26 +113,7 @@ impl ProtobufValue for TransactionDetails {
             )?
             .decode_and_verify()?,
             creation_timestamp: details.creation_timestamp,
-            origin: proto::TransactionOrigin::try_from(details.origin)?.into(),
         })
-    }
-}
-
-impl From<TransactionOrigin> for proto::TransactionOrigin {
-    fn from(origin: TransactionOrigin) -> Self {
-        match origin {
-            TransactionOrigin::Local => Self::Local,
-            TransactionOrigin::Guarded => Self::Guarded,
-        }
-    }
-}
-
-impl From<proto::TransactionOrigin> for TransactionOrigin {
-    fn from(origin: proto::TransactionOrigin) -> Self {
-        match origin {
-            proto::TransactionOrigin::Local => Self::Local,
-            proto::TransactionOrigin::Guarded => Self::Guarded,
-        }
     }
 }
 

@@ -92,20 +92,6 @@ pub struct TransactionDetails {
     pub expiration_block_num: BlockNumber,
     /// Timestamp indicating when the transaction was created by the client.
     pub creation_timestamp: u64,
-    /// The party that executes the transaction.
-    pub origin: TransactionOrigin,
-}
-
-/// Describes which party executes a transaction.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TransactionOrigin {
-    /// The client executes the transaction, so the client knows its ID.
-    #[default]
-    Local,
-    /// A guardian executes the transaction from its summary. Until the sync finds the transaction
-    /// in a block, its ID is the commitment of the summary and its final account state does not
-    /// include the fee.
-    Guarded,
 }
 
 /// Represents the cause of the discarded transaction.
@@ -158,8 +144,10 @@ pub enum TransactionStatus {
     },
     /// Transaction has been discarded and isn't included in the node.
     Discarded(DiscardCause),
-    /// A guardian executes and submits the transaction, and the client expects it in a block. The
-    /// account does not hold its changes. Its input notes are reserved.
+    /// Another party executes and submits the transaction, and the client expects it in a block.
+    /// The account does not hold its changes. Its input notes are reserved. Until the sync finds
+    /// the transaction in a block, the client does not know its real ID and its final account
+    /// state.
     Expected,
 }
 

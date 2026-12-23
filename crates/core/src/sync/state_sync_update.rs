@@ -13,7 +13,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_protocol::{Felt, Word};
 
 use crate::store::NoteUpdates;
-use crate::transaction::{TransactionOrigin, TransactionRecord, TransactionStatus};
+use crate::transaction::{TransactionRecord, TransactionStatus};
 
 // STATE SYNC UPDATE
 // ================================================================================================
@@ -248,6 +248,7 @@ pub struct TransactionUpdates {
     committed: Vec<TransactionRecord>,
     discarded: Vec<TransactionRecord>,
     replaced: Vec<TransactionId>,
+    undone_account_states: Vec<(AccountId, Word)>,
 }
 
 impl TransactionUpdates {
@@ -264,7 +265,7 @@ impl TransactionUpdates {
         updates
     }
 
-    /// Sets the provisional IDs of the guarded transactions that the sync found under their real
+    /// Sets the provisional IDs of the expected transactions that the sync found under their real
     /// IDs.
     #[must_use]
     pub fn with_replaced_transactions(mut self, replaced: Vec<TransactionId>) -> Self {
@@ -272,19 +273,23 @@ impl TransactionUpdates {
         self
     }
 
-    /// Returns the provisional IDs of the guarded transactions that this sync committed under their
-    /// real IDs. The store must remove the records under these IDs.
+    /// Returns the provisional IDs of the expected transactions that this sync committed under
+    /// their real IDs. The store must remove the records under these IDs.
     pub fn replaced_transactions(&self) -> &[TransactionId] {
         &self.replaced
     }
 
-    /// Returns the account states of the discarded transactions that the store must undo. The
-    /// account never holds the changes of a guarded transaction before it commits.
-    pub fn discarded_account_states(&self) -> impl Iterator<Item = (AccountId, Word)> + '_ {
-        self.discarded
-            .iter()
-            .filter(|tx| tx.details.origin == TransactionOrigin::Local)
-            .map(|tx| (tx.details.account_id, tx.details.final_account_state))
+    /// Sets the account states that the store must undo.
+    #[must_use]
+    pub fn with_undone_account_states(mut self, states: Vec<(AccountId, Word)>) -> Self {
+        self.undone_account_states = states;
+        self
+    }
+
+    /// Returns the account states that the store must undo. Each one is the final account state of
+    /// a discarded transaction whose changes the account holds.
+    pub fn undone_account_states(&self) -> &[(AccountId, Word)] {
+        &self.undone_account_states
     }
 
     /// Returns the transactions committed in this sync.
@@ -366,7 +371,7 @@ pub struct AccountUpdates {
     /// hasn't been committed). If this is not the case, the account may be locked until the state
     /// is restored manually.
     mismatched_private_accounts: Vec<(AccountId, Word)>,
-    /// New states of the private accounts whose guarded transactions committed. Each item is the
+    /// New states of the private accounts whose expected transactions committed. Each item is the
     /// new account header and the patch that leads to it from the current account state.
     updated_private_accounts: Vec<(AccountHeader, AccountPatch)>,
     /// Witnesses validated at the target block, for the accounts the sync queried anyway. Kept so
@@ -388,7 +393,7 @@ impl AccountUpdates {
         }
     }
 
-    /// Sets the new states of the private accounts whose guarded transactions committed.
+    /// Sets the new states of the private accounts whose expected transactions committed.
     #[must_use]
     pub fn with_updated_private_accounts(
         mut self,
@@ -418,7 +423,7 @@ impl AccountUpdates {
         &self.mismatched_private_accounts
     }
 
-    /// Returns the new states of the private accounts whose guarded transactions committed. The
+    /// Returns the new states of the private accounts whose expected transactions committed. The
     /// store must apply them before it locks the mismatched accounts.
     pub fn updated_private_accounts(&self) -> &[(AccountHeader, AccountPatch)] {
         &self.updated_private_accounts

@@ -30,6 +30,8 @@ use miden_protocol::transaction::{TransactionId, TransactionLogs, TransactionSum
 use miden_protocol::{Felt, Word, ZERO};
 use miden_standards::account::auth::{AuthMultisig, AuthMultisigSmart};
 
+use crate::sync::{ExpectedTransactionState, PublicAccountUpdate};
+
 /// The value that the multisig auth procedure stores for an executed transaction.
 const MULTISIG_EXECUTED_FLAG: Word = Word::new([Felt::ONE, ZERO, ZERO, ZERO]);
 
@@ -173,20 +175,57 @@ pub fn multisig_approval_expiration(summary: &TransactionSummary) -> Option<Bloc
 // FEE AND ACCOUNT DERIVATION
 // ================================================================================================
 
+/// Returns the account update of an expected transaction whose real final state is
+/// `final_account_state`. Returns `None` if the client cannot derive this state.
+///
+/// Without `logs`, the function assumes that the transaction paid no fee.
+pub(crate) fn derive_account_update(
+    transaction: &ExpectedTransactionState,
+    final_account_state: Word,
+    logs: Option<&TransactionLogs>,
+) -> Option<(AccountHeader, AccountPatch)> {
+    let fee = logs.map_or(0, |logs| paid_fee(transaction.final_account_state.id(), logs));
+    apply_fee(
+        &transaction.final_account_state,
+        &transaction.account_patch,
+        &transaction.initial_vault,
+        transaction.fee_asset_id,
+        fee,
+    )
+    .filter(|(header, _)| header.to_commitment() == final_account_state)
+}
+
+/// Returns `true` if `update` records that the account executed the transaction with
+/// `provisional_id`. The multisig auth procedure records the commitment of each executed summary.
+pub(crate) fn has_executed_transaction(
+    update: &PublicAccountUpdate,
+    provisional_id: TransactionId,
+) -> bool {
+    let slot = AuthMultisig::executed_transactions_slot();
+    let key = StorageMapKey::new(provisional_id.as_word());
+    let flag = match update {
+        PublicAccountUpdate::Full(account) => account.storage().get_map_item(slot, key).ok(),
+        PublicAccountUpdate::Patch { patch, .. } => match patch.storage().get(slot) {
+            Some(StorageSlotPatch::Map(map)) => {
+                map.entries().and_then(|entries| entries.as_map().get(&key).copied())
+            },
+            _ => None,
+        },
+    };
+    flag.is_some_and(|flag| flag != Word::empty())
+}
+
 /// Returns the total fee that `account_id` paid in a transaction with `logs`.
 ///
 /// The fee is in the last fee log that the account emitted, because other components of the account
-/// can emit logs with the same topic. Returns zero if the logs are not available or if the account
-/// emitted no fee log.
-pub(crate) fn paid_fee(account_id: AccountId, logs: Option<&TransactionLogs>) -> u64 {
+/// can emit logs with the same topic. Returns zero if the account emitted no fee log.
+fn paid_fee(account_id: AccountId, logs: &TransactionLogs) -> u64 {
     let topic = AuthMultisig::fee_paid_topic();
-    logs.and_then(|logs| {
-        logs.iter()
-            .filter(|log| log.emitter() == account_id && log.topic() == topic)
-            .last()
-            .and_then(|log| log.content().first().map(|content| content[0].as_canonical_u64()))
-    })
-    .unwrap_or(0)
+    logs.iter()
+        .filter(|log| log.emitter() == account_id && log.topic() == topic)
+        .last()
+        .and_then(|log| log.content().first().map(|content| content[0].as_canonical_u64()))
+        .unwrap_or(0)
 }
 
 /// Returns the final account header and account patch of a guarded transaction that paid `fee` in
@@ -195,7 +234,7 @@ pub(crate) fn paid_fee(account_id: AccountId, logs: Option<&TransactionLogs>) ->
 /// `final_account_state` and `account_patch` are the final state and the account change without the
 /// fee. `initial_vault` is the account vault at the initial state of the transaction. Returns
 /// `None` if the fee does not apply to the account.
-pub(crate) fn derive_account_update(
+fn apply_fee(
     final_account_state: &AccountHeader,
     account_patch: &AccountPatch,
     initial_vault: &AssetVault,
@@ -457,9 +496,8 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(paid_fee(account_id, Some(&logs)), 7);
-        assert_eq!(paid_fee(account_id, Some(&TransactionLogs::default())), 0);
-        assert_eq!(paid_fee(account_id, None), 0);
+        assert_eq!(paid_fee(account_id, &logs), 7);
+        assert_eq!(paid_fee(account_id, &TransactionLogs::default()), 0);
     }
 
     /// The derived account change withdraws the fee from the vault. A fee that takes the whole
@@ -471,8 +509,7 @@ mod tests {
         let mut final_account = account.clone();
         final_account.apply_patch(&patch).unwrap();
         let final_state = AccountHeader::from(&final_account);
-        let derive =
-            |fee| derive_account_update(&final_state, &patch, account.vault(), fee_asset_id(), fee);
+        let derive = |fee| apply_fee(&final_state, &patch, account.vault(), fee_asset_id(), fee);
 
         let (header, fee_patch) = derive(30).expect("the fee applies to the account");
         let mut derived = account.clone();
